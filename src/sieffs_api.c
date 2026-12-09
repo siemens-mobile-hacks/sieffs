@@ -1,0 +1,464 @@
+/* SPDX-License-Identifier: MIT */
+/* The driver's API: mounting, formatting, and the operations on paths. */
+#include "sieffs_internal.h"
+
+static uint32_t get32(const uint8_t *b) {
+	return (uint32_t)b[0] | (uint32_t)b[1] << 8 | (uint32_t)b[2] << 16 | (uint32_t)b[3] << 24;
+}
+
+static void put32(uint8_t *b, uint32_t v) {
+	b[0] = (uint8_t)v;
+	b[1] = (uint8_t)(v >> 8);
+	b[2] = (uint8_t)(v >> 16);
+	b[3] = (uint8_t)(v >> 24);
+}
+
+static int power_of_two(uint32_t v) {
+	return v && !(v & (v - 1));
+}
+
+size_t sieffs_scratch_size(void) {
+	return SCRATCH_SIZE;
+}
+
+size_t sieffs_piece_size(uint32_t chunk_size) {
+	return chunk_size;
+}
+
+uint32_t sieffs_fat_time(uint32_t year, uint8_t month, uint8_t day, uint8_t hour, uint8_t min, uint8_t sec) {
+	if (year < 1980)
+		return 0x00210000u;  /* 1980-01-01 00:00:00 */
+	if (year > 2107)
+		return 0xFF9F6600u;  /* 2107-12-31 23:59:58 */
+	return (year - 1980) << 25 | (uint32_t)month << 21 | (uint32_t)day << 16 | (uint32_t)hour << 11 |
+	       (uint32_t)min << 5 | (sec >> 1);
+}
+
+void sieffs_set_clock(sieffs_volume_t *vol, uint32_t fat_time) {
+	vol->time = fat_time;
+}
+
+static int check_flash(const sieffs_flash_t *flash, sieffs_layout_t layout) {
+	if (!flash || !flash->read || !flash->program || !flash->erase || !flash->nblocks || flash->nblocks > 0xFFFF)
+		return SIEFFS_ERR_INVAL;
+	if (flash->block_size < 1024 || flash->block_size > (layout == SIEFFS_LAYOUT_ELKA ? 0x200000u : 0x100000u))
+		return SIEFFS_ERR_INVAL;
+	if (layout == SIEFFS_LAYOUT_ELKA && flash->block_size % ELKA_REGION)
+		return SIEFFS_ERR_INVAL;
+	return SIEFFS_OK;
+}
+
+static int check_config(const sieffs_config_t *cfg, const sieffs_flash_t *flash) {
+	uint32_t name_len = 0;
+	int r = check_flash(flash, cfg->layout);
+	if (r)
+		return r;
+	if (cfg->layout != SIEFFS_LAYOUT_ELKA && cfg->layout != SIEFFS_LAYOUT_SGOLD2)
+		return SIEFFS_ERR_INVAL;
+	while (cfg->name && cfg->name[name_len])
+		name_len++;
+	if (!cfg->name || !name_len || name_len > 8 || !cfg->blocks || !cfg->scratch || cfg->scratch_size < SCRATCH_SIZE)
+		return SIEFFS_ERR_INVAL;
+	if (!cfg->index.keys || !cfg->index.vals || cfg->index.n < 2 || !power_of_two(cfg->index.n))
+		return SIEFFS_ERR_INVAL;
+	if (!power_of_two(cfg->chunk_size) || cfg->chunk_size < 256 || cfg->chunk_size > 4096)
+		return SIEFFS_ERR_INVAL;
+	return SIEFFS_OK;
+}
+
+int sieffs_mount(sieffs_volume_t *vol, const sieffs_flash_t *flash, const sieffs_config_t *cfg) {
+	sieffs_hdr_t root;
+	uint8_t b[8];
+	rec_loc_t loc;
+	int r, damaged = 0;
+
+	if (!vol)
+		return SIEFFS_ERR_INVAL;
+	r = check_config(cfg, flash);
+	if (r)
+		return r;
+	for (uint32_t i = 0; i < sizeof(*vol); i++)
+		((uint8_t *)vol)[i] = 0;
+	for (uint32_t i = 0; i < sizeof(sieffs_block_t) * flash->nblocks; i++)
+		((uint8_t *)cfg->blocks)[i] = 0;
+	vol->flash = flash;
+	vol->cfg = *cfg;
+	vol->blocks = cfg->blocks;
+	vol->keys = cfg->index.keys;
+	vol->vals = cfg->index.vals;
+	vol->nslots = cfg->index.n;
+	vol->scratch = cfg->scratch;
+	vol->layout = (uint8_t)cfg->layout;
+	vol->chunk_size = cfg->chunk_size;
+	vol->last_id = FIRST_ID;
+	for (uint32_t i = 0; i < vol->nslots; i++)
+		vol->keys[i] = ID_NONE;
+
+	r = st_scan(vol);
+	if (r == SIEFFS_ERR_OVERFLOW || r == SIEFFS_ERR_IO)
+		return r;
+	if (r)
+		damaged = 1;
+	if (!vol->nformatted) {
+		/* Never formatted: empty until sieffs_format(). */
+		vol->readonly = 1;
+		return SIEFFS_OK;
+	}
+	vol->chunk_size = cfg->chunk_size;
+	/* The size of the pieces files are cut in is the configuration record's (W3). */
+	if (st_locate(vol, CONFIG_ID, &loc) == SIEFFS_OK && st_read_record(vol, &loc, 0, b, 8) == SIEFFS_OK) {
+		uint32_t chunk = get32(b + 4);
+		if (power_of_two(chunk) && chunk >= 256 && chunk <= 4096)
+			vol->chunk_size = chunk;
+		else
+			damaged = 1;
+	} else {
+		damaged = 1;
+	}
+	/* The root is the directory the firmware's root is (F5). */
+	if (obj_hdr_read(vol, ROOT_ID, &root) || !is_dir(&root))
+		damaged = 1;
+	vol->readonly = damaged;
+	return SIEFFS_OK;
+}
+
+int sieffs_unmount(sieffs_volume_t *vol) {
+	if (vol)
+		vol->flash = NULL;
+	return SIEFFS_OK;
+}
+
+int sieffs_formatted(const sieffs_volume_t *vol) {
+	return vol && vol->nformatted;
+}
+
+/*
+ * Formats the volume as the firmware does: every block's header with the erase counter counted
+ * (F1), then the configuration record, then the root directory, its record of entries and its
+ * header.
+ */
+int sieffs_format(sieffs_volume_t *vol) {
+	sieffs_hdr_t root;
+	uint8_t *b = vol->scratch;
+	int r;
+	if (!vol || !vol->flash)
+		return SIEFFS_ERR_INVAL;
+	vol->readonly = 0;
+	r = st_format_all(vol);
+	if (r)
+		return r;
+	/* Record 0: what the firmware writes after a format. */
+	put32(b, 4);
+	put32(b + 4, vol->chunk_size);
+	put32(b + 8, 0x001A0100u);
+	put32(b + 12, 0x00A00C00u);
+	put32(b + 16, 0x0D368000u);
+	r = st_write_record(vol, CONFIG_ID, b, 20);
+	if (r)
+		return r;
+	for (uint32_t i = 0; i < DIR_RECORD; i++)
+		b[i] = 0xFF;
+	r = st_write_record(vol, ROOT_ID + 1, b, DIR_RECORD);
+	if (r)
+		return r;
+	root.id = ROOT_ID;
+	root.next = ID_NONE;
+	root.parent = ROOT_ID;
+	root.size = 0;
+	root.time = vol->time;
+	root.attr = ATTR_DIR | 0x8000u;  /* the firmware's root: a directory with bit 15 */
+	root.name.len = 1;
+	root.name.units[0] = '\\';
+	r = obj_hdr_write(vol, &root);
+	return r;
+}
+
+/* ---------------------------------------------------------------- files */
+
+int sieffs_open(sieffs_volume_t *vol, const char *path, int flags, uint8_t *piece, sieffs_file_t *file) {
+	path_t p;
+	sieffs_hdr_t hdr;
+	int r, found, writing;
+	const int access = SIEFFS_O_RDONLY | SIEFFS_O_WRONLY | SIEFFS_O_RDWR;
+	if (!vol || !vol->flash || !file)
+		return SIEFFS_ERR_INVAL;
+	if (flags & ~(access | SIEFFS_O_CREAT | SIEFFS_O_TRUNC | SIEFFS_O_EXCL) || (flags & access) == access)
+		return SIEFFS_ERR_INVAL;
+	writing = (flags & (SIEFFS_O_WRONLY | SIEFFS_O_RDWR)) != 0;
+	if (writing && (r = st_writable(vol)))
+		return r;
+	if (writing && (flags & (SIEFFS_O_CREAT | SIEFFS_O_TRUNC)) && !piece)
+		return SIEFFS_ERR_INVAL;
+	r = resolve(vol, path, &p);
+	if (r)
+		return r;
+	r = lookup(vol, &p, &hdr, NULL, NULL);
+	found = r == SIEFFS_OK;
+	if (found) {
+		if (is_dir(&hdr))
+			return SIEFFS_ERR_ISDIR;
+		if (flags & SIEFFS_O_EXCL)
+			return SIEFFS_ERR_EXIST;
+	} else {
+		if (r != SIEFFS_ERR_NOENT)
+			return r;
+		if (!(flags & SIEFFS_O_CREAT))
+			return SIEFFS_ERR_NOENT;
+		r = create(vol, &p, 0, &hdr);
+		if (r)
+			return r;
+	}
+	file->vol = vol;
+	file->id = hdr.id;
+	file->size = hdr.size;
+	file->pos = 0;
+	file->attributes = hdr.attr;
+	file->writing = (uint8_t)writing;
+	file->piece = piece;
+	file->open = 1;
+	if ((flags & SIEFFS_O_TRUNC) && writing && hdr.size)
+		return sieffs_truncate(file, 0);
+	return SIEFFS_OK;
+}
+
+int sieffs_close(sieffs_file_t *file) {
+	if (!file || !file->open)
+		return SIEFFS_ERR_INVAL;
+	file->open = 0;
+	return SIEFFS_OK;
+}
+
+/* ---------------------------------------------------------------- directories and names */
+
+int sieffs_unlink(sieffs_volume_t *vol, const char *path) {
+	path_t p;
+	sieffs_hdr_t hdr;
+	int r = st_writable(vol);
+	if (r)
+		return r;
+	if ((r = resolve(vol, path, &p)) || (r = lookup(vol, &p, &hdr, NULL, NULL)))
+		return r;
+	if (is_dir(&hdr))
+		return SIEFFS_ERR_ISDIR;
+	return remove_object(vol, &p, &hdr);
+}
+
+int sieffs_mkdir(sieffs_volume_t *vol, const char *path) {
+	path_t p;
+	sieffs_hdr_t hdr;
+	int r = st_writable(vol);
+	if (r)
+		return r;
+	if ((r = resolve(vol, path, &p)))
+		return r;
+	return create(vol, &p, ATTR_DIR, &hdr);
+}
+
+int sieffs_rmdir(sieffs_volume_t *vol, const char *path) {
+	path_t p;
+	sieffs_hdr_t hdr;
+	int r = st_writable(vol);
+	if (r)
+		return r;
+	r = resolve(vol, path, &p);
+	if (r == SIEFFS_ERR_ISDIR)
+		return SIEFFS_ERR_INVAL;   /* the root stays */
+	if (r || (r = lookup(vol, &p, &hdr, NULL, NULL)))
+		return r;
+	if (!is_dir(&hdr))
+		return SIEFFS_ERR_NOTDIR;
+	if (hdr.id == ROOT_ID)
+		return SIEFFS_ERR_INVAL;
+	if (!dir_empty(vol, &hdr))
+		return SIEFFS_ERR_NOTEMPTY;
+	return remove_object(vol, &p, &hdr);
+}
+
+int sieffs_rename(sieffs_volume_t *vol, const char *from, const char *to) {
+	path_t pf, pt;
+	sieffs_hdr_t hdr, target, dir;
+	uint32_t ancestor, data_id, slot;
+	int r = st_writable(vol);
+	if (r)
+		return r;
+	if ((r = resolve(vol, from, &pf)) || (r = resolve(vol, to, &pt)))
+		return r;
+	/* Where the entry of the name is: the firmware remembers it too, to clear it at the end. */
+	if ((r = lookup(vol, &pf, &hdr, &data_id, &slot)))
+		return r;
+	if (hdr.id == ROOT_ID)
+		return SIEFFS_ERR_INVAL;
+	/* Nothing moves into itself or into one of its own directories. */
+	if (is_dir(&hdr)) {
+		for (ancestor = pt.dir; ancestor != ROOT_ID;) {
+			sieffs_hdr_t cur;
+			if (ancestor == hdr.id)
+				return SIEFFS_ERR_INVAL;
+			if (obj_hdr_read(vol, ancestor, &cur) || !is_dir(&cur) || cur.parent == ancestor)
+				break;
+			ancestor = cur.parent;
+		}
+	}
+	/* What is where the name goes is removed first, as the firmware refuses to overwrite. */
+	r = lookup(vol, &pt, &target, NULL, NULL);
+	if (r == SIEFFS_OK) {
+		if (is_dir(&hdr) != is_dir(&target))
+			return is_dir(&target) ? SIEFFS_ERR_ISDIR : SIEFFS_ERR_NOTDIR;
+		if (is_dir(&target)) {
+			if (target.id == hdr.id)
+				return SIEFFS_ERR_INVAL;
+			if (!dir_empty(vol, &target))
+				return SIEFFS_ERR_NOTEMPTY;
+		}
+		if ((r = remove_object(vol, &pt, &target)))
+			return r;
+	} else if (r != SIEFFS_ERR_NOENT) {
+		return r;
+	}
+	if (pf.dir == pt.dir && nm_equal(pf.name.units, pf.name.len, pt.name.units, pt.name.len))
+		return SIEFFS_OK;
+	/* 1: the header as a new record, with the new name and directory (D1). */
+	hdr.parent = pt.dir;
+	hdr.name = pt.name;
+	if ((r = obj_hdr_write(vol, &hdr)))
+		return r;
+	/* 2: the entry in the destination. */
+	if ((r = obj_hdr_read(vol, pt.dir, &dir)))
+		return r;
+	if ((r = dir_add(vol, &dir, hdr.id, &pt.name)))
+		return r;
+	/* 3: the entry in the source, where it was: the header has its new name by now. */
+	return remove_entry(vol, data_id, slot);
+}
+
+int sieffs_stat(sieffs_volume_t *vol, const char *path, sieffs_stat_t *st) {
+	path_t p;
+	sieffs_hdr_t hdr;
+	int r;
+	if (!vol || !vol->flash || !st)
+		return SIEFFS_ERR_INVAL;
+	r = resolve(vol, path, &p);
+	if (r == SIEFFS_ERR_ISDIR) {
+		/* The root. */
+		r = obj_hdr_read(vol, ROOT_ID, &hdr);
+	} else if (!r) {
+		r = lookup(vol, &p, &hdr, NULL, NULL);
+	}
+	if (r)
+		return r;
+	st->size = hdr.size;
+	st->time = hdr.time;
+	st->attributes = hdr.attr;
+	return SIEFFS_OK;
+}
+
+static int change_header(sieffs_volume_t *vol, const char *path, uint32_t time, uint16_t attr, int what) {
+	path_t p;
+	sieffs_hdr_t hdr;
+	int r = st_writable(vol);
+	if (r)
+		return r;
+	if ((r = resolve(vol, path, &p)) || (r = lookup(vol, &p, &hdr, NULL, NULL)))
+		return r;
+	if (what)
+		hdr.attr = attr;
+	else
+		hdr.time = time;
+	return obj_hdr_write(vol, &hdr);
+}
+
+int sieffs_set_time(sieffs_volume_t *vol, const char *path, uint32_t fat_time) {
+	return change_header(vol, path, fat_time, 0, 0);
+}
+
+int sieffs_set_attr(sieffs_volume_t *vol, const char *path, uint16_t attributes) {
+	return change_header(vol, path, 0, attributes, 1);
+}
+
+int sieffs_opendir(sieffs_volume_t *vol, const char *path, sieffs_dir_t *dir) {
+	path_t p;
+	sieffs_hdr_t hdr;
+	dir_it_t it;
+	int r;
+	if (!vol || !vol->flash || !dir)
+		return SIEFFS_ERR_INVAL;
+	r = resolve(vol, path, &p);
+	if (r == SIEFFS_ERR_ISDIR) {
+		hdr.id = ROOT_ID;
+		r = obj_hdr_read(vol, ROOT_ID, &hdr);
+	} else if (!r) {
+		r = lookup(vol, &p, &hdr, NULL, NULL);
+	}
+	if (r)
+		return r;
+	if (!is_dir(&hdr))
+		return SIEFFS_ERR_NOTDIR;
+	if ((r = dir_start(vol, &hdr, &it)))
+		return r;
+	dir->vol = vol;
+	dir->id = hdr.id;
+	dir->data_id = it.data_id;
+	dir->next_part = it.next_part;
+	dir->entry = it.entry;
+	dir->open = 1;
+	return SIEFFS_OK;
+}
+
+int sieffs_readdir(sieffs_dir_t *dir, sieffs_dirent_t *entry) {
+	dir_it_t it;
+	uint32_t data_id, slot;
+	sieffs_hdr_t hdr;
+	if (!dir || !dir->open || !entry)
+		return SIEFFS_ERR_INVAL;
+	it.vol = dir->vol;
+	if (dir_load(&it, dir->data_id))
+		return SIEFFS_ERR_IO;
+	it.next_part = dir->next_part;
+	it.entry = dir->entry;
+	while (dir_next(&it, &data_id, &slot)) {
+		dir->data_id = it.data_id;
+		dir->next_part = it.next_part;
+		dir->entry = it.entry;
+		if (!entry_taken(&it, slot) || obj_hdr_read(dir->vol, get32(it.rec + slot * ENTRY_SIZE), &hdr))
+			continue;
+		nm_to_utf8(hdr.name.units, hdr.name.len, entry->name, sizeof(entry->name));
+		entry->size = hdr.size;
+		entry->attributes = hdr.attr;
+		entry->is_dir = is_dir(&hdr);
+		return 1;
+	}
+	return 0;
+}
+
+int sieffs_closedir(sieffs_dir_t *dir) {
+	if (!dir || !dir->open)
+		return SIEFFS_ERR_INVAL;
+	dir->open = 0;
+	return SIEFFS_OK;
+}
+
+void sieffs_statvfs(const sieffs_volume_t *vol, uint32_t *total, uint32_t *free_bytes) {
+	uint32_t used = vol->total_bytes;
+	if (total)
+		*total = vol->capacity_usable;
+	if (free_bytes)
+		*free_bytes = vol->capacity_usable > used ? vol->capacity_usable - used : 0;
+}
+
+int sieffs_gc(sieffs_volume_t *vol, uint32_t keep) {
+	int r = st_writable(vol), reclaimed = 0;
+	if (r)
+		return r;
+	for (;;) {
+		uint32_t with_dead = 0;
+		for (uint32_t bi = 0; bi < vol->flash->nblocks; bi++)
+			with_dead += (vol->blocks[bi].flags & SIEFFS_BF_FORMATTED) && vol->blocks[bi].dead_bytes ? 1 : 0;
+		if (with_dead <= keep)
+			break;
+		r = st_gc(vol);
+		if (r)
+			break;
+		reclaimed++;
+	}
+	return r && r != SIEFFS_ERR_NOSPC ? r : reclaimed;
+}

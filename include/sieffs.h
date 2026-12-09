@@ -1,0 +1,228 @@
+/* SPDX-License-Identifier: MIT */
+/*
+ * sieffs: a driver for the Siemens file system of SGOLD2 and SGOLD2 ELKA phones, written to do
+ * what the phones' firmware does to the flash (doc/stock-ffs.md; the numbers in comments are that
+ * document's).
+ *
+ * The driver owns no hardware and no memory: the caller gives it the flash through
+ * sieffs_flash_t and the memory it needs through sieffs_config_t. It does not lock: callers that
+ * share a volume between threads lock around its functions.
+ */
+#ifndef SIEFFS_H
+#define SIEFFS_H
+
+#include <stddef.h>
+#include <stdint.h>
+
+#ifdef __cplusplus
+extern "C" {
+#endif
+
+#define SIEFFS_NAME_MAX 126   /* UTF-16 units of a name, as the firmware's limit (F5) */
+#define SIEFFS_PATH_MAX 512   /* bytes of a UTF-8 path the driver takes */
+
+/* Result codes: 0 or a negative SIEFFS_ERR_*. */
+#define SIEFFS_OK             0
+#define SIEFFS_ERR_IO        (-1)   /* the flash refused an operation */
+#define SIEFFS_ERR_INVAL     (-2)   /* an argument, a name or a path */
+#define SIEFFS_ERR_NOENT     (-3)   /* no such file or directory */
+#define SIEFFS_ERR_EXIST     (-4)   /* a file or directory of that name is there */
+#define SIEFFS_ERR_NOTDIR    (-5)
+#define SIEFFS_ERR_ISDIR     (-6)
+#define SIEFFS_ERR_NOTEMPTY  (-7)
+#define SIEFFS_ERR_NOSPC     (-8)
+#define SIEFFS_ERR_ROFS      (-9)   /* the volume is damaged, or mounted read only */
+#define SIEFFS_ERR_NAMETOOLONG (-10)
+#define SIEFFS_ERR_TOOBIG    (-11)  /* a record larger than the driver can move */
+#define SIEFFS_ERR_OVERFLOW  (-12) /* the caller's memory is too small */
+#define SIEFFS_ERR_RANGE     (-13) /* seek or write outside what a file can be */
+
+/* The volume's block layout. */
+typedef enum {
+	SIEFFS_LAYOUT_ELKA  = 0, /* EL71: records of up to 512 bytes inline under their FIT entry (F3) */
+	SIEFFS_LAYOUT_SGOLD2 = 1, /* S75: the data packed after the block header */
+} sieffs_layout_t;
+
+/* The flash of one volume: nblocks erase blocks of block_size bytes from offset base. */
+typedef struct sieffs_flash {
+	void *ctx;
+	/* Reads len bytes at off. Returns 0 or SIEFFS_ERR_IO. */
+	int (*read)(struct sieffs_flash *f, uint32_t off, void *buf, uint32_t len);
+	/*
+	 * Programs len bytes at off. The bytes given may differ from what is there only in bits that
+	 * are set there (NOR rule); the driver never relies on more. The port programs as the chip
+	 * takes it: on the EL71, 16 bytes in the first half of every 32 of the index area, and whole
+	 * 1 KiB regions in the data area (F4).
+	 */
+	int (*program)(struct sieffs_flash *f, uint32_t off, const void *buf, uint32_t len);
+	/* Erases block number i. Returns 0 or SIEFFS_ERR_IO. */
+	int (*erase)(struct sieffs_flash *f, uint32_t i);
+
+	uint32_t base;
+	uint32_t block_size;
+	uint32_t nblocks;
+} sieffs_flash_t;
+
+typedef struct sieffs_block {
+	uint32_t fit_next;    /* offset of the FIT entry the next record takes */
+	uint32_t first_fit;   /* offset of the oldest entry the FIT holds */
+	uint32_t data_end;    /* offset after the data area */
+	uint32_t valid_bytes; /* what the valid records take up, FIT entries included */
+	uint32_t dead_bytes;  /* what the deleted ones do */
+	uint32_t erase_count; /* the block header's counter */
+	uint16_t nentries;    /* entries the FIT holds, valid or not */
+	uint8_t valid;        /* of which valid */
+	uint8_t flags;        /* SIEFFS_BF_* */
+} sieffs_block_t;
+
+/*
+ * The memory the driver runs in. Every array is the caller's and stays where it is while the
+ * volume is mounted: nothing is allocated.
+ */
+typedef struct sieffs_config {
+	sieffs_layout_t layout;
+	/* The name in the blocks' headers, 8 bytes at most, zero padded: "FFS_0", "FFS_1", "FFS_2". */
+	const char *name;
+	/*
+	 * The size of the pieces a file's data is cut in, a power of two from 256 to 4096, as the
+	 * volume's record 0 tells (W3); a volume without record 0 takes this.
+	 */
+	uint32_t chunk_size;
+	/* The record index: n entries of 8 bytes in two arrays, n a power of two. A volume with more
+	 * valid records than 3n/4 does not mount (SIEFFS_ERR_OVERFLOW). */
+	struct { uint32_t *keys; uint32_t *vals; uint32_t n; } index;
+	/* The blocks' states: flash->nblocks entries. */
+	sieffs_block_t *blocks;
+	/* Scratch for the records the driver composes: sieffs_scratch_size() bytes. */
+	uint8_t *scratch;
+	uint32_t scratch_size;
+} sieffs_config_t;
+
+#define SIEFFS_BF_FORMATTED 1 /* the block's header names this volume (F1) */
+#define SIEFFS_BF_GC       2 /* the block is being reclaimed: nothing is placed in it */
+#define SIEFFS_BF_SPARE    4 /* the block has no valid record: left empty for a reclaim */
+
+typedef struct sieffs_volume {
+	const sieffs_flash_t *flash;
+	sieffs_config_t cfg;
+	sieffs_block_t *blocks;
+	/* The record index: open addressing in two arrays; key 0xFFFFFFFF is a free slot. */
+	uint32_t *keys;
+	uint32_t *vals;
+	uint32_t nslots;
+	uint32_t nrecords;
+	uint32_t chunk_size;
+	uint32_t last_id;    /* the last id pair given out (F9) */
+	uint32_t time;       /* the FAT time new files and changes are stamped with */
+	uint32_t total_bytes;    /* what the valid records take up, FIT entries included */
+	uint32_t capacity;       /* what all the formatted blocks could take */
+	uint32_t capacity_usable; /* less a block's worth, kept in hand for reclaims (B2) */
+	uint16_t nformatted;
+	uint8_t layout;
+	uint8_t readonly;
+	uint8_t in_gc;
+	uint8_t *scratch;
+} sieffs_volume_t;
+
+typedef struct sieffs_stat {
+	uint32_t size;
+	uint32_t time;       /* FAT time as the firmware keeps it */
+	uint16_t attributes; /* bit 4: directory; 1, 2, 8, 0x20: FAT's */
+} sieffs_stat_t;
+
+typedef struct sieffs_dirent {
+	char name[SIEFFS_NAME_MAX * 4 + 1];
+	uint32_t size;
+	uint16_t attributes;
+	uint8_t is_dir;
+} sieffs_dirent_t;
+
+/* An open file: the caller allocates it, with a piece buffer when it is written to. */
+typedef struct sieffs_file {
+	sieffs_volume_t *vol;
+	uint32_t id;        /* the header's id */
+	uint32_t size;
+	uint32_t pos;
+	uint16_t attributes;
+	uint8_t open;
+	uint8_t writing;
+	uint8_t *piece;     /* sieffs_piece_size() bytes, where a piece is composed: the caller's */
+} sieffs_file_t;
+
+/* A directory being read: the caller allocates it. */
+typedef struct sieffs_dir {
+	sieffs_volume_t *vol;
+	uint32_t id;
+	uint32_t data_id;   /* the record of entries being read */
+	uint32_t next_part; /* the part after it */
+	uint32_t entry;     /* the next entry of the record */
+	uint8_t open;
+} sieffs_dir_t;
+
+/* The scratch a configuration needs, and the piece buffer an open writing file needs. */
+size_t sieffs_scratch_size(void);
+size_t sieffs_piece_size(uint32_t chunk_size);
+
+/* FAT time of a calendar time. The firmware keeps UTC on these platforms: pass the UTC time. */
+uint32_t sieffs_fat_time(uint32_t year, uint8_t month, uint8_t day, uint8_t hour, uint8_t min, uint8_t sec);
+/* The time new files and changes are stamped with (0 until it is set). */
+void sieffs_set_clock(sieffs_volume_t *vol, uint32_t fat_time);
+
+/*
+ * Mounts the volume. A volume whose blocks were never formatted mounts empty and read only
+ * (SIEFFS_OK, sieffs_formatted() false) until sieffs_format() is called; one with a record
+ * outside its block or two records of one id mounts read only.
+ */
+int sieffs_mount(sieffs_volume_t *vol, const sieffs_flash_t *flash, const sieffs_config_t *cfg);
+int sieffs_unmount(sieffs_volume_t *vol);
+/* Whether the volume's blocks are formatted. */
+int sieffs_formatted(const sieffs_volume_t *vol);
+/* Formats every block, as the firmware does (F1). Everything on the volume is lost. */
+int sieffs_format(sieffs_volume_t *vol);
+
+/* Paths are UTF-8, '/' separates names, names are found as the firmware finds them (D2). */
+int sieffs_open(sieffs_volume_t *vol, const char *path, int flags, uint8_t *piece, sieffs_file_t *file);
+#define SIEFFS_O_RDONLY 0
+#define SIEFFS_O_WRONLY 1
+#define SIEFFS_O_RDWR   2
+#define SIEFFS_O_CREAT  4
+#define SIEFFS_O_TRUNC  8
+#define SIEFFS_O_EXCL   16
+int sieffs_close(sieffs_file_t *file);
+int sieffs_read(sieffs_file_t *file, void *buf, uint32_t len);
+/* Writes at the file's position; every piece it touches becomes a new record (W1). */
+int sieffs_write(sieffs_file_t *file, const void *buf, uint32_t len);
+int sieffs_seek(sieffs_file_t *file, int32_t off, int whence);
+#define SIEFFS_SEEK_SET 0
+#define SIEFFS_SEEK_CUR 1
+#define SIEFFS_SEEK_END 2
+int sieffs_truncate(sieffs_file_t *file, uint32_t size);
+
+int sieffs_unlink(sieffs_volume_t *vol, const char *path);
+int sieffs_mkdir(sieffs_volume_t *vol, const char *path);
+int sieffs_rmdir(sieffs_volume_t *vol, const char *path);
+/* Moves or renames within the volume, as the firmware does (D1). */
+int sieffs_rename(sieffs_volume_t *vol, const char *from, const char *to);
+int sieffs_stat(sieffs_volume_t *vol, const char *path, sieffs_stat_t *st);
+int sieffs_set_time(sieffs_volume_t *vol, const char *path, uint32_t fat_time);
+int sieffs_set_attr(sieffs_volume_t *vol, const char *path, uint16_t attributes);
+
+int sieffs_opendir(sieffs_volume_t *vol, const char *path, sieffs_dir_t *dir);
+/* Returns 1 and fills entry, or 0 at the end. */
+int sieffs_readdir(sieffs_dir_t *dir, sieffs_dirent_t *entry);
+int sieffs_closedir(sieffs_dir_t *dir);
+
+/* What the blocks but the spare hold, and what is free of it, in bytes. */
+void sieffs_statvfs(const sieffs_volume_t *vol, uint32_t *total, uint32_t *free_bytes);
+/*
+ * Reclaims blocks with deleted records, the one with the fewest valid records first, until
+ * fewer than keep blocks have any (keep 0: all). The firmware does the same in the background.
+ * Returns the number of blocks reclaimed, or an error.
+ */
+int sieffs_gc(sieffs_volume_t *vol, uint32_t keep);
+
+#ifdef __cplusplus
+}
+#endif
+
+#endif /* SIEFFS_H */

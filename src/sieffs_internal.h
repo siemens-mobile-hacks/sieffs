@@ -1,0 +1,145 @@
+/* SPDX-License-Identifier: MIT */
+/* What the driver's sources share. The numbers in comments are doc/stock-ffs.md's. */
+#ifndef SIEFFS_INTERNAL_H
+#define SIEFFS_INTERNAL_H
+
+#include "sieffs.h"
+
+#ifndef NULL
+#define NULL ((void *)0)
+#endif
+
+/* The states of a FIT entry and of a block's header (F2, W1). */
+#define F_FREE     0xFFFFFFFFu
+#define F_VALID    0xFFFFFFC0u
+#define F_DELETED  0xFFFFFF00u
+#define F_WRITING  0xFFFFFFFCu
+#define F_MID      0xFFFFFFF0u
+
+#define REC_MAX      4096u  /* the largest record the driver writes or moves */
+#define HDR_SIZE     28u
+#define PART_SIZE    12u
+#define ENTRY_SIZE   8u
+#define DIR_RECORD   256u
+#define DIR_ENTRIES  32u
+#define ID_NONE      0xFFFFFFFFu
+#define ID_MAX       0xFFFEu
+
+#define ROOT_ID   10u
+#define CONFIG_ID 0u
+#define FIRST_ID  12u  /* the first id the driver gives out: 0 to 11 are the firmware's own */
+
+#define ATTR_READONLY 0x0001
+#define ATTR_HIDDEN   0x0002
+#define ATTR_SYSTEM   0x0004
+#define ATTR_DIR      0x0010
+#define ATTR_ARCHIVE  0x0020
+
+/* ELKA (F3). */
+#define ELKA_UNIT        32u
+#define ELKA_DATA        16u
+#define ELKA_INLINE_MAX  0x200u
+#define ELKA_REGION      0x400u
+#define ELKA_FIT_FIRST(bs) ((bs) - 2u * ELKA_UNIT)
+
+/* SGOLD2: a 16 byte header, the data after it, 16 byte FIT entries from the end. */
+#define SG2_FIT_FIRST(bs) ((bs) - 16u)
+
+/* Offsets in the scratch (sieffs_scratch_size()). */
+#define SCRATCH_REC     0u       /* REC_MAX bytes: the record being composed or moved */
+#define SCRATCH_IMAGE   REC_MAX  /* 2048 bytes: an inline image, a header, bytes being patched */
+#define SCRATCH_SIZE    (REC_MAX + 2048u + 64u)
+
+/* Where a record is. */
+typedef struct rec_loc {
+	uint32_t block;
+	uint32_t fit;    /* the offset of its FIT entry in the block */
+	uint32_t size;
+	uint32_t data;   /* the offset of its data area part in the block */
+} rec_loc_t;
+
+/* A name as the firmware keeps it: UTF-16, without a terminator (F5). */
+typedef struct sieffs_name {
+	uint16_t len;
+	uint16_t units[SIEFFS_NAME_MAX];
+} sieffs_name_t;
+
+/* The header of a file or a directory (F5). */
+typedef struct sieffs_hdr {
+	uint32_t id;
+	uint32_t next;    /* the first part's id, ID_NONE when the chain is one record */
+	uint32_t parent;
+	uint32_t size;
+	uint32_t time;
+	uint16_t attr;
+	sieffs_name_t name;
+} sieffs_hdr_t;
+
+/* A directory's records of entries being read. */
+typedef struct dir_it {
+	const sieffs_volume_t *vol;
+	uint8_t rec[DIR_RECORD];
+	uint32_t data_id;   /* the record whose entries are in rec */
+	uint32_t next_part; /* the part after it, ID_NONE at the chain's end */
+	uint32_t entry;     /* the next entry of rec */
+} dir_it_t;
+
+/* The last name of a path, and the directory it is in. */
+typedef struct path {
+	uint32_t dir;
+	sieffs_name_t name;
+} path_t;
+
+/* sieffs_store.c */
+int st_read(const sieffs_volume_t *vol, uint32_t off, void *buf, uint32_t len);
+int st_program(sieffs_volume_t *vol, uint32_t off, const void *buf, uint32_t len);
+int st_locate(const sieffs_volume_t *vol, uint32_t id, rec_loc_t *loc);
+uint32_t st_cost(const sieffs_volume_t *vol, uint32_t size);
+uint32_t st_fit_size(const sieffs_volume_t *vol, uint32_t size);
+int st_scan(sieffs_volume_t *vol);
+int st_read_record(const sieffs_volume_t *vol, const rec_loc_t *loc, uint32_t off, void *buf, uint32_t len);
+int st_write_record(sieffs_volume_t *vol, uint32_t id, const void *data, uint32_t len);
+int st_delete_record(sieffs_volume_t *vol, const rec_loc_t *loc);
+int st_patch_record(sieffs_volume_t *vol, const rec_loc_t *loc, uint32_t off, const void *data, uint32_t len);
+int st_format_block(sieffs_volume_t *vol, uint32_t block, int count_up);
+int st_format_all(sieffs_volume_t *vol);
+int st_gc(sieffs_volume_t *vol);
+int st_writable(const sieffs_volume_t *vol);
+
+/* sieffs_name.c */
+int nm_from_utf8(const char *utf8, sieffs_name_t *name);
+int nm_from_utf8_n(const char *utf8, uint32_t len, sieffs_name_t *name);
+void nm_to_utf8(const uint16_t *units, uint32_t len, char *utf8, uint32_t cap);
+uint16_t nm_fold(uint16_t c);
+uint16_t nm_hash(const uint16_t *units, uint32_t len);
+int nm_equal(const uint16_t *a, uint32_t alen, const uint16_t *b, uint32_t blen);
+int obj_valid_name(const sieffs_name_t *name);
+
+/* sieffs_object.c */
+int obj_hdr_read(const sieffs_volume_t *vol, uint32_t id, sieffs_hdr_t *hdr);
+int obj_hdr_write(sieffs_volume_t *vol, const sieffs_hdr_t *hdr);
+uint32_t obj_new_id(sieffs_volume_t *vol);
+/* The data record of a chain's piece (from 0): follows the parts. ID_NONE past the end. */
+uint32_t obj_piece_record(const sieffs_volume_t *vol, const sieffs_hdr_t *hdr, uint32_t piece, uint32_t *part_id);
+int obj_records_delete(sieffs_volume_t *vol, const sieffs_hdr_t *hdr);
+int is_dir(const sieffs_hdr_t *hdr);
+int dir_load(dir_it_t *it, uint32_t data_id);
+int dir_start(const sieffs_volume_t *vol, const sieffs_hdr_t *dir, dir_it_t *it);
+int dir_next(dir_it_t *it, uint32_t *data_id, uint32_t *slot);
+int entry_taken(const dir_it_t *it, uint32_t slot);
+int dir_free(const sieffs_volume_t *vol, const sieffs_hdr_t *dir, uint32_t *data_id, uint32_t *slot);
+int dir_find(const sieffs_volume_t *vol, const sieffs_hdr_t *dir, const sieffs_name_t *name, uint32_t *data_id, uint32_t *slot, uint32_t *child);
+int dir_empty(const sieffs_volume_t *vol, const sieffs_hdr_t *dir);
+int dir_add(sieffs_volume_t *vol, sieffs_hdr_t *dir, uint32_t child, const sieffs_name_t *name);
+int entry_write(sieffs_volume_t *vol, uint32_t data_id, uint32_t slot, uint32_t id, const sieffs_name_t *name);
+int remove_entry(sieffs_volume_t *vol, uint32_t data_id, uint32_t slot);
+int resolve(sieffs_volume_t *vol, const char *path, path_t *p);
+int lookup(sieffs_volume_t *vol, const path_t *p, sieffs_hdr_t *hdr, uint32_t *data_id, uint32_t *slot);
+int create(sieffs_volume_t *vol, const path_t *p, uint16_t attr, sieffs_hdr_t *hdr);
+int remove_object(sieffs_volume_t *vol, const path_t *p, const sieffs_hdr_t *hdr);
+
+extern const uint16_t sieffs_hash_table[64];
+extern const int16_t sieffs_case_folding[][4];
+extern const uint16_t sieffs_case_folding_n;
+
+#endif
