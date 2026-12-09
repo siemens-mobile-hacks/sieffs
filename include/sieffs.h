@@ -18,6 +18,14 @@
 extern "C" {
 #endif
 
+/* The header's attributes, FAT's: the firmware sets bit 4 for a directory and bit 15 on the
+ * root (F5). */
+#define SIEFFS_ATTR_READONLY 0x0001
+#define SIEFFS_ATTR_HIDDEN   0x0002
+#define SIEFFS_ATTR_SYSTEM   0x0004
+#define SIEFFS_ATTR_DIR      0x0010
+#define SIEFFS_ATTR_ARCHIVE  0x0020
+
 #define SIEFFS_NAME_MAX 126   /* UTF-16 units of a name, as the firmware's limit (F5) */
 #define SIEFFS_PATH_MAX 512   /* bytes of a UTF-8 path the driver takes */
 
@@ -127,7 +135,7 @@ typedef struct sieffs_volume {
 typedef struct sieffs_stat {
 	uint32_t size;
 	uint32_t time;       /* FAT time as the firmware keeps it */
-	uint16_t attributes; /* bit 4: directory; 1, 2, 8, 0x20: FAT's */
+	uint16_t attributes; /* SIEFFS_ATTR_* */
 } sieffs_stat_t;
 
 typedef struct sieffs_dirent {
