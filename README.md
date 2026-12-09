@@ -1,0 +1,88 @@
+# sieffs
+
+A file system driver for the Siemens FFS of the SGOLD2 phones (ELKA: EL71; SGOLD2: S75), written
+from what the stock firmware does, to replace littlefs where the phone's own file system is
+wanted.
+
+- One C library, no operating system dependencies: `src/`, the API in `include/sieffs.h`.
+  C17, MIT.
+- Everything the driver writes is laid out, and written in the order, the stock firmware uses
+  (`doc/stock-ffs.md`), so that the stock firmware and the other implementations read what it
+  wrote, and it reads what they wrote. Where it differs: `doc/differences.md`.
+- The caller gives the flash (read, program, erase over `nblocks` blocks) and all memory; the
+  driver allocates nothing and keeps no state outside the structures it is given.
+- Power loss at any point leaves the volume mountable with every file as it was before the
+  operation or after it: each change is a new record, marked valid when complete, and the mount
+  reads past what a cut left half written.
+
+## Build
+
+    make            lib/libsieffs.a
+    make test       the host tests (tests/, with the NOR simulator tests/nor_sim.c), ASan/UBSan
+    make img        build/sieffsimg, the driver on an image of a volume (tools/sieffsimg.c)
+
+## Use
+
+```c
+#include "sieffs.h"
+
+sieffs_flash_t flash = { my_ctx, my_read, my_program, my_erase, base, block_size, nblocks };
+sieffs_config_t cfg = { 0 };
+sieffs_volume_t vol;
+
+cfg.layout      = SIEFFS_LAYOUT_ELKA;      /* or SIEFFS_LAYOUT_SGOLD2 */
+cfg.name        = "FFS_0";                 /* the name in the blocks' headers */
+cfg.chunk_size  = 2048;                    /* the volume's piece size, when there is no record 0 */
+cfg.index.keys  = keys;                    /* two arrays of n uint32_t, n a power of two: */
+cfg.index.vals  = vals;                    /*   the record index, for 3n/4 records at most */
+cfg.index.n     = n;
+cfg.blocks      = blocks;                  /* nblocks sieffs_block_t */
+cfg.scratch     = scratch;                 /* sieffs_scratch_size() bytes */
+cfg.scratch_size = sizeof(scratch);
+
+sieffs_mount(&vol, &flash, &cfg);          /* a volume that was never formatted mounts
+                                               empty and read only: sieffs_format() it then */
+sieffs_set_clock(&vol, sieffs_fat_time(year, month, day, hour, min, sec));
+sieffs_mkdir(&vol, "/dir");
+sieffs_file_t f;
+uint8_t piece[sieffs_piece_size(cfg.chunk_size)];  /* where a write composes a piece */
+sieffs_open(&vol, "/dir/file", SIEFFS_O_WRONLY | SIEFFS_O_CREAT, piece, &f);
+sieffs_write(&f, data, sizeof(data));
+sieffs_close(&f);
+```
+
+The API: `mount`, `unmount`, `format`, `formatted`; files `open`, `close`, `read`, `write`,
+`seek`, `truncate`; names `unlink`, `mkdir`, `rmdir`, `rename`, `stat`, `set_time`, `set_attr`;
+directories `opendir`, `readdir`, `closedir`; `statvfs`, `gc`. Paths are UTF-8 with `/` as the
+separator and are stored as the firmware stores them, in UTF-16. `sieffs_write(file, NULL, n)`
+writes `n` zero bytes. The driver is not reentrant: one writer at a time per volume is the
+caller's to see to.
+
+A flash port programs as its chip takes it. On the EL71 that is words at even addresses, and the
+regions of 1 KiB of the index area are in the chip's control mode, which the driver's layout
+keeps to (`tests/nor_sim.c` enforces both rules; `tools/trace-ops.py TRACE LO HI rules` replays
+them over an emulator's flash trace).
+
+## Checking against the other implementations
+
+    sieffsimg IMAGE OFFSET BLOCK_SIZE NBLOCKS ELKA|SGOLD2 NAME CHUNK COMMAND
+
+mounts the volume at `OFFSET` of `IMAGE` (blocks one behind the other; a file named by
+`SIEFFSIMG_MAP` gives the image offset of each block otherwise) and runs one command: `ls`,
+`tree`, `hash` (each file's size and an FNV-1a of its bytes), `get`, `put`, `mkdir`, `rm`, `mv`,
+`stat`, `info`, `format [tree DIR]`, `gc`. `SIEFFSIMG_RO` keeps the image as it is.
+
+What was checked this way, against node-sie-ffs over flash dumps:
+
+- EL71, three volumes: the same number of records, the same trees (320, 94 and 278 entries),
+  and 544 of 544 files with the same bytes.
+- S75, three volumes: the same number of records, 708 of 709 files with the same bytes. The one
+  that differs is a file the stock firmware named with a NUL unit inside its name
+  (`differences.md`).
+- Both ways: a volume the driver formats and fills from a directory tree, and one it writes
+  into, renames in and deletes from, read back by node-sie-ffs with identical files.
+
+## Documents
+
+- `doc/stock-ffs.md`: the facts of the stock file system, with where each came from.
+- `doc/differences.md`: where the driver's behaviour is not the firmware's, and why.
