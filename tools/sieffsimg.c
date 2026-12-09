@@ -7,7 +7,7 @@
  *   sieffsimg ... put PATH IN           writes IN to the volume as PATH
  *   sieffsimg ... mkdir PATH | rm PATH | mv FROM TO | stat PATH
  *   sieffsimg ... tree DIR           makes DIR's tree in the volume, file for file
- *   sieffsimg ... format | gc | info
+ *   sieffsimg ... format [tree DIR] | gc | info
  *
  * OFFSET, BLOCK_SIZE and NBLOCKS are hexadecimal or decimal; the volume's blocks must be one
  * behind the other in the image. What a command changes is written back to IMAGE unless the
@@ -19,10 +19,11 @@
 #include <string.h>
 #include "sieffs.h"
 
-#define SLOTS 32768u
+#define SLOTS 131072u
+#define BLOCKS 2048u
 
 static uint32_t keys[SLOTS], vals[SLOTS];
-static sieffs_block_t blocks[512];
+static sieffs_block_t blocks[BLOCKS];
 static uint8_t scratch[8192], piece[4096];
 static sieffs_volume_t vol;
 
@@ -255,7 +256,7 @@ int main(int argc, char **argv) {
 	cfg.blocks = blocks;
 	cfg.scratch = scratch;
 	cfg.scratch_size = sizeof(scratch);
-	if (flash.nblocks > sizeof(blocks) / sizeof(blocks[0]))
+	if (flash.nblocks > BLOCKS)
 		return fail("too many blocks for this tool", -1);
 	r = sieffs_mount(&vol, &flash, &cfg);
 	if (r)
@@ -281,9 +282,11 @@ int main(int argc, char **argv) {
 		fprintf(stderr, "sieffsimg: SIEFFSIMG_RO is set\\n");
 		return 1;
 	}
-	if (!strcmp(argv[8], "format") && argc == 9) {
+	if (!strcmp(argv[8], "format") && (argc == 9 || (argc == 11 && !strcmp(argv[9], "tree")))) {
 		if ((r = sieffs_format(&vol)))
 			return fail("format", r);
+		if (argc == 11 && put_tree("/", argv[10]))
+			return 1;
 		return save(&im);
 	}
 	if (!strcmp(argv[8], "tree") && argc == 10) {
