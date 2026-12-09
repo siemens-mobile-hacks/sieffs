@@ -23,7 +23,7 @@ test: $(SRC) $(wildcard tests/*.c tests/*.h)
 
 build/sieffsimg: $(SRC) include/sieffs.h src/sieffs_internal.h tools/sieffsimg.c
 	@mkdir -p build
-	$(CC) $(CFLAGS) -Isrc tools/sieffsimg.c $(SRC) -o $@
+	$(CC) $(CFLAGS) -D_DEFAULT_SOURCE -Isrc tools/sieffsimg.c $(SRC) -o $@
 
 img: build/sieffsimg
 

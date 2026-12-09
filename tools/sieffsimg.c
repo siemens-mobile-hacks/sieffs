@@ -6,12 +6,14 @@
  *   sieffsimg ... get PATH OUT          writes a file of the volume to OUT
  *   sieffsimg ... put PATH IN           writes IN to the volume as PATH
  *   sieffsimg ... mkdir PATH | rm PATH | mv FROM TO | stat PATH
- *   sieffsimg ... gc | info
+ *   sieffsimg ... tree DIR           makes DIR's tree in the volume, file for file
+ *   sieffsimg ... format | gc | info
  *
  * OFFSET, BLOCK_SIZE and NBLOCKS are hexadecimal or decimal; the volume's blocks must be one
  * behind the other in the image. What a command changes is written back to IMAGE unless the
  * environment SIEFFSIMG_RO is set.
  */
+#include <dirent.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -124,6 +126,67 @@ static void hashes(const char *path) {
 	sieffs_closedir(&d);
 }
 
+/* Writes one file of the host into the volume. */
+static int put_file(const char *path, const char *host) {
+	FILE *in = fopen(host, "rb");
+	sieffs_file_t f;
+	uint8_t *buf;
+	long n;
+	int r;
+
+	if (!in)
+		return fail("open the input", -1);
+	r = sieffs_open(&vol, path, SIEFFS_O_WRONLY | SIEFFS_O_CREAT | SIEFFS_O_TRUNC, piece, &f);
+	if (r) {
+		fclose(in);
+		return fail("open", r);
+	}
+	buf = malloc(65536);
+	while ((n = (long)fread(buf, 1, 65536, in)) > 0) {
+		r = sieffs_write(&f, buf, (uint32_t)n);
+		if (r != n) {
+			fclose(in);
+			free(buf);
+			return fail("write", r);
+		}
+	}
+	r = ferror(in) ? -1 : 0;
+	fclose(in);
+	free(buf);
+	if (r)
+		return fail("read the input", r);
+	r = sieffs_close(&f);
+	return r ? fail("close", r) : 0;
+}
+
+/* The tree of a host directory under path, depth first. */
+static int put_tree(const char *path, const char *host) {
+	DIR *d = opendir(host);
+	struct dirent *e;
+	char child[SIEFFS_PATH_MAX], name[1024];
+	int r = 0;
+
+	if (!d)
+		return fail("open the directory", -1);
+	while (!r && (e = readdir(d))) {
+		if (!strcmp(e->d_name, ".") || !strcmp(e->d_name, ".."))
+			continue;
+		snprintf(name, sizeof(name), "%s/%s", host, e->d_name);
+		snprintf(child, sizeof(child), "%s%s%s", path, strcmp(path, "/") ? "/" : "", e->d_name);
+		if (e->d_type == DT_DIR) {
+			r = sieffs_mkdir(&vol, child);
+			if (!r)
+				r = put_tree(child, name);
+		} else if (e->d_type == DT_REG) {
+			r = put_file(child, name);
+		}
+		if (r)
+			fprintf(stderr, "sieffsimg: %s -> %d\n", child, r);
+	}
+	closedir(d);
+	return r;
+}
+
 static int save(image_t *im) {
 	if (getenv("SIEFFSIMG_RO"))
 		return 0;
@@ -218,6 +281,16 @@ int main(int argc, char **argv) {
 		fprintf(stderr, "sieffsimg: SIEFFSIMG_RO is set\\n");
 		return 1;
 	}
+	if (!strcmp(argv[8], "format") && argc == 9) {
+		if ((r = sieffs_format(&vol)))
+			return fail("format", r);
+		return save(&im);
+	}
+	if (!strcmp(argv[8], "tree") && argc == 10) {
+		if (put_tree("/", argv[9]))
+			return 1;
+		return save(&im);
+	}
 	if (!strcmp(argv[8], "get") && argc == 11) {
 		r = sieffs_open(&vol, argv[9], SIEFFS_O_RDONLY, NULL, &f);
 		if (r)
@@ -231,22 +304,8 @@ int main(int argc, char **argv) {
 		return n < 0 ? fail("read", (int)n) : 0;
 	}
 	if (!strcmp(argv[8], "put") && argc == 11) {
-		other = fopen(argv[9 + 1], "rb");
-		if (!other)
-			return fail("open the input", -1);
-		r = sieffs_open(&vol, argv[9], SIEFFS_O_WRONLY | SIEFFS_O_CREAT | SIEFFS_O_TRUNC, piece, &f);
-		if (r)
-			return fail("open", r);
-		buf = malloc(65536);
-		while ((n = (long)fread(buf, 1, 65536, other)) > 0) {
-			r = sieffs_write(&f, buf, (uint32_t)n);
-			if (r != n)
-				return fail("write", r);
-		}
-		fclose(other);
-		r = sieffs_close(&f);
-		if (r)
-			return fail("close", r);
+		if (put_file(argv[9], argv[10]))
+			return 1;
 	} else if (!strcmp(argv[8], "mkdir") && argc == 10) {
 		if ((r = sieffs_mkdir(&vol, argv[9])))
 			return fail("mkdir", r);
@@ -266,7 +325,7 @@ int main(int argc, char **argv) {
 		printf("size %u attributes %04x time %08x\n", st.size, st.attributes, st.time);
 		return 0;
 	} else {
-		fprintf(stderr, "sieffsimg: unknown command\\n");
+		fprintf(stderr, "sieffsimg: unknown command\n");
 		return 2;
 	}
 	return save(&im);
