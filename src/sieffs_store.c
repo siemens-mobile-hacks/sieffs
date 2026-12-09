@@ -136,12 +136,17 @@ typedef struct run {
 	uint32_t addr;  /* of the run in the block */
 } run_t;
 
-/* The run that holds byte o from 0 of the inline part: the (o / 16)th slot from the lowest. */
+/*
+ * The run that holds byte o of the inline part. The bytes are cut into runs of 16 from the
+ * record's end, so each run ends where its slot's first 16 bytes end and only the first run is
+ * short: the run s slots from the lowest holds the bytes up to n - 16 (m - s - 1).
+ */
 static void run_of(const sieffs_volume_t *vol, uint32_t fit, uint32_t size, uint32_t o, run_t *r) {
-	uint32_t n = size - head_size(vol, size), slot = o / ELKA_DATA;
-	r->off = slot * ELKA_DATA;
-	r->len = n - r->off < ELKA_DATA ? n - r->off : ELKA_DATA;
-	r->addr = fit - ELKA_UNIT * ((n + ELKA_DATA - 1) / ELKA_DATA - slot) + ELKA_DATA - r->len;
+	uint32_t n = size - head_size(vol, size), m = (n + ELKA_DATA - 1) / ELKA_DATA;
+	uint32_t s = m - 1 - (n - 1 - o) / ELKA_DATA;   /* the run's number from the lowest */
+	r->off = n > ELKA_DATA * (m - s) ? n - ELKA_DATA * (m - s) : 0;
+	r->len = n - ELKA_DATA * (m - s - 1) - r->off;
+	r->addr = fit - ELKA_UNIT * (m - s) + (r->off ? 0 : ELKA_DATA - r->len);
 }
 
 static void first_run(const sieffs_volume_t *vol, uint32_t fit, uint32_t size, run_t *r) {
@@ -304,7 +309,7 @@ static int scan_block(sieffs_volume_t *vol, uint32_t bi) {
 		b->nentries++;
 		b->first_fit = off;
 		if (e.flags == F_VALID) {
-			rec_loc_t loc = {bi, off, e.size, e.data}, prev;
+			rec_loc_t loc = {bi, off, e.size, e.data}, prev = {0, 0, 0, 0};
 			/* Two records of one id, as a cut of power leaves between a record's C0 and its
 			 * old entry's deletion: the one read last is kept, as the firmware keeps it (W2). */
 			if (index_get(vol, e.id, &prev)) {

@@ -21,6 +21,12 @@ test: $(SRC) $(wildcard tests/*.c tests/*.h)
 	$(CC) $(CFLAGS) -fsanitize=address,undefined -fno-omit-frame-pointer -Isrc -Itests $(SRC) tests/nor_sim.c tests/test_sieffs.c -o build/test_sieffs
 	ASAN_OPTIONS=detect_leaks=0 build/test_sieffs
 
+build/sieffsimg: $(SRC) include/sieffs.h src/sieffs_internal.h tools/sieffsimg.c
+	@mkdir -p build
+	$(CC) $(CFLAGS) -Isrc tools/sieffsimg.c $(SRC) -o $@
+
+img: build/sieffsimg
+
 clean:
 	rm -rf build lib
-.PHONY: test clean
+.PHONY: test img clean

@@ -1,0 +1,273 @@
+/* SPDX-License-Identifier: MIT */
+/*
+ * sieffsimg: the driver on an image of one volume, for checks against other implementations.
+ *
+ *   sieffsimg IMAGE OFFSET BLOCK_SIZE NBLOCKS ELKA|SGOLD2 NAME CHUNK ls [PATH]
+ *   sieffsimg ... get PATH OUT          writes a file of the volume to OUT
+ *   sieffsimg ... put PATH IN           writes IN to the volume as PATH
+ *   sieffsimg ... mkdir PATH | rm PATH | mv FROM TO | stat PATH
+ *   sieffsimg ... gc | info
+ *
+ * OFFSET, BLOCK_SIZE and NBLOCKS are hexadecimal or decimal; the volume's blocks must be one
+ * behind the other in the image. What a command changes is written back to IMAGE unless the
+ * environment SIEFFSIMG_RO is set.
+ */
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include "sieffs.h"
+
+#define SLOTS 32768u
+
+static uint32_t keys[SLOTS], vals[SLOTS];
+static sieffs_block_t blocks[512];
+static uint8_t scratch[8192], piece[4096];
+static sieffs_volume_t vol;
+
+typedef struct image {
+	uint8_t *data;
+	FILE *file;
+	long size;
+	uint32_t *blocks;   /* where each block is in the image: SIEFFSIMG_MAP, else one run from OFFSET */
+} image_t;
+
+/* The driver's offset, in the volume, to one in the image. */
+static uint32_t at(sieffs_flash_t *f, uint32_t off) {
+	image_t *im = f->ctx;
+	return im->blocks[off / f->block_size] + off % f->block_size;
+}
+
+static int img_read(sieffs_flash_t *f, uint32_t off, void *buf, uint32_t len) {
+	image_t *im = f->ctx;
+	off = at(f, off);
+	if (off + len > (uint32_t)im->size)
+		return -1;
+	memcpy(buf, im->data + off, len);
+	return 0;
+}
+
+static int img_program(sieffs_flash_t *f, uint32_t off, const void *buf, uint32_t len) {
+	image_t *im = f->ctx;
+	const uint8_t *b = buf;
+	off = at(f, off);
+	if (off + len > (uint32_t)im->size)
+		return -1;
+	for (uint32_t i = 0; i < len; i++)
+		if ((im->data[off + i] & b[i]) != b[i]) {
+			fprintf(stderr, "sieffsimg: a program would set a bit at 0x%x\n", off + i);
+			return -1;
+		}
+	memcpy(im->data + off, b, len);
+	return 0;
+}
+
+static int img_erase(sieffs_flash_t *f, uint32_t block) {
+	image_t *im = f->ctx;
+	uint32_t off = im->blocks[block];
+	if (off + f->block_size > (uint32_t)im->size)
+		return -1;
+	memset(im->data + off, 0xFF, f->block_size);
+	return 0;
+}
+
+static int fail(const char *what, int r) {
+	fprintf(stderr, "sieffsimg: %s -> %d\n", what, r);
+	return 1;
+}
+
+static void list(const char *path) {
+	sieffs_dir_t d;
+	sieffs_dirent_t e;
+	char child[1024];
+	if (sieffs_opendir(&vol, path, &d))
+		return;
+	while (sieffs_readdir(&d, &e) > 0) {
+		snprintf(child, sizeof(child), "%s%s%s", path, strcmp(path, "/") ? "/" : "", e.name);
+		printf("%s\t%u\t%s\n", child, e.size, e.is_dir ? "d" : "f");
+		if (e.is_dir)
+			list(child);
+	}
+	sieffs_closedir(&d);
+}
+
+/* Every file with a checksum of its bytes: PATH, size, FNV-1a. */
+static uint32_t fnv(const uint8_t *b, uint32_t n, uint32_t h) {
+	for (uint32_t i = 0; i < n; i++)
+		h = (h ^ b[i]) * 16777619u;
+	return h;
+}
+
+static void hashes(const char *path) {
+	sieffs_dir_t d;
+	sieffs_dirent_t e;
+	char child[1024];
+	if (sieffs_opendir(&vol, path, &d))
+		return;
+	while (sieffs_readdir(&d, &e) > 0) {
+		snprintf(child, sizeof(child), "%s%s%s", path, strcmp(path, "/") ? "/" : "", e.name);
+		if (e.is_dir) {
+			hashes(child);
+		} else {
+			sieffs_file_t f;
+			uint32_t h = 2166136261u, size = 0;
+			int n;
+			if (sieffs_open(&vol, child, SIEFFS_O_RDONLY, NULL, &f)) {
+				printf("%s\tERROR\n", child);
+				continue;
+			}
+			while ((n = sieffs_read(&f, piece, sizeof(piece))) > 0)
+				h = fnv(piece, (uint32_t)n, h), size += (uint32_t)n;
+			sieffs_close(&f);
+			printf("%s\t%u\t%08x%s\n", child, size, n < 0 ? 0 : h, n < 0 ? "\tREADERROR" : "");
+		}
+	}
+	sieffs_closedir(&d);
+}
+
+static int save(image_t *im) {
+	if (getenv("SIEFFSIMG_RO"))
+		return 0;
+	if (fseek(im->file, 0, SEEK_SET) || fwrite(im->data, 1, (size_t)im->size, im->file) != (size_t)im->size)
+		return fail("write the image", -1);
+	return 0;
+}
+
+static int number(const char *s) {
+	return (int)strtoul(s, NULL, 0);
+}
+
+int main(int argc, char **argv) {
+	image_t im;
+	sieffs_flash_t flash;
+	sieffs_config_t cfg;
+	sieffs_stat_t st;
+	sieffs_file_t f;
+	FILE *other;
+	long n;
+	int r, ro = getenv("SIEFFSIMG_RO") != NULL;
+	uint8_t *buf;
+
+	if (argc < 7) {
+		fprintf(stderr, "usage: sieffsimg IMAGE OFFSET BLOCK_SIZE NBLOCKS ELKA|SGOLD2 NAME CHUNK COMMAND [ARGS]\n");
+		return 2;
+	}
+	memset(&im, 0, sizeof(im));
+	memset(&flash, 0, sizeof(flash));
+	memset(&cfg, 0, sizeof(cfg));
+	im.file = fopen(argv[1], ro ? "rb" : "r+b");
+	if (!im.file || fseek(im.file, 0, SEEK_END) || (im.size = ftell(im.file)) < 0)
+		return fail("open the image", -1);
+	im.data = malloc((size_t)im.size);
+	if (!im.data || fseek(im.file, 0, SEEK_SET) || fread(im.data, 1, (size_t)im.size, im.file) != (size_t)im.size)
+		return fail("read the image", -1);
+	flash.ctx = &im;
+	flash.read = img_read;
+	flash.program = img_program;
+	flash.erase = img_erase;
+	flash.base = (uint32_t)strtoul(argv[2], NULL, 0);
+	flash.block_size = (uint32_t)strtoul(argv[3], NULL, 0);
+	flash.nblocks = (uint32_t)number(argv[4]);
+	/* SIEFFSIMG_MAP names a file with the image offset of every block, one a line. */
+	{
+		const char *map = getenv("SIEFFSIMG_MAP");
+		FILE *mf = map ? fopen(map, "r") : NULL;
+		im.blocks = malloc(flash.nblocks * sizeof(uint32_t) + 4);
+		for (uint32_t i = 0; i < flash.nblocks; i++)
+			im.blocks[i] = flash.base + i * flash.block_size;
+		if (map && !mf)
+			return fail("open the block map", -1);
+		if (mf) {
+			unsigned long v;
+			for (uint32_t i = 0; i < flash.nblocks && fscanf(mf, "%lx", &v) == 1; i++)
+				im.blocks[i] = (uint32_t)v;
+			fclose(mf);
+		}
+	}
+	cfg.layout = !strcmp(argv[5], "ELKA") ? SIEFFS_LAYOUT_ELKA : SIEFFS_LAYOUT_SGOLD2;
+	cfg.name = argv[6];
+	cfg.chunk_size = (uint32_t)strtoul(argv[7], NULL, 0);
+	cfg.index.keys = keys;
+	cfg.index.vals = vals;
+	cfg.index.n = SLOTS;
+	cfg.blocks = blocks;
+	cfg.scratch = scratch;
+	cfg.scratch_size = sizeof(scratch);
+	if (flash.nblocks > sizeof(blocks) / sizeof(blocks[0]))
+		return fail("too many blocks for this tool", -1);
+	r = sieffs_mount(&vol, &flash, &cfg);
+	if (r)
+		return fail("mount", r);
+	if (argc < 8)
+		return 2;
+	if (!strcmp(argv[8], "ls")) {
+		list(argc > 9 ? argv[9] : "/");
+		return 0;
+	}
+	if (!strcmp(argv[8], "hash")) {
+		hashes(argc > 9 ? argv[9] : "/");
+		return 0;
+	}
+	if (!strcmp(argv[8], "info")) {
+		uint32_t total, freeb;
+		sieffs_statvfs(&vol, &total, &freeb);
+		printf("formatted %d readonly %d records %u chunk %u total %u free %u\n", sieffs_formatted(&vol), vol.readonly,
+		       vol.nrecords, vol.chunk_size, total, freeb);
+		return 0;
+	}
+	if (ro) {
+		fprintf(stderr, "sieffsimg: SIEFFSIMG_RO is set\\n");
+		return 1;
+	}
+	if (!strcmp(argv[8], "get") && argc == 11) {
+		r = sieffs_open(&vol, argv[9], SIEFFS_O_RDONLY, NULL, &f);
+		if (r)
+			return fail("open", r);
+		other = fopen(argv[10], "wb");
+		buf = malloc(65536);
+		while ((n = sieffs_read(&f, buf, 65536)) > 0)
+			fwrite(buf, 1, (size_t)n, other);
+		sieffs_close(&f);
+		fclose(other);
+		return n < 0 ? fail("read", (int)n) : 0;
+	}
+	if (!strcmp(argv[8], "put") && argc == 11) {
+		other = fopen(argv[9 + 1], "rb");
+		if (!other)
+			return fail("open the input", -1);
+		r = sieffs_open(&vol, argv[9], SIEFFS_O_WRONLY | SIEFFS_O_CREAT | SIEFFS_O_TRUNC, piece, &f);
+		if (r)
+			return fail("open", r);
+		buf = malloc(65536);
+		while ((n = (long)fread(buf, 1, 65536, other)) > 0) {
+			r = sieffs_write(&f, buf, (uint32_t)n);
+			if (r != n)
+				return fail("write", r);
+		}
+		fclose(other);
+		r = sieffs_close(&f);
+		if (r)
+			return fail("close", r);
+	} else if (!strcmp(argv[8], "mkdir") && argc == 10) {
+		if ((r = sieffs_mkdir(&vol, argv[9])))
+			return fail("mkdir", r);
+	} else if (!strcmp(argv[8], "rm") && argc == 10) {
+		if ((r = sieffs_unlink(&vol, argv[9])) && (r = sieffs_rmdir(&vol, argv[9])))
+			return fail("rm", r);
+	} else if (!strcmp(argv[8], "mv") && argc == 11) {
+		if ((r = sieffs_rename(&vol, argv[9], argv[10])))
+			return fail("mv", r);
+	} else if (!strcmp(argv[8], "gc")) {
+		if ((r = sieffs_gc(&vol, 0)) < 0)
+			return fail("gc", r);
+		printf("reclaimed %d\n", r);
+	} else if (!strcmp(argv[8], "stat") && argc == 10) {
+		if ((r = sieffs_stat(&vol, argv[9], &st)))
+			return fail("stat", r);
+		printf("size %u attributes %04x time %08x\n", st.size, st.attributes, st.time);
+		return 0;
+	} else {
+		fprintf(stderr, "sieffsimg: unknown command\\n");
+		return 2;
+	}
+	return save(&im);
+}
