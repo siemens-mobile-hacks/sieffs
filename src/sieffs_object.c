@@ -697,7 +697,6 @@ int sieffs_truncate(sieffs_file_t *file, uint32_t size) {
 		/* Zeros, a piece at a time: write() takes a NULL buffer as zeros. */
 		saved = file->pos;
 		file->pos = hdr.size;
-		for (uint32_t i = 0; i < vol->chunk_size; i++)
 		while (file->size < size) {
 			uint32_t to_end = vol->chunk_size - file->pos % vol->chunk_size, n = size - file->pos;
 			if (n > to_end)
@@ -723,24 +722,24 @@ int sieffs_truncate(sieffs_file_t *file, uint32_t size) {
 	drop = old_next;
 	if (pieces >= 2) {
 		rec_loc_t loc;
-		part_t p;
+		part_t last;
 		uint32_t part = old_next;
 		for (uint32_t k = 1; k < pieces - 1 && part <= ID_MAX; k++) {
-			if (part_read(vol, part, &p))
+			if (part_read(vol, part, &last))
 				return SIEFFS_ERR_IO;
-			part = p.next;
+			part = last.next;
 		}
-		if (part > ID_MAX || part_read(vol, part, &p))
+		if (part > ID_MAX || part_read(vol, part, &last))
 			return SIEFFS_ERR_IO;
 		if (st_locate(vol, part, &loc))
 			return SIEFFS_ERR_IO;
-		drop = p.next;
-		if (p.next != ID_NONE) {
+		drop = last.next;
+		if (last.next != ID_NONE) {
 			uint8_t *b = vol->scratch;
-			put32(b, p.id);
-			put32(b + 4, p.prev);
+			put32(b, last.id);
+			put32(b + 4, last.prev);
 			put32(b + 8, ID_NONE);
-			r = st_write_record(vol, p.id, b, PART_SIZE);
+			r = st_write_record(vol, last.id, b, PART_SIZE);
 			if (r)
 				return r;
 		}
