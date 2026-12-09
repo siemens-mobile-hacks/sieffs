@@ -100,7 +100,7 @@ uint32_t st_fit_size(const sieffs_volume_t *vol, uint32_t size) {
 /* What a record takes of the data area. */
 static uint32_t data_size(const sieffs_volume_t *vol, uint32_t size) {
 	if (!is_elka(vol))
-		return size;
+		return (size + 1) & ~1u;   /* the next record starts on a word */
 	return (head_size(vol, size) + ELKA_REGION - 1) & ~(ELKA_REGION - 1);
 }
 
@@ -612,10 +612,19 @@ static int program_data(sieffs_volume_t *vol, uint32_t bi, uint32_t fit, uint32_
 	int r = SIEFFS_OK;
 
 	for (uint32_t o = 0; !r && o < head; o += ELKA_REGION) {
-		uint32_t len = head - o < ELKA_REGION ? head - o : ELKA_REGION;
-		if (!is_elka(vol))
-			len = head - o;
-		r = st_program(vol, base + data_off + o, data + o, len);
+		const uint8_t *src = data + o;
+		uint32_t len = head - o;
+		if (is_elka(vol) && len > ELKA_REGION)
+			len = ELKA_REGION;
+		if (len & 1) {
+			/* An odd tail is programmed with one erased byte more: the flash takes words. */
+			for (uint32_t i = 0; i < len; i++)
+				image[i] = src[i];
+			image[len] = 0xFF;
+			src = image;
+			len++;
+		}
+		r = st_program(vol, base + data_off + o, src, len);
 	}
 	if (r || !n)
 		return r;
@@ -625,7 +634,9 @@ static int program_data(sieffs_volume_t *vol, uint32_t bi, uint32_t fit, uint32_
 		run_t run;
 		uint32_t start, span;
 		first_run(vol, fit, size, &run);
-		start = run.addr;
+		/* The image starts at the lowest run's first byte, one earlier when that is odd, so
+		 * that every program has an even address and length, as the flash takes them. */
+		start = run.addr & ~1u;
 		span = fit - start;
 		for (uint32_t i = 0; i < span; i++)
 			image[i] = 0xFF;

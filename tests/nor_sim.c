@@ -23,6 +23,11 @@ static int check(nor_sim_t *s, uint32_t off, const uint8_t *buf, uint32_t len) {
 		snprintf(s->why, sizeof(s->why), "program outside the flash: %u + %u", off, len);
 		return -1;
 	}
+	/* Programs have an even address and length (the word is the chip's unit). */
+	if ((off & 1) || (len & 1)) {
+		snprintf(s->why, sizeof(s->why), "program of %u bytes at 0x%x is not made of words", len, off);
+		return -1;
+	}
 	for (uint32_t i = 0; i < len; i++) {
 		if ((s->data[off + i] & buf[i]) != buf[i]) {
 			snprintf(s->why, sizeof(s->why), "program sets a bit at 0x%x: %02x -> %02x", off + i, s->data[off + i], buf[i]);
