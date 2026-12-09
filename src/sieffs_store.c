@@ -99,8 +99,9 @@ uint32_t st_fit_size(const sieffs_volume_t *vol, uint32_t size) {
 
 /* What a record takes of the data area. */
 static uint32_t data_size(const sieffs_volume_t *vol, uint32_t size) {
-	uint32_t head = head_size(vol, size);
-	return (head + ELKA_REGION - 1) & ~(ELKA_REGION - 1);
+	if (!is_elka(vol))
+		return size;
+	return (head_size(vol, size) + ELKA_REGION - 1) & ~(ELKA_REGION - 1);
 }
 
 /* What a record takes of a block in all. */
@@ -114,13 +115,14 @@ static int size_ok(const sieffs_volume_t *vol, uint32_t size) {
 }
 
 /* Whether a record lies in its block as it must be to be read. */
-static int entry_in_block(const sieffs_volume_t *vol, const entry_t *e) {
-	uint32_t bs = vol->flash->block_size;
-	if (!size_ok(vol, e->size))
+/* Whether a record lies in its block as it must be to be read: its data in the data area, under
+ * the slots its entry and inline bytes take (fit is the entry's offset). */
+static int entry_in_block(const sieffs_volume_t *vol, const entry_t *e, uint32_t fit) {
+	if (!size_ok(vol, e->size) || fit < st_fit_size(vol, e->size))
 		return 0;
 	if (!is_elka(vol))
-		return e->data >= 16 && e->data + e->size <= bs;
-	return e->data + data_size(vol, e->size) <= bs - 2 * ELKA_UNIT - st_fit_size(vol, e->size);
+		return e->data >= 16 && e->data + e->size <= fit;
+	return e->data + data_size(vol, e->size) <= fit - st_fit_size(vol, e->size) + ELKA_UNIT;
 }
 
 /*
@@ -152,13 +154,20 @@ static uint32_t slot_of(uint32_t id, uint32_t nslots) {
 	return id * 2654435761u >> (__builtin_clz(nslots) + 1);
 }
 
+/* An entry's place in the 32 bits of the index: the block, and the entry's offset in the block,
+ * a multiple of 32 on ELKA and any offset on SGOLD2 (up to 1 MiB blocks). */
 static uint32_t encode(const sieffs_volume_t *vol, const rec_loc_t *loc) {
-	return loc->block << 16 | (loc->fit >> (is_elka(vol) ? 5 : 4));
+	return is_elka(vol) ? loc->block << 16 | loc->fit >> 5 : loc->block << 20 | loc->fit;
 }
 
 static void decode(const sieffs_volume_t *vol, uint32_t v, rec_loc_t *loc) {
-	loc->block = v >> 16;
-	loc->fit = (v & 0xFFFF) << (is_elka(vol) ? 5 : 4);
+	if (is_elka(vol)) {
+		loc->block = v >> 16;
+		loc->fit = (v & 0xFFFF) << 5;
+	} else {
+		loc->block = v >> 20;
+		loc->fit = v & 0xFFFFF;
+	}
 }
 
 static int index_get(const sieffs_volume_t *vol, uint32_t id, rec_loc_t *loc) {
@@ -255,7 +264,7 @@ static int header_read(const sieffs_volume_t *vol, uint32_t block, uint8_t name[
 static int scan_block(sieffs_volume_t *vol, uint32_t bi) {
 	sieffs_block_t *b = &vol->blocks[bi];
 	uint32_t base = block_off(vol, bi), off = fit_top(vol);
-	int damaged = 0;
+	int damaged = 0, r;
 	entry_t e;
 	uint8_t raw[16];
 
@@ -269,6 +278,9 @@ static int scan_block(sieffs_volume_t *vol, uint32_t bi) {
 
 	while (off + unit(vol) > unit(vol)) {
 		uint32_t cost, end;
+		/* The FIT ends where the data area begins; under the oldest entry all is erased. */
+		if (off < b->data_end)
+			break;
 		if (st_read(vol, base + off, raw, 16))
 			return SIEFFS_ERR_IO;
 		e.flags = get32(raw);
@@ -277,7 +289,11 @@ static int scan_block(sieffs_volume_t *vol, uint32_t bi) {
 		e.data = get32(raw + 12);
 		if (e.flags == F_FREE && e.id == F_FREE && e.size == F_FREE && e.data == F_FREE)
 			break;
-		if (!entry_in_block(vol, &e)) {
+		/* A write a cut of power stopped after its first program: the state alone is there.
+		 * Nothing lies under it, and the next entry takes its place. */
+		if ((e.flags == F_WRITING || e.flags == F_MID) && !size_ok(vol, e.size))
+			break;
+		if (!entry_in_block(vol, &e, off)) {
 			damaged = 1;
 			break;
 		}
@@ -288,20 +304,23 @@ static int scan_block(sieffs_volume_t *vol, uint32_t bi) {
 		b->nentries++;
 		b->first_fit = off;
 		if (e.flags == F_VALID) {
-			rec_loc_t loc = {bi, off, e.size, e.data};
-			if (index_get(vol, e.id, &loc)) {
-				/* Two records of one id: the first read is kept, as the firmware keeps the
-				 * one it read last. */
-				damaged = 1;
-				b->dead_bytes += cost;
-			} else {
-				int r = index_put(vol, e.id, &loc);
-				if (r)
-					return r;
-				b->valid++;
-				b->valid_bytes += cost;
-				vol->total_bytes += cost;
+			rec_loc_t loc = {bi, off, e.size, e.data}, prev;
+			/* Two records of one id, as a cut of power leaves between a record's C0 and its
+			 * old entry's deletion: the one read last is kept, as the firmware keeps it (W2). */
+			if (index_get(vol, e.id, &prev)) {
+				sieffs_block_t *pb = &vol->blocks[prev.block];
+				uint32_t pcost = st_cost(vol, prev.size);
+				pb->valid--;
+				pb->valid_bytes -= pcost;
+				pb->dead_bytes += pcost;
+				vol->total_bytes -= pcost;
 			}
+			r = index_put(vol, e.id, &loc);
+			if (r)
+				return r;
+			b->valid++;
+			b->valid_bytes += cost;
+			vol->total_bytes += cost;
 		} else {
 			/* Deleted, or a write that a cut of power stopped (W2). */
 			b->dead_bytes += cost;
@@ -496,13 +515,18 @@ int st_gc(sieffs_volume_t *vol) {
 		uint32_t base = block_off(vol, src), off = fit_top(vol), size, id, d;
 		for (d = 0; d < depth; d++) {
 			size = rd32(vol, base + off + 8);
+			/* An entry a cut of power left with its state alone ends the FIT. */
+			if (!size_ok(vol, size) && (rd32(vol, base + off) & F_MID) == F_MID) {
+				off = 0;
+				break;
+			}
 			if (!size_ok(vol, size)) {
 				r = SIEFFS_ERR_TOOBIG;
 				break;
 			}
 			off -= st_fit_size(vol, size);
-			/* Under the oldest entry all is erased: a state word of all ones ends the FIT. */
-			if (off < unit(vol) || rd32(vol, base + off) == F_FREE) {
+			/* Under the oldest entry all is erased, or the data area begins there. */
+			if (off < b->data_end || rd32(vol, base + off) == F_FREE) {
 				off = 0;   /* past the oldest entry */
 				break;
 			}
@@ -511,6 +535,12 @@ int st_gc(sieffs_volume_t *vol) {
 			break;
 		size = rd32(vol, base + off + 8);
 		id = rd32(vol, base + off + 4);
+		if (!size_ok(vol, size)) {
+			/* An entry with its state alone is the end; anything else is not read. */
+			if ((rd32(vol, base + off) & F_MID) != F_MID)
+				r = SIEFFS_ERR_TOOBIG;
+			break;
+		}
 		if (rd32(vol, base + off) == F_VALID) {
 			rec_loc_t loc = {src, off, size, rd32(vol, base + off + 12)};
 			if (size > REC_MAX) {

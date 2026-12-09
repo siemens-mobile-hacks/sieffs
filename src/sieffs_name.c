@@ -54,14 +54,14 @@ int nm_from_utf8_n(const char *utf8, uint32_t len, sieffs_name_t *name) {
 		} else {
 			return SIEFFS_ERR_INVAL;
 		}
-		if (c < min)
-			return SIEFFS_ERR_INVAL;
 		while (rest--) {
 			if (i >= size || (s[i] & 0xC0) != 0x80)
 				return SIEFFS_ERR_INVAL;
 			c = c << 6 | (s[i] & 0x3F);
 			i++;
 		}
+		if (c < min)
+			return SIEFFS_ERR_INVAL;   /* overlong */
 		if (c >= 0xD800 && c < 0xE000)
 			return SIEFFS_ERR_INVAL;
 		if (c >= 0x10000) {

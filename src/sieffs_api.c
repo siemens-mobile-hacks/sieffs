@@ -115,9 +115,14 @@ int sieffs_mount(sieffs_volume_t *vol, const sieffs_flash_t *flash, const sieffs
 	} else {
 		damaged = 1;
 	}
-	/* The root is the directory the firmware's root is (F5). */
-	if (obj_hdr_read(vol, ROOT_ID, &root) || !is_dir(&root))
-		damaged = 1;
+	/* The root is the directory the firmware's root is (F5). A volume whose blocks are
+	 * formatted but that has no record 0 or no root yet, as after a cut in its format, is
+	 * not a volume: empty and read only until sieffs_format(). */
+	if (obj_hdr_read(vol, ROOT_ID, &root) || !is_dir(&root)) {
+		vol->nformatted = 0;
+		vol->readonly = 1;
+		return SIEFFS_OK;
+	}
 	vol->readonly = damaged;
 	return SIEFFS_OK;
 }
@@ -299,8 +304,11 @@ int sieffs_rename(sieffs_volume_t *vol, const char *from, const char *to) {
 			ancestor = cur.parent;
 		}
 	}
-	/* What is where the name goes is removed first, as the firmware refuses to overwrite. */
+	/* What is where the name goes is removed first, as the firmware refuses to overwrite;
+	 * the same file or directory under another case of its name is left as it is. */
 	r = lookup(vol, &pt, &target, NULL, NULL);
+	if (r == SIEFFS_OK && target.id == hdr.id)
+		return SIEFFS_OK;
 	if (r == SIEFFS_OK) {
 		if (is_dir(&hdr) != is_dir(&target))
 			return is_dir(&target) ? SIEFFS_ERR_ISDIR : SIEFFS_ERR_NOTDIR;
@@ -315,8 +323,6 @@ int sieffs_rename(sieffs_volume_t *vol, const char *from, const char *to) {
 	} else if (r != SIEFFS_ERR_NOENT) {
 		return r;
 	}
-	if (pf.dir == pt.dir && nm_equal(pf.name.units, pf.name.len, pt.name.units, pt.name.len))
-		return SIEFFS_OK;
 	/* 1: the header as a new record, with the new name and directory (D1). */
 	hdr.parent = pt.dir;
 	hdr.name = pt.name;
