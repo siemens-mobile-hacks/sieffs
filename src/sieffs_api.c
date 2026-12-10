@@ -123,6 +123,12 @@ int sieffs_mount(sieffs_volume_t *vol, const sieffs_flash_t *flash, const sieffs
 		vol->readonly = 1;
 		return SIEFFS_OK;
 	}
+	/* A new id follows the highest one the volume has (F10): the firmware gives out the first
+	 * free even id after the last one it gave, and never goes back over old files' ids. */
+	vol->last_id = FIRST_ID - 2;
+	for (uint32_t k = 0; k < vol->nslots; k++)
+		if (vol->keys[k] != ID_NONE && vol->keys[k] > vol->last_id && vol->keys[k] <= ID_MAX)
+			vol->last_id = vol->keys[k] & ~1u;
 	vol->readonly = damaged;
 	return SIEFFS_OK;
 }
@@ -152,18 +158,38 @@ int sieffs_format(sieffs_volume_t *vol) {
 	r = st_format_all(vol);
 	if (r)
 		return r;
-	/* Record 0: what the firmware writes after a format. */
-	put32(b, 4);
+	/* Record 0: what the firmware writes after a format (F11): the stock dumps' volumes all hold
+	 * these words, the last two those of a volume of 2048 byte pieces, or of 4096 byte ones. */
+	put32(b, 0x00000400u);
 	put32(b + 4, vol->chunk_size);
 	put32(b + 8, 0x001A0100u);
-	put32(b + 12, 0x00A00C00u);
-	put32(b + 16, 0x0D368000u);
+	put32(b + 12, 0x00A0000Cu);
+	put32(b + 16, vol->chunk_size == 4096u ? 0x80003615u : 0x0D360080u);
 	r = st_write_record(vol, CONFIG_ID, b, 20);
 	if (r)
 		return r;
-	for (uint32_t i = 0; i < DIR_RECORD; i++)
-		b[i] = 0xFF;
-	r = st_write_record(vol, ROOT_ID + 1, b, DIR_RECORD);
+	/* The firmware's own records after a format, in its order (M1): without them it takes a
+	 * volume for not initialised and builds its root anew, dropping what is in it. Record 3
+	 * holds a time and a 1; record 1 a table of twenty (0x00050000, id), the ids 150 to 188;
+	 * record 4 the words below. The driver leaves the three alone afterwards. */
+	put32(b, vol->time);
+	put32(b + 4, 1);
+	r = st_write_record(vol, 3, b, 8);
+	if (r)
+		return r;
+	for (uint32_t i = 0; i < 20; i++) {
+		put32(b + 8 * i, i == 19 ? 0x00053333u : 0x00050000u);
+		put32(b + 8 * i + 4, 150 + 2 * i);
+	}
+	r = st_write_record(vol, 1, b, 160);
+	if (r)
+		return r;
+	for (uint32_t i = 0; i < 100; i++)
+		b[i] = 0;
+	put32(b, 110);
+	put32(b + 4, 128);
+	put32(b + 64, 0x144);
+	r = st_write_record(vol, 4, b, 100);
 	if (r)
 		return r;
 	root.id = ROOT_ID;
@@ -175,7 +201,11 @@ int sieffs_format(sieffs_volume_t *vol) {
 	root.name.len = 1;
 	root.name.units[0] = '\\';
 	r = obj_hdr_write(vol, &root);
-	return r;
+	if (r)
+		return r;
+	for (uint32_t i = 0; i < DIR_RECORD; i++)
+		b[i] = 0xFF;
+	return st_write_record(vol, ROOT_ID + 1, b, DIR_RECORD);
 }
 
 /* ---------------------------------------------------------------- files */

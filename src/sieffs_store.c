@@ -482,8 +482,10 @@ static int fits(const sieffs_volume_t *vol, const sieffs_block_t *b, uint32_t si
 	if (!is_elka(vol))
 		return b->data_end + size + 16 <= b->fit_next;
 	{
-		/* The record's lowest slot, under its entry and data slots, must stay above the data. */
-		return b->fit_next - st_fit_size(vol, size) >= b->data_end + data_size(vol, size);
+		/* The record's lowest slot, under its entry and data slots, must stay above the data,
+		 * with one slot left free: the firmware never fills a block to its last slot (every
+		 * block of the stock dumps keeps 0x20 bytes), and a block without it stalls it. */
+		return b->fit_next - st_fit_size(vol, size) - ELKA_UNIT >= b->data_end + data_size(vol, size);
 	}
 }
 
@@ -803,6 +805,6 @@ int st_format_all(sieffs_volume_t *vol) {
 	vol->total_bytes = 0;
 	vol->capacity = (uint32_t)vol->nformatted * (vol->flash->block_size - (is_elka(vol) ? 2 * ELKA_UNIT : 32u));
 	vol->capacity_usable = vol->capacity > vol->flash->block_size ? vol->capacity - vol->flash->block_size : 0;
-	vol->last_id = FIRST_ID;
+	vol->last_id = FIRST_ID - 2;   /* the first id given out is then FIRST_ID, as the firmware's */
 	return r;
 }
