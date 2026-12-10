@@ -96,6 +96,11 @@ static int sim_program(sieffs_flash_t *f, uint32_t off, const void *buf, uint32_
 		return -1;
 	s->ops++;
 	s->programs++;
+	/* Bytes a NOR cell is programmed with again: nothing changes, and it is a waste. */
+	for (uint32_t i = 0; i < len; i++)
+		if (s->data[off + i] != 0xFF && s->data[off + i] == b[i]) {
+			s->again++;
+		}
 	if (check(s, off, b, len)) {
 		s->failed = 1;
 		if (!s->silent)

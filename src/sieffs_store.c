@@ -610,11 +610,15 @@ static int program_data(sieffs_volume_t *vol, uint32_t bi, uint32_t fit, uint32_
 	uint8_t *image = vol->scratch + SCRATCH_IMAGE;
 	int r = SIEFFS_OK;
 
-	for (uint32_t o = 0; !r && o < head; o += ELKA_REGION) {
+	/* On the EL71 the chip programs 1 KiB regions, each at once (F5); on the S75 the whole head
+	 * is one program. */
+	uint32_t step = is_elka(vol) ? ELKA_REGION : head;
+
+	for (uint32_t o = 0; !r && o < head; o += step) {
 		const uint8_t *src = data + o;
 		uint32_t len = head - o;
-		if (is_elka(vol) && len > ELKA_REGION)
-			len = ELKA_REGION;
+		if (len > step)
+			len = step;
 		if (len & 1) {
 			/* An odd tail is programmed with one erased byte more: the flash takes words. */
 			for (uint32_t i = 0; i < len; i++)

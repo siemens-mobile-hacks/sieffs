@@ -792,7 +792,7 @@ static int t_cost(void) {
 	nor_sim_t sim;
 	sieffs_file_t f;
 	static uint8_t data[153616];
-	long one = 0;
+	long one = 0, again = 0;
 	group = "cost";
 	cfg_of(&cfg, (sieffs_layout_t)layout_under_test, CHUNK);
 	OK(format_sim(&sim, &cfg, RULES));
@@ -811,9 +811,21 @@ static int t_cost(void) {
 		OK(sieffs_close(&f));
 		if (pass == 1)
 			one = sim.programs - before;
+		if (!pass)
+			again = sim.again - (long)vol.nrecords - (long)sim.nblocks;
 		if (pass)
 			EQ(sim.programs - before, one);
 	}
+	/* No cell is programmed twice on the way but one byte a record, the entry's state, which
+	 * the state program writes and the entry's program again (W1, steps 1 and 2), a block
+	 * header's at a format, and one byte of the entry the directory takes for the file. On the
+	 * S75's layout the second half of every record once was, the data being programmed in steps
+	 * meant for the EL71's 1 KiB regions. */
+	if (again > 1) {
+		failures++;
+		printf("FAIL cost: %ld bytes of a new file programmed again\n", again);
+	}
+	checks++;
 	if (one > 1153) {
 		failures++;
 		printf("FAIL cost: a 153,616 byte file rewritten takes %ld operations\n", one);
