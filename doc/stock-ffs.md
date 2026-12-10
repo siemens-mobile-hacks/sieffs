@@ -111,9 +111,10 @@ or directory, a **part** (the 12-byte record that chains a file's or a directory
   new one is the first free even id from the last one given out plus 2, on from the beginning
   when the table's end is reached. *(node-sie-ffs `allocatePair`; FUN_a0567700 searches from
   `last + 2` in a bitmap.)*
-- **F11. Record 0** is the configuration. Its first words are `[4, piece size, 0x001A0100,
-  0x00A00C00, 0x0D368000]` as the trace shows the firmware write it after a format of the EL71's
-  `FFS_0`; the piece size is the second word. *(Emulator trace of a format.)*
+- **F11. Record 0**, the configuration, is 20 bytes: `0x00000400`, the piece size,
+  `0x001A0100`, `0x00A0000C`, `0x0D360080`, the last word `0x80003615` on the volumes of 4096
+  byte pieces. *(Every stock dump's six volumes; the stock firmware writes the same after its
+  format. A volume whose record 0 differs is taken by the firmware for not initialised.)*
 - **F12. The root** is the header of id 10, attributes `0x8010`, name `\`; its directory record
   has id 11. *(Stock images.)*
 
@@ -171,9 +172,18 @@ or directory, a **part** (the 12-byte record that chains a file's or a directory
 
 ## Formatting
 
-- **M1.** The firmware formats a volume block by block, then writes the records 0, 3, 1 and 4,
-  then the root's header (id 10) and its directory record (id 11), in that order. *(The trace of
-  a format.)* What the driver writes after a format is in `differences.md`.
+- **M1.** The firmware formats a volume block by block (on an erased region it erases blocks
+  0 to 27 first), then writes the records 0, 3, 1 and 4, then the root's header (id 10) and its
+  directory record (id 11), in that order: the trace of a format. Record 3 is 8 bytes, a time and
+  a 1; record 1 is 160 bytes, twenty pairs of `0x00050000` and the ids 150 to 188 (the last pair
+  `0x00053333`); record 4 is 100 bytes, `110`, `128`, zeros and `0x144` at offset 64. Without
+  records 1, 3 and 4 the firmware builds its root anew over a volume and what was in it is no
+  longer listed.
+- **M2. A block is never filled to its last slot.** Every block of the stock dumps keeps at least
+  one slot between its data area and its lowest entry (0x20 bytes on the EL71, 0x10 on the S75).
+  A block the driver filled to its last slot stalls the stock firmware at boot, on both phones:
+  it clears a directory entry outside any record and then writes nothing more. *(Emulator runs of
+  the stock firmware on volumes the driver had written into.)*
 
 ## Not established
 
@@ -183,3 +193,5 @@ or directory, a **part** (the 12-byte record that chains a file's or a directory
   cleared at 2.18 s: their id written as 0).
 - Whether the stock firmware reclaims a block at boot or only when a write needs room; the
   driver does only the latter.
+- What the firmware keeps in records 1, 3 and 4, and whether it needs them current: the driver
+  writes them once, at a format, and leaves them alone.

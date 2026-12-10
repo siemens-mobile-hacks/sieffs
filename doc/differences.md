@@ -4,17 +4,20 @@ The driver writes what the stock firmware would write, record for record (`stock
 These are the places where it does something else. None changes what a record looks like, so
 the stock firmware and node-sie-ffs read a volume the driver wrote.
 
-- **Formatting writes three records, not six.** The firmware writes the records 0, 3, 1 and 4,
-  then the root's header (10) and its directory record (11) (M1). The driver writes record 0,
-  the root's directory record and the root's header: records 1, 3 and 4 are the firmware's own
-  working data, not part of any file, and a volume without them is read by the stock firmware
-  and by node-sie-ffs. The order of the last two is the reverse of the firmware's: the directory
-  record is complete before the header that points to it is valid.
+- **Formatting writes what the firmware writes** (M1): its six records in its order, with
+  records 1, 3 and 4 as the firmware's format leaves them. The firmware changes the three
+  afterwards; the driver does not, so after the stock firmware has run on a volume they are the
+  firmware's.
+- **Stock partitions, where the phone keeps them.** The driver takes one run of blocks: a
+  volume that lies in two runs (the S75's `FFS_0`) is a run that covers both. In FW89,
+  `tools/fw89.py --data-fs sieffs --data-stock` mounts the phone's three partitions unformatted,
+  `/data` from `FFS_0` and `/ffs1`, `/ffs2` from the others.
 - **A reclaim is run only when a write needs room.** The firmware may also reclaim at boot
   (not established, `stock-ffs.md`). The driver reclaims the block with the most dead bytes when
   no block has room for a record, the least erased first of equals, where the firmware picks the
   block with the most free space (B2). With the driver's placement (B1) the two are the same
   block as a rule: the dead bytes are what a block has free besides its valid records.
+- **A block's last slot stays free** (M2), on both layouts, as the firmware leaves it.
 - **No spare block in the firmware's sense.** The driver leaves one block's worth of capacity
   unused over the volume (`sieffs_statvfs`), which is what the reclaim needs to move a block's
   records elsewhere, and does not keep a named spare.
@@ -37,7 +40,24 @@ the stock firmware and node-sie-ffs read a volume the driver wrote.
   records than the index takes, mounts read only rather than being repaired. The firmware
   repairs some of what a cut of power leaves (`AAAAAA80` states, W2): the driver needs no
   repair, as each state word goes from one state to the next in a single program.
-- **In FW89**, the volume is not where the phones keep `FFS_0` (`A2840000` on the EL71), with
-  their other two volumes beside it, but over FW89's whole data region from `A1800000`: one
-  volume, in the phone's layout, named `FFS_0`. A phone with the stock file system beside it is
-  not the use: FW89 does not run the stock firmware.
+- **In FW89 without `--data-stock`**, the volume is not where the phones keep `FFS_0`
+  (`A2840000` on the EL71), with their other two volumes beside it, but over FW89's whole data
+  region from `A1800000`: one volume, in the phone's layout, named `FFS_0`. A phone that is to
+  boot the stock firmware again takes `--data-stock`.
+
+## Checked against the stock firmware
+
+In the emulator (pmb887x-emu), the stock EL71 and S75 firmware was booted over volumes the
+driver had written, each from the fullflash the volume came from:
+
+- A file the driver adds to the phone's own volume is still listed with the same bytes
+  afterwards, and the firmware's boot is the untouched dump's (operation for operation on the
+  EL71).
+- A volume the driver formats and fills is taken as it is: the firmware builds its `System` tree
+  into it and keeps the driver's files.
+- With FW89 on the stock partitions (`--data-stock`): FW89 mounted all three on both phones,
+  read the stock files, wrote a file into each and deleted a stock file; the stock firmware then
+  booted normally and the three files were there with the same bytes, the deleted one gone.
+- Before the three fixes above (record 0, records 1, 3 and 4, the free slot) the firmware
+  dropped the driver's files or stalled at boot; each fix was found by booting it on what the
+  driver had written.

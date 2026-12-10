@@ -72,7 +72,8 @@ mounts the volume at `OFFSET` of `IMAGE` (blocks one behind the other; a file na
 `tree`, `hash` (each file's size and an FNV-1a of its bytes), `get`, `put`, `mkdir`, `rm`, `mv`,
 `stat`, `info`, `format [tree DIR]`, `gc`. `SIEFFSIMG_RO` keeps the image as it is.
 
-What was checked this way, against node-sie-ffs over flash dumps:
+What was checked this way, against node-sie-ffs over flash dumps (the host tests: 4965 checks,
+255 power cuts on each layout):
 
 - EL71, three volumes: the same number of records, the same trees (320, 94 and 278 entries),
   and 544 of 544 files with the same bytes.
@@ -81,6 +82,13 @@ What was checked this way, against node-sie-ffs over flash dumps:
   (`differences.md`).
 - Both ways: a volume the driver formats and fills from a directory tree, and one it writes
   into, renames in and deletes from, read back by node-sie-ffs with identical files.
+
+## The stock firmware
+
+The stock EL71 and S75 firmware, run in the emulator over volumes the driver wrote, keeps what
+the driver wrote: files added to the phone's own volumes, and a volume the driver formatted. The
+driver can be the phone's file system with the stock one beside it (`doc/differences.md`,
+"Checked against the stock firmware").
 
 ## Documents
 
