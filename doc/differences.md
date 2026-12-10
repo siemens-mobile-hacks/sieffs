@@ -17,16 +17,14 @@ the stock firmware and node-sie-ffs read a volume the driver wrote.
   It takes the block with the most dead bytes, the one with fewer valid records first of equals,
   the least erased first of those (B2 picks the most free space, which for the driver's blocks
   comes to the same, as a block's free space is its dead records and its unused room).
-- **One block is kept empty** (B2), as the firmware keeps its spare: the empty block of a
-  volume is not written to while another block has dead records to reclaim, and a reclaim moves
-  what it takes out of its block into it. Without this, a volume that is full to the last slot
+- **One block is kept empty** (B2), as the firmware keeps its spare. The driver writes at most
+  the volume's capacity less one block (`vol->capacity_usable`), and the empty block of a volume
+  is not written to while another block has dead records to reclaim; a reclaim moves what it
+  takes out of its block into it. Without this, a volume that is full to the last slot
   everywhere, as a used disk of the stock firmware's is, took no more writes: nothing could be
-  moved out of a block to reclaim it. The driver has no named spare beyond that, and does not
-  leave a block's worth of capacity unused.
+  moved out of a block to reclaim it. The spare is whichever block is empty, not a block the
+  headers name.
 - **A block's last slot stays free** (M2), on both layouts, as the firmware leaves it.
-- **No spare block in the firmware's sense.** The driver leaves one block's worth of capacity
-  unused over the volume (`vol->capacity_usable`), which is what the reclaim needs to move a
-  block's records elsewhere, and does not keep a named spare.
 - **The capacity and the free space are told as the firmware tells them** (F13): `sieffs_statvfs`
   gives what the stock firmware answers over OBEX, for the same volume to the byte (the EL71's
   dump: 17,573,880 and 6,435,064; the S75's: 27,085,295 and 8,747,819). That is less than the
@@ -55,7 +53,10 @@ the stock firmware and node-sie-ffs read a volume the driver wrote.
   ordinary names, as they are to the firmware.
 - **Sizes.** A record is at most 4096 bytes, so a piece size of at most 4096, and a name at most
   126 UTF-16 units, as the firmware's. A file is at most 2 GiB less one byte, and its chain
-  needs two ids per piece it has, of the 65536 ids a volume has.
+  needs two ids per piece it has, of the 65536 ids a volume has. The driver's scratch is
+  `sieffs_scratch_size()` bytes, 12,352: a record being composed or moved, a header or image,
+  and the bytes a write was given, kept apart so that a reclaim the write's own placing runs
+  does not overwrite them. A fixed buffer of 8 KiB is too small.
 - **Time.** The driver stamps what it writes with the time the caller last gave
   (`sieffs_set_clock`); it has no clock. The FAT time word is the firmware's.
 - **A rename the power failed in.** The driver renames as the firmware does (D1): new header,
@@ -86,6 +87,19 @@ driver had written, each from the fullflash the volume came from:
 - With FW89 on the stock partitions (`--data-stock`): FW89 mounted all three on both phones,
   read the stock files, wrote a file into each and deleted a stock file; the stock firmware then
   booted normally and the three files were there with the same bytes, the deleted one gone.
+- Each phone from its own dump, with the driver's test tree of 70 files (empty files, 100 B,
+  the 1 KiB boundaries, a 100-unit name, nested directories, 40 files in one directory) put on
+  `FFS_0`: the firmware listed and handed out all 70 unchanged; then it pushed, replaced and
+  deleted files in the driver's directories, and the driver read all three volumes the same as
+  the firmware (EL71 710 files of 710, S75 772 of 772). The free space the firmware tells is
+  `sieffs_statvfs`'s to the byte, before and after its own writes (the S75 not re-read after
+  them). The EL71 firmware reclaimed blocks the driver had reclaimed (7 erased).
+- A cut of power after each of the first flash operations of a new file, a replace, a rename,
+  a delete and a new directory (49 images): the firmware boots on all of them and lists what the
+  driver lists, with two exceptions. Where both an old and a new complete record of one id are on
+  the flash (a cut between W1 steps 5 and 6), the firmware reads the old one and the driver the
+  new one, until the file is written again. A rename cut after its sixth operation is listed
+  under its new name by both, but the firmware cannot read it.
 - Before the three fixes above (record 0, records 1, 3 and 4, the free slot) the firmware
   dropped the driver's files or stalled at boot; each fix was found by booting it on what the
   driver had written.
