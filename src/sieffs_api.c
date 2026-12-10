@@ -366,12 +366,13 @@ int sieffs_rename(sieffs_volume_t *vol, const char *from, const char *to) {
 			ancestor = cur.parent;
 		}
 	}
-	/* What is where the name goes is removed first, as the firmware refuses to overwrite;
-	 * the same file or directory under another case of its name is left as it is. */
+	/* What is where the name goes is removed first, as the firmware refuses to overwrite. The
+	 * same file or directory keeps its name as it is, and takes another case of it as any name. */
 	r = lookup(vol, &pt, &target, NULL, NULL);
-	if (r == SIEFFS_OK && target.id == hdr.id)
-		return SIEFFS_OK;
-	if (r == SIEFFS_OK) {
+	if (r == SIEFFS_OK && target.id == hdr.id) {
+		if (nm_identical(&hdr.name, &pt.name))
+			return SIEFFS_OK;
+	} else if (r == SIEFFS_OK) {
 		if (is_dir(&hdr) != is_dir(&target))
 			return is_dir(&target) ? SIEFFS_ERR_ISDIR : SIEFFS_ERR_NOTDIR;
 		if (is_dir(&target)) {
@@ -419,6 +420,9 @@ int sieffs_stat(sieffs_volume_t *vol, const char *path, sieffs_stat_t *st) {
 	st->size = hdr.size;
 	st->time = hdr.time;
 	st->attributes = hdr.attr;
+	st->name[0] = 0;
+	if (hdr.id != ROOT_ID)
+		nm_to_utf8(hdr.name.units, hdr.name.len, st->name, sizeof st->name);
 	return SIEFFS_OK;
 }
 

@@ -146,6 +146,16 @@ uint16_t nm_hash(const uint16_t *units, uint32_t len) {
 	return (uint16_t)(sum ? sum : 1);
 }
 
+/* Whether two names are the same, case included. */
+int nm_identical(const sieffs_name_t *a, const sieffs_name_t *b) {
+	if (a->len != b->len)
+		return 0;
+	for (uint32_t i = 0; i < a->len; i++)
+		if (a->units[i] != b->units[i])
+			return 0;
+	return 1;
+}
+
 /* Whether two names are the same name to the firmware. */
 int nm_equal(const uint16_t *a, uint32_t alen, const uint16_t *b, uint32_t blen) {
 	if (alen != blen)

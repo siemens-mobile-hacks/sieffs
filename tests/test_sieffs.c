@@ -477,6 +477,20 @@ static int t_dirs(void) {
 	/* Renaming onto itself changes nothing. */
 	OK(sieffs_rename(&vol, "/A/B/X/c/G", "/A/B/X/c/G"));
 	EQ(verify_lit("/A/B/X/c/G", "upper", 5), 1);
+	/* Another case of its own name renames it, in place; stat gives the name as it is kept. */
+	OK(sieffs_rename(&vol, "/A/B/X/c/G", "/A/B/X/c/g"));
+	EQ(verify_lit("/A/B/X/c/G", "upper", 5), 1);
+	EQ(count("/A/B/X/c"), 1);
+	{
+		sieffs_stat_t st;
+		OK(sieffs_stat(&vol, "/A/B/X/C/G", &st));
+		EQ(strcmp(st.name, "g"), 0);
+		OK(sieffs_rename(&vol, "/A/B/X/c", "/A/B/X/C"));
+		OK(sieffs_stat(&vol, "/a/b/x/c", &st));
+		EQ(strcmp(st.name, "C"), 0);
+		OK(sieffs_stat(&vol, "/", &st));
+		EQ(st.name[0], 0);
+	}
 	/* A file onto a directory and a directory into its own subtree: refused, all stays. */
 	EQ(sieffs_rename(&vol, "/A/B/X/c/G", "/A/B/X"), SIEFFS_ERR_ISDIR);
 	EQ(verify_lit("/A/B/X/c/G", "upper", 5), 1);

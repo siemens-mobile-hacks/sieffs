@@ -154,6 +154,7 @@ typedef struct sieffs_volume {
 } sieffs_volume_t;
 
 typedef struct sieffs_stat {
+	char name[SIEFFS_NAME_MAX * 4 + 1]; /* the name as it is kept, in its case; empty for the root */
 	uint32_t size;
 	uint32_t time;       /* FAT time as the firmware keeps it */
 	uint16_t attributes; /* SIEFFS_ATTR_* */
