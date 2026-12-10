@@ -42,6 +42,10 @@ the stock firmware and node-sie-ffs read a volume the driver wrote.
   moved out of a block to reclaim it. The spare is whichever block is empty, not a block the
   headers name.
 - **A block's last slot stays free** (M2), on both layouts, as the firmware leaves it.
+- **On SGOLD2 a record's data starts on a word.** The S75's firmware packs records byte after
+  byte (a record of one byte at an odd offset in its dump); the driver starts each at an even
+  offset, as the flash programs words, and loses a byte per record of odd size. Both read
+  either.
 - **The capacity and the free space are told as the firmware tells them** (F13): `sieffs_statvfs`
   gives what the stock firmware answers over OBEX, for the same volume to the byte (the EL71's
   dump: 17,573,880 and 6,435,064; the S75's: 27,085,295 and 8,747,819). That is less than the

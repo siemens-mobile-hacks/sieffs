@@ -170,7 +170,12 @@ or directory, a **part** (the 12-byte record that chains a file's or a directory
   (`0x86`, `0x87` in the block being reclaimed), and an interrupted move whose two records differ
   in size (`0xa4`). A block header in no known state is `0x208` with bit 15 set: it is formatted.
   The phone restarts into the same mount, so each of these is a phone that does not boot.
-  *(Decompilation of `eefull_error`, `a05712c0`, and of its calls in `a0573218`.)*
+  *(Decompilation of `eefull_error`, `a05712c0`, and of its calls in `a0573218`. In the emulator,
+  the stock EL71 v41 on its dump with a write cut after its entry's F0 and one more file written
+  under it: `ExitCode: 0x00B1 FILE: fmexecc ExitString: FFS_0` within 6 s, at every boot; the
+  same image with the entry deleted first boots and lists the file. The model of the mount in
+  the driver's tests finds nothing to repair on any of the six stock volumes of the EL71's and
+  S75's dumps.)*
 - **W3. The header is not rewritten for every write.** A file of 3,000,000 bytes pushed over
   OBEX, 1,465 records of data, has its header record written 89 times, about once per 16 pieces,
   and its record beside the header (id + 2) as often; a file of 153,616 bytes twice; a file of

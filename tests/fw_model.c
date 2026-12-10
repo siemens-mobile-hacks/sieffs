@@ -56,7 +56,7 @@ static uint32_t fit_size(const vol_t *v, uint32_t size) {
 
 static uint32_t data_size(const vol_t *v, uint32_t size) {
 	if (!v->elka)
-		return (size + 1) & ~1u;
+		return size;   /* the firmware packs records byte by byte; the driver starts each on a word */
 	return (head_size(v, size) + 0x3FFu) & ~0x3FFu;
 }
 
