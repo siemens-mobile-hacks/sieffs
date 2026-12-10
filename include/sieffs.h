@@ -197,6 +197,9 @@ typedef struct sieffs_file {
 	uint32_t pend_link_next;
 	uint32_t pend_size;    /* the piece's length */
 	uint8_t pend_have;
+	uint32_t walk_piece;   /* a piece of the chain and its part, where the last read or write found
+	                        * them: the next one walks on from there (0: none) */
+	uint32_t walk_part;
 } sieffs_file_t;
 
 /* A directory being read: the caller allocates it. */

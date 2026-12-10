@@ -268,6 +268,7 @@ int sieffs_open(sieffs_volume_t *vol, const char *path, int flags, uint8_t *piec
 	file->open = 1;
 	file->dirty = 0;
 	file->pend_len = 0;
+	file->walk_piece = 0;
 	/* A file opened to be written from its start is truncated when its first piece is written,
 	 * or at its close when nothing is written to it (W3). */
 	file->trunc = (uint8_t)((flags & SIEFFS_O_TRUNC) && writing && hdr.size);

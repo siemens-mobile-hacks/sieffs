@@ -12,6 +12,7 @@ static int sim_read(sieffs_flash_t *f, uint32_t off, void *buf, uint32_t len) {
 	nor_sim_t *s = self(f);
 	if (off > s->size || len > s->size - off)
 		return -1;
+	s->reads++;
 	memcpy(buf, s->data + off, len);
 	return 0;
 }

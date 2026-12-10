@@ -28,6 +28,7 @@ typedef struct nor_sim {
 	long ops;            /* operations so far, erases and programs */
 	long programs, erases, bytes_programmed;
 	long again;           /* bytes programmed again with what they held */
+	long reads;           /* read calls so far */
 	long cut_after;      /* the operation after which the power goes: -1 never */
 	int failed;          /* an operation broke a rule */
 	char why[160];

@@ -1013,6 +1013,82 @@ static int t_space(void) {
 }
 
 /*
+ * A file read or written from its start to its end walks its chain once: what reaching a piece costs
+ * does not grow with the file. When every write walked the chain from the first piece, a reserve
+ * file of 5 MB grown by truncate took minutes on the EL71. The place found stays right through a
+ * piece rewritten before it, a write after that, and a read of the piece then written.
+ */
+#define WALK_PIECES 300u
+#define WALK_READS_PER_PIECE 64
+
+static int walk_reads_ok(const char *what, long reads) {
+	checks++;
+	if (reads > WALK_READS_PER_PIECE * (long)WALK_PIECES) {
+		failures++;
+		printf("FAIL walk: %s of %u pieces takes %ld reads\n", what, WALK_PIECES, reads);
+		return 0;
+	}
+	return 1;
+}
+
+static int t_walk(void) {
+	sieffs_config_t cfg;
+	nor_sim_t sim;
+	sieffs_file_t f;
+	static uint8_t want[WALK_PIECES * CHUNK], got[WALK_PIECES * CHUNK];
+	long before;
+	group = "walk";
+	cfg_of(&cfg, (sieffs_layout_t)layout_under_test, CHUNK);
+	OK(format_sim(&sim, &cfg, RULES));
+	OK(sieffs_open(&vol, "/grow", SIEFFS_O_RDWR | SIEFFS_O_CREAT, piece, &f));
+
+	before = sim.reads;
+	OK(sieffs_truncate(&f, sizeof(want)));
+	if (!walk_reads_ok("a truncate that grows a file", sim.reads - before))
+		return -1;
+	EQ(sieffs_seek(&f, 0, SIEFFS_SEEK_SET), 0);
+	before = sim.reads;
+	EQ(sieffs_read(&f, got, sizeof(got)), (int)sizeof(got));
+	if (!walk_reads_ok("a read", sim.reads - before))
+		return -1;
+	memset(want, 0, sizeof(want));
+	EQ(memcmp(got, want, sizeof(want)), 0);
+
+	fill((char *)want, "/grow", sizeof(want));
+	EQ(sieffs_seek(&f, 0, SIEFFS_SEEK_SET), 0);
+	before = sim.reads;
+	for (uint32_t o = 0; o < sizeof(want); o += CHUNK)
+		EQ(sieffs_write(&f, want + o, CHUNK), (int)CHUNK);
+	if (!walk_reads_ok("a write in calls of a piece", sim.reads - before))
+		return -1;
+	/* A piece before the place found is rewritten, then the last piece: the walk goes through the
+	 * new part. */
+	memset(want + 100 * CHUNK, 0x5A, CHUNK);
+	EQ(sieffs_seek(&f, 100 * CHUNK, SIEFFS_SEEK_SET), (int)(100 * CHUNK));
+	EQ(sieffs_write(&f, want + 100 * CHUNK, CHUNK), (int)CHUNK);
+	memset(want + (WALK_PIECES - 1) * CHUNK + 7, 0xA5, 100);
+	EQ(sieffs_seek(&f, (WALK_PIECES - 1) * CHUNK + 7, SIEFFS_SEEK_SET), (int)((WALK_PIECES - 1) * CHUNK + 7));
+	EQ(sieffs_write(&f, want + (WALK_PIECES - 1) * CHUNK + 7, 100), 100);
+	/* A piece read, then written, then read with the one after it. */
+	EQ(sieffs_seek(&f, 150 * CHUNK, SIEFFS_SEEK_SET), (int)(150 * CHUNK));
+	EQ(sieffs_read(&f, got, CHUNK), (int)CHUNK);
+	memset(want + 150 * CHUNK + 10, 0x3C, 20);
+	EQ(sieffs_seek(&f, 150 * CHUNK + 10, SIEFFS_SEEK_SET), (int)(150 * CHUNK + 10));
+	EQ(sieffs_write(&f, want + 150 * CHUNK + 10, 20), 20);
+	EQ(sieffs_seek(&f, 150 * CHUNK, SIEFFS_SEEK_SET), (int)(150 * CHUNK));
+	EQ(sieffs_read(&f, got, 2 * CHUNK), (int)(2 * CHUNK));
+	EQ(memcmp(got, want + 150 * CHUNK, 2 * CHUNK), 0);
+	OK(sieffs_close(&f));
+
+	OK(sieffs_open(&vol, "/grow", SIEFFS_O_RDONLY, NULL, &f));
+	EQ(sieffs_read(&f, got, sizeof(got)), (int)sizeof(got));
+	OK(sieffs_close(&f));
+	EQ(memcmp(got, want, sizeof(want)), 0);
+	sim_free(&sim);
+	return 0;
+}
+
+/*
  * What writing costs does not depend on how many calls do the writing (W3): a piece is one record
  * whoever writes it, and a file one header. The limits are what the stock firmware wrote for the
  * same files in pmb887x-emu, over OBEX: 300 bytes replacing 300 bytes 17.3 operations each on the
@@ -1884,7 +1960,7 @@ static int t_check(void) {
 typedef int (*test_fn)(void);
 static const struct { const char *name; test_fn fn; } tests[] = {
 	{"empty", t_empty}, {"files", t_files}, {"dirs", t_dirs}, {"many", t_many},
-	{"full", t_full}, {"used", t_used}, {"tiny", t_tiny}, {"small", t_small}, {"space", t_space}, {"cost", t_cost}, {"power", t_power},
+	{"full", t_full}, {"used", t_used}, {"tiny", t_tiny}, {"small", t_small}, {"space", t_space}, {"cost", t_cost}, {"walk", t_walk}, {"power", t_power},
 	{"mount", t_mount}, {"order", t_order}, {"fill", t_fill}, {"index", t_index}, {"ids", t_ids}, {"shrink", t_shrink}, {"check", t_check},
 };
 
