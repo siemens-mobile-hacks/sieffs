@@ -13,10 +13,16 @@ the stock firmware and node-sie-ffs read a volume the driver wrote.
   `tools/fw89.py --data-fs sieffs --data-stock` mounts the phone's three partitions unformatted,
   `/data` from `FFS_0` and `/cache` and `/config` from the others.
 - **A reclaim is run only when a write needs room.** The firmware may also reclaim at boot
-  (not established, `stock-ffs.md`). The driver reclaims the block with the most dead bytes when
-  no block has room for a record, the least erased first of equals, where the firmware picks the
-  block with the most free space (B2). With the driver's placement (B1) the two are the same
-  block as a rule: the dead bytes are what a block has free besides its valid records.
+  (not established, `stock-ffs.md`). The driver reclaims when no block has room for a record.
+  It takes the block with the most dead bytes, the one with fewer valid records first of equals,
+  the least erased first of those (B2 picks the most free space, which for the driver's blocks
+  comes to the same, as a block's free space is its dead records and its unused room).
+- **One block is kept empty** (B2), as the firmware keeps its spare: the empty block of a
+  volume is not written to while another block has dead records to reclaim, and a reclaim moves
+  what it takes out of its block into it. Without this, a volume that is full to the last slot
+  everywhere, as a used disk of the stock firmware's is, took no more writes: nothing could be
+  moved out of a block to reclaim it. The driver has no named spare beyond that, and does not
+  leave a block's worth of capacity unused.
 - **A block's last slot stays free** (M2), on both layouts, as the firmware leaves it.
 - **No spare block in the firmware's sense.** The driver leaves one block's worth of capacity
   unused over the volume (`vol->capacity_usable`), which is what the reclaim needs to move a

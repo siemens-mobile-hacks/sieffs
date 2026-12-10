@@ -129,6 +129,7 @@ typedef struct sieffs_volume {
 	uint8_t layout;
 	uint8_t readonly;
 	uint8_t in_gc;
+	uint16_t spare;     /* the block a reclaim moves to, 0xFFFF for none (B2) */
 	uint8_t *scratch;
 } sieffs_volume_t;
 

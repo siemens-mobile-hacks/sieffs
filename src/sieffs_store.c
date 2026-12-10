@@ -486,6 +486,13 @@ static int fits(const sieffs_volume_t *vol, const sieffs_block_t *b, uint32_t si
 	return b->fit_next - st_fit_size(vol, size) - unit(vol) >= b->data_end + data_size(vol, size);
 }
 
+/*
+ * Reclaims a block (B2): the one with the most to gain, the least erased first of equals. Its
+ * live records go to the block kept empty for them when there is one, else wherever they fit;
+ * then the block is erased, and is the empty one from then on. So a volume always has where to
+ * move what it erases: with every other block full to its last slot, as a used disk of the
+ * stock firmware's is, a record still finds room.
+ */
 int st_gc(sieffs_volume_t *vol) {
 	uint32_t n = vol->flash->nblocks, src = n;
 	sieffs_block_t *b;
@@ -493,13 +500,16 @@ int st_gc(sieffs_volume_t *vol) {
 
 	if (vol->in_gc)
 		return SIEFFS_ERR_NOSPC;
-	/* The block with the most to gain, the least erased first of equals (B2). */
+	/* The block with the most to gain; one with nothing live needs nothing moved, so it is
+	 * taken before any other of equal gain. */
 	for (uint32_t bi = 0; bi < n; bi++) {
 		b = &vol->blocks[bi];
 		if (!(b->flags & SIEFFS_BF_FORMATTED))
 			continue;
 		if (src == n || b->dead_bytes > vol->blocks[src].dead_bytes ||
-		    (b->dead_bytes == vol->blocks[src].dead_bytes && b->erase_count < vol->blocks[src].erase_count))
+		    (b->dead_bytes == vol->blocks[src].dead_bytes &&
+		     (b->valid < vol->blocks[src].valid ||
+		      (b->valid == vol->blocks[src].valid && b->erase_count < vol->blocks[src].erase_count))))
 			src = bi;
 	}
 	if (src == n || !vol->blocks[src].dead_bytes)
@@ -507,6 +517,10 @@ int st_gc(sieffs_volume_t *vol) {
 	b = &vol->blocks[src];
 	vol->in_gc = 1;
 	b->flags |= SIEFFS_BF_GC;
+	vol->spare = 0xFFFF;
+	for (uint32_t bi = 0; bi < n; bi++)
+		if (bi != src && (vol->blocks[bi].flags & SIEFFS_BF_FORMATTED) && !vol->blocks[bi].nentries)
+			vol->spare = (uint16_t)bi;
 
 	/* The block's header says it is being reclaimed: F0 becomes C0 (B3). */
 	r = st_program(vol, block_off(vol, src) + header_off(vol) + 12, (const uint8_t[]){0xC0, 0xFF, 0xFF, 0xFF}, 4);
@@ -556,6 +570,7 @@ int st_gc(sieffs_volume_t *vol) {
 				r = st_write_record(vol, id, vol->scratch, size);
 		}
 	}
+	vol->spare = 0xFFFF;
 	if (!r)
 		r = st_format_block(vol, src, 1);
 	b->flags &= (uint8_t)~SIEFFS_BF_GC;
@@ -565,16 +580,42 @@ int st_gc(sieffs_volume_t *vol) {
 
 /*
  * The block a record of the size goes to: the fullest one that fits it, so that the emptier
- * ones stay empty (B1). When none fits, a block is reclaimed first (B2).
+ * ones stay empty (B1). The one empty block of a volume is not taken while another block has
+ * dead records to reclaim: it is where a reclaim puts what it moves (B2), and the records of a
+ * reclaim go there. When no block fits, blocks are reclaimed until one does.
  */
 static int place(sieffs_volume_t *vol, uint32_t size, uint32_t *block) {
 	uint32_t n = vol->flash->nblocks;
-	for (int pass = 0; pass < 2; pass++) {
-		uint32_t best = n, best_free = 0;
+	/* Two reclaims may be needed before a block other than the empty one has room: the first
+	 * makes a block empty, the second moves the next block's live records into it and erases
+	 * that block, which is the empty one from then on. */
+	for (int pass = 0; pass < 3; pass++) {
+		uint32_t best = n, best_free = 0, empty = 0, dead = 0;
+		sieffs_block_t *spare = NULL;
+		for (uint32_t bi = 0; bi < n; bi++) {
+			sieffs_block_t *b = &vol->blocks[bi];
+			if (!(b->flags & SIEFFS_BF_FORMATTED))
+				continue;
+			if (b->nentries)
+				dead |= b->dead_bytes ? 1u : 0u;
+			else {
+				empty++;
+				spare = b;
+			}
+		}
+		/* The one empty block of the volume is kept while another block has dead records to
+		 * reclaim: it is where a reclaim puts what it moves. */
+		dead &= empty == 1u;
+		if (vol->in_gc && vol->spare != 0xFFFF && fits(vol, &vol->blocks[vol->spare], size)) {
+			*block = vol->spare;
+			return SIEFFS_OK;
+		}
 		for (uint32_t bi = 0; bi < n; bi++) {
 			sieffs_block_t *b = &vol->blocks[bi];
 			uint32_t free;
 			if (!(b->flags & SIEFFS_BF_FORMATTED) || (b->flags & SIEFFS_BF_GC) || !fits(vol, b, size))
+				continue;
+			if (dead && b == spare)
 				continue;
 			free = b->fit_next - b->data_end;
 			if (best == n || free < best_free) {
@@ -586,7 +627,7 @@ static int place(sieffs_volume_t *vol, uint32_t size, uint32_t *block) {
 			*block = best;
 			return SIEFFS_OK;
 		}
-		if (pass || vol->in_gc)
+		if (vol->in_gc)
 			return SIEFFS_ERR_NOSPC;
 		{
 			int r = st_gc(vol);

@@ -91,6 +91,7 @@ int sieffs_mount(sieffs_volume_t *vol, const sieffs_flash_t *flash, const sieffs
 	vol->layout = (uint8_t)cfg->layout;
 	vol->chunk_size = cfg->chunk_size;
 	vol->last_id = FIRST_ID;
+	vol->spare = 0xFFFF;
 	for (uint32_t i = 0; i < vol->nslots; i++)
 		vol->keys[i] = ID_NONE;
 

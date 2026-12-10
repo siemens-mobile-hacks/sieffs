@@ -540,17 +540,18 @@ static int t_full(void) {
 	sieffs_file_t f;
 	static char data[50000];
 	char path[32];
+	int live_first = 0;
 	group = "full";
 	cfg_of(&cfg, (sieffs_layout_t)layout_under_test, CHUNK);
 	OK(format_sim(&sim, &cfg, RULES));
 	/*
 	 * Writes 50 KB files, the oldest removed as the twenty-first is in: 20 of them stay, 1 MB,
-	 * where the volume keeps about 1.7 MiB, so ten more fit and the volume is full. Over 200
-	 * files the blocks are worn out and reclaimed as the driver needs room, without the caller
-	 * running sieffs_gc().
+	 * where the volume keeps about 1.7 MiB. Over 200 files the blocks are worn out and reclaimed
+	 * as the driver needs room, without the caller running sieffs_gc(): a reclaim always has an
+	 * empty block to move to (B2), so the volume does not refuse a file while room is to be had.
 	 */
 	{
-		int n = 0, r = 0, live = 0, oldest = 0;
+		int n = 0, r = 0, live = 0, first = 0;
 		for (n = 0; n < 400; n++) {
 			snprintf(path, sizeof(path), "/w%03d", n);
 			fill(data, path, sizeof(data));
@@ -566,11 +567,13 @@ static int t_full(void) {
 			if (n >= 200)
 				break;   /* enough wear on the volume */
 			if (live > 20) {
-				snprintf(path, sizeof(path), "/w%03d", oldest++);
+				snprintf(path, sizeof(path), "/w%03d", first++);
 				OK(sieffs_unlink(&vol, path));
 				live--;
 			}
 		}
+		/* FIRST is the oldest file not removed; the last one written may be the twenty-first. */
+		live_first = first;
 		checks++;
 		if (n < 100) {
 			failures++;
@@ -582,9 +585,9 @@ static int t_full(void) {
 				OK(sieffs_mount(&vol, &sim.flash, &cfg));
 			if (pass == 2)
 				OKP(sieffs_gc(&vol, 0));
-			for (int i = 0; i < n; i++) {
+			for (int i = 0; i <= n; i++) {
 				snprintf(path, sizeof(path), "/w%03d", i);
-				if (i < n - live)
+				if (i < live_first)
 					EQ(exists(path), 0);
 				else
 					EQ(verify(path, sizeof(data)), 1);
@@ -891,10 +894,101 @@ static int t_cost(void) {
 	return 0;
 }
 
+/*
+ * A volume as a used disk of the stock firmware's is (B2): every block full to its last slot,
+ * with live and dead records in each, and nothing free but a block or two with nothing live.
+ * A new record then fits nowhere, and the live records of the block a reclaim would erase fit
+ * nowhere either: the empty block a reclaim makes is where they go, and it is kept for that
+ * until the next. Writes must go on while there is dead space to reclaim.
+ */
+static int t_used(void) {
+	sieffs_config_t cfg;
+	nor_sim_t sim;
+	sieffs_file_t f;
+	static char data[20000];
+	static sieffs_block_t small[16];
+	char path[32];
+	int filled = 0, added = 0, r;
+	group = "used";
+	cfg_of(&cfg, (sieffs_layout_t)layout_under_test, CHUNK);
+	cfg.blocks = small;
+	sim_init(&sim, 0x10000, 16, RULES);
+	OK(sieffs_mount(&vol, &sim.flash, &cfg));
+	OK(sieffs_format(&vol));
+	/* Filled to the end: no block has room left. */
+	for (; filled < 200; filled++) {
+		snprintf(path, sizeof(path), "/w%03d", filled);
+		r = sieffs_open(&vol, path, SIEFFS_O_WRONLY | SIEFFS_O_CREAT | SIEFFS_O_TRUNC, piece, &f);
+		if (!r) {
+			fill(data, path, sizeof(data));
+			r = sieffs_write(&f, data, sizeof(data));
+		}
+		if (r > 0)
+			r = SIEFFS_OK;
+		else if (!r)
+			r = SIEFFS_ERR_IO;
+		if (!r)
+			r = sieffs_close(&f);
+		if (r == SIEFFS_ERR_NOSPC)
+			break;
+		OK(r);
+	}
+	if (filled < 30) {
+		printf("FAIL used: only %d files fill 16 blocks of 64 KiB\n", filled);
+		return -1;
+	}
+	/* The oldest ones go, whole blocks of them, and then every third of the rest. */
+	for (int i = 0; i < 8; i++) {
+		snprintf(path, sizeof(path), "/w%03d", i);
+		OK(sieffs_unlink(&vol, path));
+	}
+	for (int i = 11; i < filled; i += 3) {
+		snprintf(path, sizeof(path), "/w%03d", i);
+		OK(sieffs_unlink(&vol, path));
+	}
+	for (; added < 200; added++) {
+		snprintf(path, sizeof(path), "/w%03d", filled + added);
+		r = sieffs_open(&vol, path, SIEFFS_O_WRONLY | SIEFFS_O_CREAT | SIEFFS_O_TRUNC, piece, &f);
+		if (!r) {
+			fill(data, path, sizeof(data));
+			r = sieffs_write(&f, data, sizeof(data));
+		}
+		if (r > 0)
+			r = SIEFFS_OK;
+		else if (!r)
+			r = SIEFFS_ERR_IO;
+		if (!r)
+			r = sieffs_close(&f);
+		if (r == SIEFFS_ERR_NOSPC)
+			break;
+		OK(r);
+	}
+	/* More than the two blocks that were dead whole: a third of every other block is dead too. */
+	if (added < 14) {
+		failures++;
+		printf("FAIL used: %d files more fit on a volume with a third of it to reclaim\n", added);
+	}
+	checks++;
+	for (int i = 0; i < added; i++) {
+		snprintf(path, sizeof(path), "/w%03d", filled + i);
+		EQ(verify(path, sizeof(data)), 1);
+	}
+	for (int i = 8; i < filled; i++) {
+		snprintf(path, sizeof(path), "/w%03d", i);
+		if (i % 3 == 11 % 3 && i >= 11)
+			EQ(exists(path), 0);
+		else
+			EQ(verify(path, sizeof(data)), 1);
+	}
+	EQ(sim.failed, 0);
+	sim_free(&sim);
+	return 0;
+}
+
 typedef int (*test_fn)(void);
 static const struct { const char *name; test_fn fn; } tests[] = {
 	{"empty", t_empty}, {"files", t_files}, {"dirs", t_dirs}, {"many", t_many},
-	{"full", t_full}, {"small", t_small}, {"space", t_space}, {"cost", t_cost}, {"power", t_power},
+	{"full", t_full}, {"used", t_used}, {"small", t_small}, {"space", t_space}, {"cost", t_cost}, {"power", t_power},
 };
 
 
