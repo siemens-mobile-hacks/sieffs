@@ -479,14 +479,11 @@ int st_format_block(sieffs_volume_t *vol, uint32_t bi, int count_up) {
 
 /* Whether a record of the size fits in what a block has between its data and its FIT. */
 static int fits(const sieffs_volume_t *vol, const sieffs_block_t *b, uint32_t size) {
-	if (!is_elka(vol))
-		return b->data_end + size + 16 <= b->fit_next;
-	{
-		/* The record's lowest slot, under its entry and data slots, must stay above the data,
-		 * with one slot left free: the firmware never fills a block to its last slot (every
-		 * block of the stock dumps keeps 0x20 bytes), and a block without it stalls it. */
-		return b->fit_next - st_fit_size(vol, size) - ELKA_UNIT >= b->data_end + data_size(vol, size);
-	}
+	/* The record's entry and data slots must stay above the data area, with one entry's
+	 * place left free: the firmware never fills a block to its last slot (every block of the
+	 * stock dumps keeps one slot, 0x20 bytes on the EL71 and 0x10 on the S75), and a block
+	 * without it stalls it. */
+	return b->fit_next - st_fit_size(vol, size) - unit(vol) >= b->data_end + data_size(vol, size);
 }
 
 int st_gc(sieffs_volume_t *vol) {
