@@ -268,6 +268,7 @@ int sieffs_open(sieffs_volume_t *vol, const char *path, int flags, uint8_t *piec
 	file->open = 1;
 	file->dirty = 0;
 	file->pend_len = 0;
+	file->walk_piece = 0;
 	/* A file opened to be written from its start is truncated when its first piece is written,
 	 * or at its close when nothing is written to it (W3). */
 	file->trunc = (uint8_t)((flags & SIEFFS_O_TRUNC) && writing && hdr.size);
@@ -366,11 +367,16 @@ int sieffs_rename(sieffs_volume_t *vol, const char *from, const char *to) {
 			ancestor = cur.parent;
 		}
 	}
-	/* What is where the name goes is removed first, as the firmware refuses to overwrite;
-	 * the same file or directory under another case of its name is left as it is. */
+	/* What is where the name goes is removed first, as the firmware refuses to overwrite. The
+	 * same file or directory under another case of its name takes that case: its header alone is
+	 * written anew, as its entry's hash folds case (F7). */
 	r = lookup(vol, &pt, &target, NULL, NULL);
-	if (r == SIEFFS_OK && target.id == hdr.id)
-		return SIEFFS_OK;
+	if (r == SIEFFS_OK && target.id == hdr.id) {
+		if (nm_identical(&hdr.name, &pt.name))
+			return SIEFFS_OK;
+		hdr.name = pt.name;
+		return obj_hdr_write(vol, &hdr);
+	}
 	if (r == SIEFFS_OK) {
 		if (is_dir(&hdr) != is_dir(&target))
 			return is_dir(&target) ? SIEFFS_ERR_ISDIR : SIEFFS_ERR_NOTDIR;
@@ -419,6 +425,9 @@ int sieffs_stat(sieffs_volume_t *vol, const char *path, sieffs_stat_t *st) {
 	st->size = hdr.size;
 	st->time = hdr.time;
 	st->attributes = hdr.attr;
+	st->name[0] = 0;
+	if (hdr.id != ROOT_ID)
+		nm_to_utf8(hdr.name.units, hdr.name.len, st->name, sizeof st->name);
 	return SIEFFS_OK;
 }
 

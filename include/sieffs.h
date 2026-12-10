@@ -154,6 +154,7 @@ typedef struct sieffs_volume {
 } sieffs_volume_t;
 
 typedef struct sieffs_stat {
+	char name[SIEFFS_NAME_MAX * 4 + 1]; /* the name as it is kept, in its case; empty for the root */
 	uint32_t size;
 	uint32_t time;       /* FAT time as the firmware keeps it */
 	uint16_t attributes; /* SIEFFS_ATTR_* */
@@ -196,6 +197,9 @@ typedef struct sieffs_file {
 	uint32_t pend_link_next;
 	uint32_t pend_size;    /* the piece's length */
 	uint8_t pend_have;
+	uint32_t walk_piece;   /* a piece of the chain and its part, where the last read or write found
+	                        * them: the next one walks on from there (0: none) */
+	uint32_t walk_part;
 } sieffs_file_t;
 
 /* A directory being read: the caller allocates it. */

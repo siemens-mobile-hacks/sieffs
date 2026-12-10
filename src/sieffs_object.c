@@ -531,6 +531,7 @@ static int shrink(sieffs_file_t *file, sieffs_hdr_t *hdr, uint32_t size) {
 	uint32_t pieces, old_next, drop, last_data;
 	part_t p;
 	int r;
+	file->walk_piece = 0;
 	/* The pieces kept: piece k has the part P_k, from P_1 = the header's next. The chain is
 	 * cut after P_(pieces-1): the header, with the new size, keeps next = P_1. */
 	pieces = (size + vol->chunk_size - 1) / vol->chunk_size;
@@ -692,6 +693,34 @@ static int put_piece(sieffs_file_t *file, const sieffs_hdr_t *hdr, uint32_t piec
 	return r;
 }
 
+/*
+ * The data record of a file's piece, as obj_piece_record() finds it, walking the chain on from
+ * the piece the file's last read or write found when that is not past this one: a file read or
+ * written from its start to its end walks its chain once. A part found there no more (another
+ * handle cut the file) sends the walk back to the start. The piece found becomes the file's.
+ */
+static uint32_t file_piece_record(sieffs_file_t *file, const sieffs_hdr_t *hdr, uint32_t piece) {
+	uint32_t k = 0, part = ID_NONE, next = hdr->next;
+	rec_loc_t loc;
+	part_t p;
+	if (!piece)
+		return obj_piece_record(file->vol, hdr, 0, NULL);
+	if (file->walk_piece && file->walk_piece <= piece && !part_read(file->vol, file->walk_part, &p)) {
+		k = file->walk_piece;
+		part = file->walk_part;
+		next = p.next;
+	}
+	for (; k < piece; k++) {
+		if (next > ID_MAX || part_read(file->vol, next, &p))
+			return ID_NONE;
+		part = next;
+		next = p.next;
+	}
+	file->walk_piece = piece;
+	file->walk_part = part;
+	return st_locate(file->vol, part + 1, &loc) == SIEFFS_OK ? part + 1 : ID_NONE;
+}
+
 int sieffs_read(sieffs_file_t *file, void *buf, uint32_t len) {
 	sieffs_hdr_t hdr;
 	uint8_t *out = buf;
@@ -710,7 +739,7 @@ int sieffs_read(sieffs_file_t *file, void *buf, uint32_t len) {
 	left = file->size - file->pos < len ? file->size - file->pos : len;
 	while (left) {
 		uint32_t piece = file->pos / file->vol->chunk_size, in = file->pos % file->vol->chunk_size;
-		uint32_t n = piece_len(file->vol, file->size, piece) - in, data_id = obj_piece_record(file->vol, &hdr, piece, NULL);
+		uint32_t n = piece_len(file->vol, file->size, piece) - in, data_id = file_piece_record(file, &hdr, piece);
 		rec_loc_t loc;
 		if (n > left)
 			n = left;
@@ -750,7 +779,8 @@ static uint32_t piece_part(const sieffs_volume_t *vol, const sieffs_hdr_t *hdr, 
 int sieffs_write(sieffs_file_t *file, const void *buf, uint32_t len) {
 	sieffs_volume_t *vol;
 	sieffs_hdr_t hdr;
-	uint32_t first, last, newsize, written = 0, part_of_1, link, link_next, np;
+	uint32_t first, last, newsize, written = 0, part_of_1, link, link_next, np, start;
+	uint32_t walk_piece = 0, walk_part = ID_NONE;
 	const uint8_t *in = buf;
 	int r = file_hdr(file, &hdr, 1);
 	if (r)
@@ -785,11 +815,28 @@ int sieffs_write(sieffs_file_t *file, const void *buf, uint32_t len) {
 	 * of the piece before. */
 	link = hdr.id;
 	link_next = hdr.next;
+	/* The walk goes on from the piece the last read or write found, when that is before the first
+	 * piece written. Afterwards the file keeps the part of the piece before the last written,
+	 * which is there whether the last is written or waits. */
+	start = 0;
+	if (file->walk_piece && file->walk_piece < first) {
+		part_t at;
+		if (!part_read(vol, file->walk_part, &at)) {
+			start = file->walk_piece + 1;
+			link = file->walk_part;
+			link_next = at.next;
+		}
+	}
+	file->walk_piece = 0;
 
-	for (uint32_t piece = 0; piece <= last; piece++) {
+	for (uint32_t piece = start; piece <= last; piece++) {
 		uint32_t part = ID_NONE, data_id = ID_NONE, have = 0, plen = piece_len(vol, newsize, piece);
 		part_t p;
 		rec_loc_t probe;
+		if (piece == last && piece >= 2) {
+			walk_piece = piece - 1;
+			walk_part = link;
+		}
 		if (!piece) {
 			data_id = hdr.id + 1;
 			have = st_locate(vol, data_id, &probe) == SIEFFS_OK;
@@ -821,6 +868,8 @@ int sieffs_write(sieffs_file_t *file, const void *buf, uint32_t len) {
 				file->size = newsize;
 				file->next = part_of_1;
 				file->dirty = 1;
+				file->walk_piece = walk_piece;
+				file->walk_part = walk_part;
 				return (int)len;   /* written needs no counting: the last piece takes the rest */
 			}
 			r = put_piece(file, &hdr, piece, plen, in_piece, in ? in + written : NULL, n, link, link_next, part, data_id, have, &np);
@@ -851,6 +900,8 @@ int sieffs_write(sieffs_file_t *file, const void *buf, uint32_t len) {
 	file->next = part_of_1;
 	file->dirty = 1;
 	file->pos += len;
+	file->walk_piece = walk_piece;
+	file->walk_part = walk_part;
 	return (int)len;
 }
 
@@ -870,7 +921,8 @@ int obj_flush(sieffs_file_t *file) {
 		if (r)
 			return r;
 		file->pend_len = 0;
-		if (file->pend_piece == 1)
+		/* A new part for piece 1 starts the chain; a piece that was there keeps it. */
+		if (file->pend_piece == 1 && np != ID_NONE)
 			file->next = np;
 		file->dirty = 1;
 	} else if (file->trunc) {

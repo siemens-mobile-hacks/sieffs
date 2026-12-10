@@ -126,6 +126,7 @@ void nm_to_utf8(const uint16_t *units, uint32_t len, char *utf8, uint32_t cap);
 uint16_t nm_fold(uint16_t c);
 uint16_t nm_hash(const uint16_t *units, uint32_t len);
 int nm_equal(const uint16_t *a, uint32_t alen, const uint16_t *b, uint32_t blen);
+int nm_identical(const sieffs_name_t *a, const sieffs_name_t *b);
 int obj_valid_name(const sieffs_name_t *name);
 
 /* sieffs_object.c */
