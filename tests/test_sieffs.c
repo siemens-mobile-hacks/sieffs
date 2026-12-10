@@ -870,6 +870,7 @@ static int t_power(void) {
 		return -1;
 	}
 	sim_free(&sim);
+	int kept = failures;
 	for (k = 0; k < total; k++) {
 		int r;
 		second = !quick || k % 8 == 0;
@@ -880,7 +881,7 @@ static int t_power(void) {
 		quiet = 1;
 		script(&sim, &cfg);   /* its failures are the cut's */
 		quiet = 0;
-		failures = 0;
+		failures = kept;
 		sim_cut(&sim, -1);
 		/* The stock firmware boots on what the cut left, before the driver has seen it: judged
 		 * below, where a cut in the format itself is told apart. */
