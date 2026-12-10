@@ -870,7 +870,7 @@ int obj_flush(sieffs_file_t *file) {
 		if (r)
 			return r;
 		file->pend_len = 0;
-		if (file->pend_piece == 1)
+		if (file->pend_piece == 1 && np != ID_NONE)
 			file->next = np;
 		file->dirty = 1;
 	} else if (file->trunc) {

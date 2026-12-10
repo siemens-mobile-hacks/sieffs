@@ -1117,6 +1117,20 @@ static int t_cost(void) {
 		EQ(memcmp(got, "TWO", 3), 0);
 	}
 	OK(sieffs_close(&f));
+	/* Sized first, then written over from the start, as a copy does: the new bytes are read. */
+	{
+		static char data[4053], got[4053];
+		fill(data, "/sized", sizeof(data));
+		OK(sieffs_open(&vol, "/sized", SIEFFS_O_RDWR | SIEFFS_O_CREAT | SIEFFS_O_TRUNC, piece, &f));
+		OK(sieffs_truncate(&f, sizeof(data)));
+		EQ(sieffs_seek(&f, 0, SIEFFS_SEEK_SET), 0);
+		EQ(sieffs_write(&f, data, sizeof(data)), (long)sizeof(data));
+		OK(sieffs_close(&f));
+		OK(sieffs_open(&vol, "/sized", SIEFFS_O_RDONLY, NULL, &f));
+		EQ(sieffs_read(&f, got, sizeof(got)), (long)sizeof(got));
+		EQ(memcmp(got, data, sizeof(data)), 0);
+		OK(sieffs_close(&f));
+	}
 	FIRMWARE_TAKES(&sim, &cfg, 1);
 	sim_free(&sim);
 	return 0;
