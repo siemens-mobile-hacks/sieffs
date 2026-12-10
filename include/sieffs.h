@@ -81,6 +81,7 @@ typedef struct sieffs_block {
 	uint16_t nentries;    /* entries the FIT holds, valid or not */
 	uint8_t valid;        /* of which valid */
 	uint8_t flags;        /* SIEFFS_BF_* */
+	uint8_t end_pad;      /* SGOLD2: the byte data_end has past the last record's data (odd size) */
 } sieffs_block_t;
 
 /*
@@ -111,6 +112,13 @@ typedef struct sieffs_config {
 	/* Mount without writing anything: what a cut of power left is not repaired (W2, W4, B4), and
 	 * the volume is read only. */
 	uint8_t readonly;
+	/*
+	 * The ids the firmware's index holds for the volume (F11): a record of a higher id stops the
+	 * phone at every boot, so new ones are given out below it. The firmware's drive table says
+	 * it: EL71 0xC400, 0x3000, 0x2000 and S75 0xFFFA, 0xC00, 0x1800 for FFS_0, FFS_1, FFS_2.
+	 * 0 for the driver's own limit, 0xFFFF ids, on a volume no firmware reads.
+	 */
+	uint32_t id_limit;
 } sieffs_config_t;
 
 #define SIEFFS_BF_FORMATTED 1 /* the block's header names this volume (F1) */
@@ -141,6 +149,7 @@ typedef struct sieffs_volume {
 	uint16_t resume;    /* a block a cut of power left being reclaimed, 0xFFFF for none (B4) */
 	uint16_t fresh_count; /* the erase counter of a block formatted at the mount */
 	uint32_t repairs;   /* what the mount found to repair of what a cut of power left (W2, W4) */
+	uint32_t mended;    /* entries and records a cut left in an operation, found by the mount */
 	uint8_t *scratch;
 } sieffs_volume_t;
 

@@ -127,6 +127,16 @@ or directory, a **part** (the 12-byte record that chains a file's or a directory
   records take up with their index entries, the reserve and the parts. *(The stock EL71 on its
   dump, in pmb887x-emu: 17,573,880 and 6,435,064; the stock S75: 27,085,295 and 8,747,819. Both
   of 2048 byte pieces; the reckoning is node-sie-ffs's, which gives the same.)*
+- **F14. A volume's ids end where its drive's index does.** `FFS_RegisterDrive` sizes each
+  drive's id index from the drive table (`FUN_a058c1cc`; ACount × ASize, both 1 × ASize here):
+  `0xC400`, `0x3000` and `0x2000` ids for `FFS_0`, `FFS_1` and `FFS_2` on the EL71 v41 and v45,
+  `0xFFFA`, `0xC00` and `0x1800` on the S75 v40 (the same table found in its dump: drive letter,
+  name, then ACount, ASize and the piece size). The mount looks every valid entry's id up in that
+  index (W4), and an id at or past its end stops the phone (`FUN_a0628b48`: exit code 5 in
+  `ffs_inst_cbf`, "D:0, A:0, I:1, re:<id>"), at every boot. F10's table is that index: the
+  firmware's ids wrap to its beginning. *(Decompilation; in the emulator, the stock EL71 on its
+  `FFS_0` with a record of id `0xC4AC`: `ExitCode: 0x0005 FILE: ffs_inst_cbf`. The stock volumes'
+  highest ids: `0x2AB8`, `0x35F`, `0x7A5` on the EL71, `0x6CA3`, `0x297`, `0x5E1` on the S75.)*
 
 ## Writing a record
 
@@ -198,6 +208,26 @@ or directory, a **part** (the 12-byte record that chains a file's or a directory
   caller: it is called only after the lookup has failed.) *(Decompilation of `a0573218`:
   the lookup at `a05736e8`, the branch for an id already there at `a05737a4`; the emulator's
   cut images: the firmware read the old record on all four.)*
+- **W6. The mount's last check: a block must be able to take another's live records.** When no
+  block is being reclaimed, `FFS_ScanAndMountPartition` ends with
+  `FFS_RecalculateBlockStatistics` (`a05789c8`), and stops with `eefull_error(0x97)` when it
+  returns 1 (FFS partitions: `FLASH_PARTS[].field1_0x4` is 0). For each block the mount has summed
+  (`memman_account_eit_entry`): the next free FIT slot, under the lowest entry; the end of the
+  data area, the highest record's offset plus its data size (on the S75 its exact size: records
+  are packed byte after byte); and what the valid records take
+  (`memman_get_entry_storage_size`: FIT slots and data units on the EL71, size + 16 on the
+  S75). A block's free room is the next slot's offset less the data's end. The check takes the
+  block with the most free room (the first in table order of equal ones), and the block it would
+  reclaim next: of the blocks with dead space (used room, the block less its header and the slot
+  M2 keeps, differs from what its valid records take), the one whose valid records take least,
+  else the least full of the others; the block with the most room is left out unless it holds
+  nothing valid. It returns 1 when the first's free room is less than what the second's valid
+  records take. The write path makes the same check after accounting a record to the block it
+  chose (`FFS_ProcessRequestStateMachine`), and a delete after its accounting (`0x92`).
+  *(Decompilation. In the emulator, the stock EL71 on its `FFS_0` filled by the driver before the
+  check was kept, then files rewritten and deleted: `ExitCode: 0x0097 FILE: fmexecc ExitString:
+  FFS_0` at every boot. The model finds the six stock volumes within it, a whole block free on
+  the EL71's.)*
 
 ## Choosing and reclaiming blocks
 
@@ -226,21 +256,57 @@ or directory, a **part** (the 12-byte record that chains a file's or a directory
 
 ## Files
 
-- **D1. Rename** writes the header as a new record with the new parent and name, then the entry
-  in the destination directory, then clears the entry in the source. *(node-sie-ffs `move()`;
-  `FFS_HandleRenameRequest`, `FFS_ContinueRename`: state `0x46` writes the entry, state `0x52`
-  clears the old one.)*
+- **D1. Rename**, journalled as op 4 (J1): clears the entry in the source directory, writes the
+  header as a new record with the new parent and name, then writes the entry in the destination.
+  A rename onto a name that is taken is refused. *(`FFS_HandleRenameRequest` `a0569d5c`,
+  `FFS_ContinueRename` `a0569bf4`: state `0x52` clears the source entry and writes the header,
+  `0x46` writes the destination entry. node-sie-ffs `move()` has another order, and is wrong.)*
 - **D2.** A path is at most 127 UTF-16 units long, `\` and `/` separate names, `X:` chooses a
   drive by its letter, `*` and `?` are refused. Names are found by their hash and then
   compared. *(node-sie-ffs `ffs.ts`; FUN_a056b424, FUN_a056b214.)*
+
+- **D3. A directory entry is cleared as `FFS_ClearDirectoryEntry` (`a056b070`) clears it**: the
+  hash word's low half (the hash; the high half is `FFFF`) written 0, then the id: the entry is
+  `00000000 FFFF0000`. The firmware's free-slot search (`FFS_FindFreeDirectoryEntrySlot`) takes
+  the first entry of id `FFFFFFFF` along the directory's chain; else, finding one of id 0, it
+  rewrites that directory record with every entry whose hash half is 0 made `FFFFFFFF 0000FFFF`
+  and takes the lowest of them, or slot 0 when there is none. An entry of id 0 under a live hash
+  is not freed, and a new entry then goes over slot 0, which may be taken: an in-place write that
+  would set bits, which stops the phone. The driver clears in the same two programs: before,
+  it wrote the 8 bytes in one program, the id first, and a cut could leave the second kind.
+  *(Decompilation: `a056b070`, `a056ba4c`, `a06284d4`.)*
+
+## The operation journal
+
+- **J1.** Record 1 is the firmware's journal of operations that write more than one record:
+  twenty entries of 8 bytes, a 16-bit state, a 16-bit op and a 32-bit id. An operation programs
+  its op and id into entry J in place, then the state `3333`; after its last write it programs
+  the state 0 and moves to the next entry, or, after entry 19, writes record 1 anew as 160 bytes
+  of `FF` and starts again at 0. The ops: 2 a part linked to a directory, 3 mkdir, 4 rename,
+  5 create, 6 an open that truncates, 7 rmdir, 8 a file grown over a piece, 9 a file cut short
+  over a piece, 10 unlink, 11 a write over a piece's end. Ops 8, 9 and 11 keep their state in
+  record 2 (4 or 24 bytes) while they run; record 4 lists, in 25 words, the files open for
+  writing (an id written in place at open, zeroed at close). At boot the first entry whose state
+  is not 0 is J: at `3333` the operation is rolled back or completed from what is on the flash
+  (a create without its entry deletes the header; an unlink whose entry is cleared is finished;
+  a rename whose source entry is cleared and whose new entry is missing deletes the file); then,
+  at every boot, the files of record 4 get the size their data records add up to, record 4 is
+  written anew as `FF`, and entry J is ended. Every in-place program here may only clear bits: a
+  begin over an entry still at `3333` stops the phone. *(Decompilation: `a0567cb8` begin,
+  `a0567d64` end, `a0567848` the boot's scan, `a05693a4` the replay, `a05683fc` the sizes. Stock
+  dumps hold record 1 with entries of ops 3, 5, 6, 7, 10 and 11 ended, and ids in record 4.)*
+  Every op step by step, and its replay: `stock-journal.md`. The driver writes no journal and
+  leaves records 1, 2 and 4 alone (`differences.md`).
 
 ## Formatting
 
 - **M1.** The firmware formats a volume block by block (on an erased region it erases blocks
   0 to 27 first), then writes the records 0, 3, 1 and 4, then the root's header (id 10) and its
   directory record (id 11), in that order: the trace of a format. Record 3 is 8 bytes, a time and
-  a 1; record 1 is 160 bytes, twenty pairs of `0x00050000` and the ids 150 to 188 (the last pair
-  `0x00053333`); record 4 is 100 bytes, `110`, `128`, zeros and `0x144` at offset 64. Without
+  a 1; records 1 and 4 are written as new records with no data, 160 and 100 bytes of `FF`
+  (J1). An earlier reading took a dump of record 1 during a create (twenty entries of op 5, the
+  last in progress) for the format's: a volume formatted so made the firmware's first boot replay
+  a create of id 188, deleting header 188 when no entry led to it. Without
   records 1, 3 and 4 the firmware builds its root anew over a volume and what was in it is no
   longer listed.
 - **M2. A block is never filled to its last slot.** Every block of the stock dumps keeps at least

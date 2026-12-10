@@ -25,6 +25,10 @@
 #define ID_NONE      0xFFFFFFFFu
 #define ID_MAX       0xFFFEu
 
+#define REACHED   0x80000000u  /* in an index value: reached from the root (obj_check) */
+#define EXPANDED  0x40000000u  /* and what it leads to marked */
+#define MAX_BLOCKS 1024u
+
 #define ROOT_ID   10u
 #define CONFIG_ID 0u
 #define FIRST_ID  12u  /* the first id the driver gives out: 0 to 11 are the firmware's own */
@@ -98,6 +102,9 @@ int st_locate(const sieffs_volume_t *vol, uint32_t id, rec_loc_t *loc);
 uint32_t st_cost(const sieffs_volume_t *vol, uint32_t size);
 uint32_t st_fit_size(const sieffs_volume_t *vol, uint32_t size);
 int st_scan(sieffs_volume_t *vol, int fix);
+int st_index_get(const sieffs_volume_t *vol, uint32_t id, rec_loc_t *loc);
+int st_index_put(sieffs_volume_t *vol, uint32_t id, const rec_loc_t *loc);
+void st_index_remove(sieffs_volume_t *vol, uint32_t id);
 int st_repair_blocks(sieffs_volume_t *vol);
 int st_read_record(const sieffs_volume_t *vol, const rec_loc_t *loc, uint32_t off, void *buf, uint32_t len);
 int st_write_record(sieffs_volume_t *vol, uint32_t id, const void *data, uint32_t len);
@@ -107,6 +114,10 @@ int st_format_block(sieffs_volume_t *vol, uint32_t block, int count_up);
 int st_format_all(sieffs_volume_t *vol);
 int st_gc(sieffs_volume_t *vol);
 int st_writable(const sieffs_volume_t *vol);
+int st_mark(sieffs_volume_t *vol, uint32_t id);
+int st_marked(const sieffs_volume_t *vol, uint32_t id);
+void st_unmark_all(sieffs_volume_t *vol);
+int obj_check(sieffs_volume_t *vol, int fix);
 
 /* sieffs_name.c */
 int nm_from_utf8(const char *utf8, sieffs_name_t *name);

@@ -14,8 +14,10 @@ wanted.
 - Power loss at any point leaves the volume mountable with every file as it was before the
   operation or after it: each change is a new record, marked valid when complete. The mount
   repairs what a cut left as the stock firmware's boot does, so that both take the same records
-  and the firmware still boots after the driver writes on; it writes nothing when no cut left
-  anything (`cfg.readonly`: never).
+  and the firmware still boots after the driver writes on. What a cut left of an operation of
+  several records, which the firmware mends from its journal, the mount mends from the tree:
+  half-cleared and half-renamed entries, records nothing leads to (`doc/differences.md`). It
+  writes nothing when no cut left anything (`cfg.readonly`: never).
 
 ## Build
 

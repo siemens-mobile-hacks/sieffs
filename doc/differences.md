@@ -5,14 +5,15 @@ These are the places where it does something else. None changes what a record lo
 the stock firmware and node-sie-ffs read a volume the driver wrote.
 
 - **Formatting writes what the firmware writes** (M1): its six records in its order, with
-  records 1, 3 and 4 as the firmware's format leaves them. The firmware changes the three
-  afterwards; the driver does not, so after the stock firmware has run on a volume they are the
-  firmware's.
+  records 1, 3 and 4 as the firmware's format leaves them, records 1 and 4 all `FF`. The firmware
+  changes the three afterwards; the driver does not, so after the stock firmware has run on a
+  volume they are the firmware's.
 - **Stock partitions, where the phone keeps them.** The driver takes one run of blocks: a
   volume that lies in two runs (the S75's `FFS_0`) is a run that covers both. In FW89,
   `tools/fw89.py --data-fs sieffs --data-stock` mounts the phone's three partitions unformatted,
   `/data` from `FFS_0` and `/cache` and `/config` from the others.
-- **The mount repairs what the firmware's boot repairs, and nothing else** (W2, W4, W5, B4).
+- **The mount repairs what the firmware's mount repairs** (W2, W4, W5, B4), and what its
+  journal would (below).
   After a cut of power it writes what the stock firmware's mount would: state words rounded,
   an entry whose write was cut deleted (filled with zeros first when only its state was
   written), of two valid records of one id the one found second in the firmware's order deleted,
@@ -41,6 +42,21 @@ the stock firmware and node-sie-ffs read a volume the driver wrote.
   everywhere, as a used disk of the stock firmware's is, took no more writes: nothing could be
   moved out of a block to reclaim it. The spare is whichever block is empty, not a block the
   headers name.
+- **A block always has room for another's live records, more surely than the firmware asks**
+  (W6). The firmware's mount stops (`0x97`, at every boot) unless its block with the most free
+  room can take the live records of the block it would reclaim next. A write goes only to a block
+  that leaves, once written, the block with the most free room (as the firmware counts it, ties
+  broken either way) able to take the live records of every other block; when none does, a
+  reclaim runs, and with nothing dead to reclaim the write is refused. The firmware asks it of
+  one block, whose choice a deletion can change: its own deletes can fail it (`0x92`). Asking it
+  of every block holds through any deletion, the driver's, a mount's repairs or the firmware's.
+  The capacity is the same: the write limit already keeps a block's worth free. Before, a volume
+  worked at its full point spread that room over many blocks, and the firmware stopped on it
+  after a few hundred writes (the `fill` test; the stock EL71 on its dump in the emulator).
+- **Ids stay within the firmware's index** (F14), when the port gives the volume's
+  `id_limit`: new files and pieces take ids below it, wrapping as the firmware's do. Without it
+  the driver gives ids up to `0xFFFE`, and the stock EL71 stopped at every boot on a record of id
+  `0xC4AC` in its `FFS_0` (limit `0xC400`); the S75's `FFS_1` takes only `0xC00`.
 - **A block's last slot stays free** (M2), on both layouts, as the firmware leaves it.
 - **On SGOLD2 a record's data starts on a word.** The S75's firmware packs records byte after
   byte (a record of one byte at an odd offset in its dump); the driver starts each at an even
@@ -80,19 +96,41 @@ the stock firmware and node-sie-ffs read a volume the driver wrote.
   does not overwrite them. A fixed buffer of 8 KiB is too small.
 - **Time.** The driver stamps what it writes with the time the caller last gave
   (`sieffs_set_clock`); it has no clock. The FAT time word is the firmware's.
-- **A rename the power failed in.** The driver renames as the firmware does (D1): new header,
-  new entry, old entry cleared. A cut between the first two leaves the file with its new name
+- **No operation journal** (J1). The firmware journals every operation that writes more than
+  one record and rolls it back or completes it at its next boot. The driver writes none and
+  leaves records 1, 2 and 4 alone, so a journal the firmware left is replayed at the firmware's
+  next boot as if the driver had not mounted the volume in between. A cut of power in one of the
+  driver's own operations leaves what its order of writes leaves: never a volume the firmware
+  refuses (the stock cut suite, `tests/stock`), but entries the phone lists and cannot open (a
+  delete cut between its hash and its id, a rename cut before its new entry), records no entry
+  leads to, or a header whose size is behind its data. The driver's next mount mends the first
+  two (below); the phone, booted first, shows such a file until then.
+- **The mount mends what a cut left in an operation, where the firmware's journal would**
+  (`obj_check`). It walks the tree from the root: an entry whose hash a cut cleared without its
+  id is cleared, the file deleted; a file renamed without its new entry gets it, and its old one
+  is cleared; an entry of a header that is not there is cleared; and every record nothing leads
+  to is deleted. The firmware leaves such records for ever: an EL71's dump of an old firmware
+  holds three chains of a deleted file's pieces, 2.6 MiB, which the driver's mount frees. Nothing
+  is deleted when an entry leads to a record the driver does not read as a header, and nothing
+  is touched while the firmware's journal has an operation in progress, which the firmware's
+  next boot completes. On the stock dumps' volumes it finds nothing; it writes nothing when it
+  finds nothing, and costs a mount a walk of the tree (2.5 ms on a PC for the S75's `FFS_0`,
+  18,000 records). A volume has at most 1024 blocks: the index keeps the walk's marks in its
+  values' top bits.
+- **A rename the power failed in.** The firmware clears the source entry, writes the header, then
+  the destination entry (D1); its journal finishes the rename after a cut, or deletes the file.
+  The driver, with no journal, writes the header, then the new entry, then clears the old one.
+  A cut between the first two leaves the file with its new name
   and only its old entry, whose hash is the old name's. The driver then finds the entry by the
   header's name, so the file is openable under its new name. The stock firmware lists it under
   the new name but cannot open it, as it finds a file by its name's hash (the emulator, a cut after
   the rename's sixth operation): the flash is the same, the driver reads more of it. A cut
   between the last two leaves the old entry in place beside the new one; it is not listed and
   stays until the block is reclaimed.
-- **A directory entry is cleared in one program.** The firmware clears an entry's hash word,
-  then its id (`FFS_ClearDirectoryEntry`, `a056b070`): two operations, and a cut between them
-  leaves the entry with its id and no hash, listed and not found by name. The driver programs
-  the 8 bytes at once, the id first in address order: a cut leaves the entry whole or with id
-  0, which every reader takes for a removed entry.
+- **A file cut short ends its last record where the file ends**, as the firmware's shrink
+  does. The driver kept the last piece's record at its old length (reads stopped at the
+  header's size): the firmware grows a file only from a last record shorter than the size it
+  grows to, and its boot's size check (op 1 of the journal) sums the records.
 - **What is refused.** A volume with a record that lies outside its block, an entry in a state
   the firmware does not know, two blocks being reclaimed, or more valid records than the index
   takes, mounts read only and is not repaired: the firmware's boot stops on the first three
@@ -140,3 +178,22 @@ driver had written, each from the fullflash the volume came from:
 - Before the three fixes above (record 0, records 1, 3 and 4, the free slot) the firmware
   dropped the driver's files or stalled at boot; each fix was found by booting it on what the
   driver had written.
+- The stock suite (`tests/stock`), on the EL71 and the S75 from their dumps, up to 14 emulators
+  at once:
+  - **Driver cuts:** a new file, a rewrite, a delete, a rename and a move across directories,
+    and a reclaim, each cut at its first, second, third, middle and last flash operations.
+    Each image went to the phone first, and the driver first then a write. The firmware booted
+    on every image. Booted first, it listed and read what the driver read, but for three cuts
+    on both phones: a delete after its first program, a rename after its sixth, a move after
+    its eighth. There it lists a file it cannot open until the driver's next mount mends it
+    (`obj_check`). Mounted first, the driver mended them, and the firmware then read what the
+    driver read.
+  - **Phone cuts:** the phone's own new file, rewrite, delete and rename, cut at tenths of
+    their time. The driver read what the firmware's next boot read.
+  - **Roundtrip:** the driver's 2 MiB file and a directory of 80 files were read by the phone.
+    A file over 64 KiB was checked by its listed size, as the emulated serial link drops
+    longer transfers. The phone's quarter MiB of writes was read by the driver before and after
+    the phone's next boot. The free space it told was the driver's. The driver's changes in
+    the phone's directory were read by the phone.
+  - **Order:** of one id in two blocks, the S75 keeps the copy in the block its table lists
+    first (block 36 before block 31, `first=32`), and the EL71 in the lower block.

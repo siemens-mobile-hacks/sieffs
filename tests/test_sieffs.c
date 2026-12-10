@@ -167,6 +167,22 @@ static int verify(const char *path, uint32_t len) {
 	return 1;
 }
 
+static uint32_t get32le(const uint8_t *b) {
+	return (uint32_t)b[0] | (uint32_t)b[1] << 8 | (uint32_t)b[2] << 16 | (uint32_t)b[3] << 24;
+}
+
+/* 1 when the file is the len bytes of want. */
+static int verify_prefix(const char *path, const char *want, uint32_t len) {
+	static char got[8192];
+	sieffs_file_t f;
+	int n;
+	if (sieffs_open(&vol, path, SIEFFS_O_RDONLY, NULL, &f))
+		return 0;
+	n = sieffs_read(&f, got, sizeof(got));
+	sieffs_close(&f);
+	return n == (int)len && !memcmp(got, want, len);
+}
+
 static int exists(const char *path) {
 	sieffs_stat_t st;
 	return sieffs_stat(&vol, path, &st) == SIEFFS_OK;
@@ -207,14 +223,14 @@ static fw_result_t fw;   /* what the last firmware_takes() found */
 
 static const char *firmware_takes(const nor_sim_t *sim, const sieffs_config_t *cfg, int clean) {
 	static char why[200];
-	fw_mount(sim->data, sim->block_size, sim->nblocks, cfg->layout, cfg->name, cfg->scan_first, &fw);
+	fw_mount(sim->data, sim->block_size, sim->nblocks, cfg->layout, cfg->name, cfg->scan_first, cfg->id_limit, &fw);
 	if (fw.fatal) {
 		snprintf(why, sizeof(why), "firmware error 0x%x: %s", fw.fatal, fw.why);
 		return why;
 	}
 	if (clean && !fw_clean(&fw)) {
-		snprintf(why, sizeof(why), "firmware's boot would change it: formats %d roundings %d incomplete %d duplicates %d reclaim %d full %d",
-		         fw.formats, fw.roundings, fw.incomplete, fw.duplicates, fw.reclaim, fw.full_blocks);
+		snprintf(why, sizeof(why), "firmware's boot would change it: formats %d roundings %d incomplete %d duplicates %d (id 0x%x) reclaim %d full %d",
+		         fw.formats, fw.roundings, fw.incomplete, fw.duplicates, fw.dup_id, fw.reclaim, fw.full_blocks);
 		return why;
 	}
 	return NULL;
@@ -708,7 +724,7 @@ static const char *same_choice(nor_sim_t *sim, const sieffs_config_t *cfg) {
 	static char why[160];
 	sieffs_config_t ro = *cfg;
 	int r;
-	fw_mount(sim->data, sim->block_size, sim->nblocks, cfg->layout, cfg->name, cfg->scan_first, &fw);
+	fw_mount(sim->data, sim->block_size, sim->nblocks, cfg->layout, cfg->name, cfg->scan_first, cfg->id_limit, &fw);
 	if (fw.fatal)
 		return NULL;
 	ro.readonly = 1;
@@ -1478,11 +1494,369 @@ static int t_order(void) {
 	return 0;
 }
 
+/*
+ * A volume worked at its full point: files of random sizes created, rewritten to other sizes and
+ * deleted, many writes refused for want of room. After every operation the firmware's mount must
+ * take the volume; its last check (W6) wants one block able to take the live records of the
+ * block it would reclaim next, which room left spread over many blocks would not give.
+ */
+static int t_fill(void) {
+	sieffs_config_t cfg;
+	static nor_sim_t sim;
+	static sieffs_block_t small[16];
+	static uint32_t len[256];
+	char path[16];
+	uint32_t seed = 12345u + (uint32_t)layout_under_test, refused = 0;
+	int bad = 0, ops = getenv("SIEFFS_TEST_QUICK") ? 1500 : 6000;
+	group = "fill";
+	for (uint32_t bsz = 0x8000; bsz <= 0x10000; bsz *= 2) {
+		cfg_of(&cfg, (sieffs_layout_t)layout_under_test, CHUNK);
+		cfg.blocks = small;
+		sim_init(&sim, bsz, 8, RULES);
+		sim.silent = 1;
+		OK(sieffs_mount(&vol, &sim.flash, &cfg));
+		OK(sieffs_format(&vol));
+		memset(len, 0, sizeof(len));
+		for (int op = 0; op < ops && bad < 4; op++) {
+			uint32_t i, size;
+			const char *w;
+			seed = seed * 1103515245u + 12345u;
+			i = (seed >> 8) % 256;
+			seed = seed * 1103515245u + 12345u;
+			size = (seed >> 8) % ((seed >> 30) == 0 ? 6000u : 1300u) + 1;
+			snprintf(path, sizeof(path), "/f%03u", i);
+			quiet = 1;
+			if (len[i] && (seed & 0x700) == 0) {
+				if (!sieffs_unlink(&vol, path))
+					len[i] = 0;
+			} else {
+				sieffs_stat_t st;
+				int before = failures;
+				put(path, NULL, size);
+				if (failures != before)
+					failures = before;
+				if (!sieffs_stat(&vol, path, &st) && st.size == size && verify(path, size))
+					len[i] = size;
+				else
+					refused++, len[i] = sieffs_stat(&vol, path, &st) ? 0 : st.size;
+			}
+			quiet = 0;
+			w = firmware_takes(&sim, &cfg, 1);
+			if (w) {
+				printf("FAIL fill: 0x%x blocks, operation %d: %s\n", bsz, op, w);
+				bad++;
+			}
+		}
+		/* What the firmware takes, the driver also mounts and reads. */
+		OK(sieffs_mount(&vol, &sim.flash, &cfg));
+		for (uint32_t i = 0; i < 256; i++) {
+			sieffs_stat_t st;
+			snprintf(path, sizeof(path), "/f%03u", i);
+			if (len[i]) {
+				OK(sieffs_stat(&vol, path, &st));
+				EQ(st.size, len[i]);
+				EQ(verify(path, len[i]), 1);
+			}
+		}
+		sim_free(&sim);
+	}
+	EQ(bad, 0);
+	checks++;
+	if (refused < 50) {
+		failures++;
+		printf("FAIL fill: only %u writes refused; the volume was not worked full\n", refused);
+	}
+	return 0;
+}
+
+/*
+ * The record index on its own: ids put and removed at random in a small table, which then holds
+ * exactly the ids a plain array says it does, each where it was last put. Removing an id shifts
+ * back the ids after it that probed past it; one left behind a free slot is lost to the lookups,
+ * and the next record given its id makes a second record of it on the flash.
+ */
+static int t_index(void) {
+	static sieffs_volume_t iv;
+	static uint32_t ik[64], ivals[64], where[512];
+	uint32_t seed = 7, n = 0;
+	int bad = 0;
+	group = "index";
+	if (layout_under_test != SIEFFS_LAYOUT_ELKA)
+		return 0;
+	memset(&iv, 0, sizeof(iv));
+	iv.layout = SIEFFS_LAYOUT_ELKA;
+	iv.keys = ik;
+	iv.vals = ivals;
+	iv.nslots = 64;
+	memset(ik, 0xFF, sizeof(ik));
+	memset(where, 0xFF, sizeof(where));
+	for (int op = 0; op < 200000 && bad < 3; op++) {
+		uint32_t id;
+		rec_loc_t loc;
+		seed = seed * 1103515245u + 12345u;
+		id = (seed >> 8) % 512;
+		if (where[id] != 0xFFFFFFFFu && (seed >> 30) < 2) {
+			st_index_remove(&iv, id);
+			where[id] = 0xFFFFFFFFu;
+			n--;
+		} else if (where[id] != 0xFFFFFFFFu || n < 48) {
+			loc.block = op & 7;
+			loc.fit = (uint32_t)(op & 0x7FF) << 5;
+			if (st_index_put(&iv, id, &loc) == SIEFFS_OK) {
+				if (where[id] == 0xFFFFFFFFu)
+					n++;
+				where[id] = loc.block << 16 | loc.fit >> 5;
+			}
+		}
+		for (uint32_t i = 0; i < 512; i++) {
+			int has = st_index_get(&iv, i, &loc);
+			if (has != (where[i] != 0xFFFFFFFFu) || (has && (loc.block << 16 | loc.fit >> 5) != where[i])) {
+				printf("FAIL index: after operation %d id %u is %s\n", op, i, has ? "wrong" : "lost");
+				bad++;
+				break;
+			}
+		}
+	}
+	EQ(bad, 0);
+	EQ(iv.nrecords, n);
+	return 0;
+}
+
+/*
+ * The ids the firmware's index holds (F11): with a limit, files are made until the ids run out,
+ * some deleted and others made, so that the ids given out wrap; no record has an id the
+ * firmware's index would stop on. Without the limit the same steps go past it, which the model
+ * must see.
+ */
+static int ids_run(uint32_t limit, uint32_t check_limit, int *refused, const char **w) {
+	sieffs_config_t cfg;
+	static nor_sim_t sim;
+	char path[16];
+	cfg_of(&cfg, (sieffs_layout_t)layout_under_test, CHUNK);
+	cfg.id_limit = limit;
+	OK(format_sim(&sim, &cfg, RULES));
+	*refused = 0;
+	quiet = 1;
+	for (int round = 0; round < 3; round++) {
+		for (int i = 0; i < 40; i++) {
+			snprintf(path, sizeof(path), "/i%02d", i);
+			if (!exists(path)) {
+				put(path, NULL, 100 + (uint32_t)i);
+				if (!exists(path))
+					(*refused)++;
+			}
+		}
+		for (int i = round; i < 40; i += 3) {
+			snprintf(path, sizeof(path), "/i%02d", i);
+			sieffs_unlink(&vol, path);
+		}
+	}
+	quiet = 0;
+	cfg.id_limit = check_limit;
+	*w = firmware_takes(&sim, &cfg, 1);
+	sim_free(&sim);
+	return 0;
+}
+
+static int t_ids(void) {
+	int refused;
+	const char *w;
+	group = "ids";
+	OK(ids_run(64, 64, &refused, &w));
+	checks++;
+	if (w) {
+		failures++;
+		printf("FAIL ids: %s\n", w);
+	}
+	/* 64 ids are 26 pairs past the firmware's own; 40 files do not fit. */
+	checks++;
+	if (!refused) {
+		failures++;
+		printf("FAIL ids: no file refused for want of ids\n");
+	}
+	OK(ids_run(0, 64, &refused, &w));
+	checks++;
+	if (!w || fw.fatal != 0x5) {
+		failures++;
+		printf("FAIL ids: without the limit the model saw no id past it (%s)\n", w ? w : "boots");
+	}
+	return 0;
+}
+
+/*
+ * A file cut short keeps the bytes before the cut, and the record of its last piece is cut to
+ * where the file ends, as the firmware's shrink leaves it: the firmware grows a file only from a
+ * last record shorter than the size it grows to.
+ */
+static int t_shrink(void) {
+	sieffs_config_t cfg;
+	static nor_sim_t sim;
+	static char want[5000], got[5000];
+	sieffs_file_t f;
+	rec_loc_t loc;
+	uint8_t h[12];
+	uint32_t id;
+	group = "shrink";
+	cfg_of(&cfg, (sieffs_layout_t)layout_under_test, CHUNK);
+	OK(format_sim(&sim, &cfg, RULES));
+	put("/s", NULL, 5000);
+	fill(want, "/s", 5000);
+	id = id_of("/s");
+	OK(sieffs_open(&vol, "/s", SIEFFS_O_RDWR, piece, &f));
+	OK(sieffs_truncate(&f, 2500));
+	OK(sieffs_close(&f));
+	OK(st_locate(&vol, id, &loc));
+	OK(st_read_record(&vol, &loc, 0, h, 12));
+	OK(st_locate(&vol, get32le(h + 8) + 1, &loc));
+	EQ(loc.size, 2500 - CHUNK);
+	OK(sieffs_open(&vol, "/s", SIEFFS_O_RDONLY, NULL, &f));
+	EQ(sieffs_read(&f, got, sizeof(got)), 2500);
+	EQ(memcmp(got, want, 2500), 0);
+	OK(sieffs_close(&f));
+	OK(sieffs_open(&vol, "/s", SIEFFS_O_RDWR, piece, &f));
+	OK(sieffs_truncate(&f, 1000));
+	OK(sieffs_close(&f));
+	OK(st_locate(&vol, id + 1, &loc));
+	EQ(loc.size, 1000);
+	EQ(verify_prefix("/s", want, 1000), 1);
+	FIRMWARE_TAKES(&sim, &cfg, 1);
+	sim_free(&sim);
+	return 0;
+}
+
+/* The place and hash word of a child's entry in a directory, by its id: 0 when there is none. */
+static int entry_of(const char *dirpath, uint32_t child, uint32_t *data_id, uint32_t *slot, uint32_t *word) {
+	sieffs_hdr_t dir;
+	dir_it_t it;
+	uint32_t d, s, id = ROOT_ID;
+	path_t p;
+	if (dirpath) {
+		if (resolve(&vol, dirpath, &p) || lookup(&vol, &p, &dir, NULL, NULL))
+			return 0;
+		id = dir.id;
+	}
+	if (obj_hdr_read(&vol, id, &dir) || dir_start(&vol, &dir, &it))
+		return 0;
+	while (dir_next(&it, &d, &s)) {
+		if (get32le(it.rec + s * ENTRY_SIZE) == child) {
+			*data_id = d;
+			*slot = s;
+			*word = get32le(it.rec + s * ENTRY_SIZE + 4);
+			return 1;
+		}
+	}
+	return 0;
+}
+
+static int has_record(uint32_t id) {
+	rec_loc_t loc;
+	return st_locate(&vol, id, &loc) == SIEFFS_OK;
+}
+
+/*
+ * What a cut of power leaves in an operation of more records than one, planted, and mended by the
+ * next mount (obj_check): an entry whose clear stopped after its hash, a file renamed whose new
+ * entry was not written, a file whose entry was cleared and whose records were not deleted, a
+ * directory record with no header. While the firmware's journal has an operation in progress
+ * (J1) the mount leaves all of it to the firmware's boot.
+ */
+static int t_check(void) {
+	sieffs_config_t cfg;
+	static nor_sim_t sim;
+	sieffs_hdr_t h;
+	rec_loc_t loc;
+	uint32_t a, b, c, d, slot, word, orphan;
+	static const uint8_t zero2[2] = {0, 0}, busy[2] = {0x33, 0x33};
+	group = "check";
+	cfg_of(&cfg, (sieffs_layout_t)layout_under_test, CHUNK);
+	for (int journal = 0; journal < 2; journal++) {
+		OK(format_sim(&sim, &cfg, RULES));
+		OK(sieffs_mkdir(&vol, "/d"));
+		put("/d/a", NULL, 3000);
+		put("/d/b", NULL, 300);
+		put("/c", NULL, 5000);
+		put("/keep", NULL, 100);
+		a = id_of("/d/a");
+		b = id_of("/d/b");
+		c = id_of("/c");
+		/* /d/a: the hash half of its entry cleared, not its id. */
+		EQ(entry_of("/d", a, &d, &slot, &word), 1);
+		OK(st_locate(&vol, d, &loc));
+		OK(st_patch_record(&vol, &loc, slot * ENTRY_SIZE + 4, zero2, 2));
+		/* /d/b: its header renamed to b2, its entry left with the old name's hash. */
+		OK(obj_hdr_read(&vol, b, &h));
+		h.name.units[1] = '2';
+		h.name.units[0] = 'b';
+		h.name.len = 2;
+		OK(obj_hdr_write(&vol, &h));
+		/* /c: its entry cleared, its records left. */
+		EQ(entry_of(NULL, c, &d, &slot, &word), 1);
+		OK(entry_write(&vol, d, slot, 0, NULL));
+		/* A directory's record of entries with no header: a mkdir that stopped. */
+		orphan = obj_new_id(&vol);
+		memset(scratch, 0xFF, DIR_RECORD);
+		OK(st_write_record(&vol, orphan + 1, scratch, DIR_RECORD));
+		if (journal) {
+			OK(st_locate(&vol, 1, &loc));
+			OK(st_patch_record(&vol, &loc, 0, busy, 2));
+		}
+		sieffs_unmount(&vol);
+		OK(sieffs_mount(&vol, &sim.flash, &cfg));
+		if (journal) {
+			EQ(vol.mended, 0);
+			EQ(has_record(c), 1);
+			EQ(has_record(c + 1), 1);
+			EQ(has_record(orphan + 1), 1);
+			EQ(entry_of("/d", a, &d, &slot, &word), 1);
+			EQ(word, 0xFFFF0000u);
+		} else {
+			/* a: its entry and 4 records (2 pieces); b: an entry added, one cleared; c: 6 records
+			 * (3 pieces); the directory record. */
+			EQ(vol.mended, 1 + 4 + 2 + 6 + 1);
+			/* a: the clear finished and the records gone; b: listed and found under b2. */
+			EQ(exists("/d/a"), 0);
+			EQ(has_record(a), 0);
+			EQ(has_record(a + 1), 0);
+			EQ(exists("/d/b2"), 1);
+			EQ(exists("/d/b"), 0);
+			EQ(entry_of("/d", b, &d, &slot, &word), 1);
+			EQ(word, 0xFFFF0000u | nm_hash(h.name.units, h.name.len));
+			EQ(has_record(c), 0);
+			EQ(has_record(c + 1), 0);
+			EQ(has_record(orphan + 1), 0);
+			EQ(verify("/keep", 100), 1);
+			sieffs_unmount(&vol);
+			OK(sieffs_mount(&vol, &sim.flash, &cfg));
+			EQ(vol.mended, 0);
+		}
+		FIRMWARE_TAKES(&sim, &cfg, 1);
+		sieffs_unmount(&vol);
+	}
+	/* An entry leading to a record the driver does not read as a header: the check deletes
+	 * nothing, as what that record leads to cannot be told. */
+	OK(format_sim(&sim, &cfg, RULES));
+	put("/odd", NULL, 10);
+	a = id_of("/odd");
+	OK(obj_hdr_read(&vol, a, &h));
+	memset(scratch, 0, 40);
+	memcpy(scratch, &a, 4);
+	OK(st_write_record(&vol, a, scratch, 40));
+	orphan = obj_new_id(&vol);
+	OK(st_write_record(&vol, orphan + 1, "lost", 4));
+	sieffs_unmount(&vol);
+	OK(sieffs_mount(&vol, &sim.flash, &cfg));
+	EQ(vol.mended, 0);
+	EQ(has_record(orphan + 1), 1);
+	sieffs_unmount(&vol);
+	sim_free(&sim);
+	return 0;
+}
+
 typedef int (*test_fn)(void);
 static const struct { const char *name; test_fn fn; } tests[] = {
 	{"empty", t_empty}, {"files", t_files}, {"dirs", t_dirs}, {"many", t_many},
 	{"full", t_full}, {"used", t_used}, {"tiny", t_tiny}, {"small", t_small}, {"space", t_space}, {"cost", t_cost}, {"power", t_power},
-	{"mount", t_mount}, {"order", t_order},
+	{"mount", t_mount}, {"order", t_order}, {"fill", t_fill}, {"index", t_index}, {"ids", t_ids}, {"shrink", t_shrink}, {"check", t_check},
 };
 
 

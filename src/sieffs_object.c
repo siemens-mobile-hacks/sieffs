@@ -74,9 +74,9 @@ int obj_hdr_write(sieffs_volume_t *vol, const sieffs_hdr_t *hdr) {
 /* A new pair of ids: even, both free, the first from the last one given out (F9). */
 uint32_t obj_new_id(sieffs_volume_t *vol) {
 	rec_loc_t loc;
-	uint32_t id = vol->last_id + 2;
+	uint32_t id = vol->last_id + 2, end = vol->cfg.id_limit ? vol->cfg.id_limit : ID_MAX + 1;
 	for (uint32_t tries = 0; tries < 0x8000; tries++, id += 2) {
-		if (id < FIRST_ID || id + 1 > ID_MAX)
+		if (id < FIRST_ID || id + 1 >= end)
 			id = FIRST_ID;
 		if (st_locate(vol, id, &loc) == SIEFFS_OK || st_locate(vol, id + 1, &loc) == SIEFFS_OK)
 			continue;
@@ -229,6 +229,15 @@ int entry_write(sieffs_volume_t *vol, uint32_t data_id, uint32_t slot, uint32_t 
 	int r = st_locate(vol, data_id, &loc);
 	if (r)
 		return r;
+	if (!name && !id) {
+		/* Cleared as the firmware clears it (FFS_ClearDirectoryEntry): the hash's low half, then
+		 * the id, leaving FFFF0000. A cut between the two leaves the hash at 0, a slot the
+		 * firmware frees; the other way round, an id 0 under a live hash, it does not, and can
+		 * then write a new entry over slot 0 of the record. */
+		static const uint8_t zero[4] = {0};
+		r = st_patch_record(vol, &loc, slot * ENTRY_SIZE + 4, zero, 2);
+		return r ? r : st_patch_record(vol, &loc, slot * ENTRY_SIZE, zero, 4);
+	}
 	put32(e, id);
 	put32(e + 4, name ? 0xFFFF0000u | nm_hash(name->units, name->len) : 0);
 	return st_patch_record(vol, &loc, slot * ENTRY_SIZE, e, ENTRY_SIZE);
@@ -519,7 +528,7 @@ static int file_hdr(sieffs_file_t *file, sieffs_hdr_t *hdr, int writing) {
  */
 static int shrink(sieffs_file_t *file, sieffs_hdr_t *hdr, uint32_t size) {
 	sieffs_volume_t *vol = file->vol;
-	uint32_t pieces, old_next, drop;
+	uint32_t pieces, old_next, drop, last_data;
 	part_t p;
 	int r;
 	/* The pieces kept: piece k has the part P_k, from P_1 = the header's next. The chain is
@@ -536,6 +545,7 @@ static int shrink(sieffs_file_t *file, sieffs_hdr_t *hdr, uint32_t size) {
 	file->dirty = 0;
 	/* The last kept part, P_(pieces-1), ends the chain; the parts after it, and their data, go. */
 	drop = old_next;
+	last_data = hdr->id + 1;
 	if (pieces >= 2) {
 		rec_loc_t loc;
 		part_t last;
@@ -550,6 +560,7 @@ static int shrink(sieffs_file_t *file, sieffs_hdr_t *hdr, uint32_t size) {
 		if (st_locate(vol, part, &loc))
 			return SIEFFS_ERR_IO;
 		drop = last.next;
+		last_data = last.id + 1;
 		if (last.next != ID_NONE) {
 			uint8_t *b = vol->scratch;
 			put32(b, last.id);
@@ -574,6 +585,17 @@ static int shrink(sieffs_file_t *file, sieffs_hdr_t *hdr, uint32_t size) {
 		rec_loc_t loc;
 		if (st_locate(vol, hdr->id + 1, &loc) == SIEFFS_OK)
 			r = st_delete_record(vol, &loc);
+	} else if (!r) {
+		/* The last piece kept ends where the file now does: its record is cut to that length, as
+		 * the firmware's shrink cuts it. Left longer, the firmware's later growth of the file
+		 * refuses it (the record must be shorter than the size it grows to). */
+		rec_loc_t loc;
+		uint32_t keep = size - (pieces - 1) * vol->chunk_size;
+		if (st_locate(vol, last_data, &loc) == SIEFFS_OK && loc.size > keep) {
+			r = st_read_record(vol, &loc, 0, vol->scratch, keep);
+			if (!r)
+				r = st_write_record(vol, last_data, vol->scratch, keep);
+		}
 	}
 	return r;
 }
@@ -941,4 +963,173 @@ int sieffs_truncate(sieffs_file_t *file, uint32_t size) {
 	if (file->pos > size)
 		file->pos = size;
 	return SIEFFS_OK;
+}
+
+/* ---------------------------------------------------------------- the mount's check */
+
+/* Whether the firmware's journal has an operation in progress (J1): its next boot completes it or
+ * rolls it back from what is on the flash, which the check then leaves as it is. */
+static int journal_busy(const sieffs_volume_t *vol) {
+	rec_loc_t loc;
+	uint8_t e[2];
+	if (st_locate(vol, 1, &loc) || loc.size != 160)
+		return 0;
+	for (uint32_t i = 0; i < 20; i++) {
+		if (st_read_record(vol, &loc, 8 * i, e, 2))
+			return 1;
+		if (get16(e))
+			return get16(e) == 0x3333;
+	}
+	return 0;
+}
+
+/* Marks a header's records reached: the header, its data or entries, its parts and theirs. */
+static int mark_chain(sieffs_volume_t *vol, const sieffs_hdr_t *hdr) {
+	uint32_t next = hdr->next;
+	int n = st_mark(vol, hdr->id) + st_mark(vol, hdr->id + 1);
+	part_t p;
+	for (uint32_t k = 0; k < 0x10000 && next >= FIRST_ID && next <= ID_MAX; k++) {
+		if (part_read(vol, next, &p))
+			break;
+		n += st_mark(vol, p.id) + st_mark(vol, p.id + 1);
+		next = p.next;
+	}
+	return n;
+}
+
+/* Whether a directory has an entry of the child under the hash its name has now. */
+static int has_entry(const sieffs_volume_t *vol, const sieffs_hdr_t *dir, uint32_t child, uint32_t word) {
+	dir_it_t it;
+	uint32_t d, s;
+	if (dir_start(vol, dir, &it))
+		return 0;
+	while (dir_next(&it, &d, &s))
+		if (get32(it.rec + s * ENTRY_SIZE) == child && get32(it.rec + s * ENTRY_SIZE + 4) == word)
+			return 1;
+	return 0;
+}
+
+/*
+ * The entries of a directory a cut of power left in an operation (the driver's own; a firmware's
+ * cut is its journal's, J1): an entry whose clear stopped half way (its hash cleared, D3) is
+ * cleared; one whose file was renamed and whose new entry was not written (D1) gets that entry,
+ * then is cleared; one of a header that is not there is cleared. The firmware lists the first two
+ * and cannot open them.
+ */
+static int check_entries(sieffs_volume_t *vol, const sieffs_hdr_t *dir, int fix) {
+	dir_it_t it;
+	uint32_t d, s;
+	int n = 0, r;
+	if (dir_start(vol, dir, &it))
+		return 0;
+	while (dir_next(&it, &d, &s)) {
+		uint32_t id = get32(it.rec + s * ENTRY_SIZE), word = get32(it.rec + s * ENTRY_SIZE + 4);
+		sieffs_hdr_t child, owner;
+		rec_loc_t loc;
+		int clear = 0;
+		if (!entry_taken(&it, s))
+			continue;
+		if (st_locate(vol, id, &loc)) {
+			clear = 1;
+		} else if (obj_hdr_read(vol, id, &child)) {
+			continue;
+		} else if (word == 0xFFFF0000u) {
+			clear = 1;
+		} else {
+			uint32_t want = 0xFFFF0000u | nm_hash(child.name.units, child.name.len);
+			if (child.parent == dir->id && word == want)
+				continue;
+			/* Renamed: its entry goes where its header says, unless it is there already. */
+			if (obj_hdr_read(vol, child.parent, &owner) || !is_dir(&owner))
+				continue;
+			if (!has_entry(vol, &owner, child.id, want)) {
+				n++;
+				if (fix && (r = dir_add(vol, &owner, child.id, &child.name)))
+					return r;
+			}
+			clear = 1;
+		}
+		if (clear) {
+			n++;
+			if (fix && (r = entry_write(vol, d, s, 0, NULL)))
+				return r;
+		}
+	}
+	return n;
+}
+
+/*
+ * What a cut of power left of an operation of more records than one: entries (check_entries),
+ * then records nothing leads to from the root, which no one could reach again or reclaim: a file
+ * whose create, delete or truncation stopped. Counts them, and mends them with FIX. The firmware
+ * finds these from its journal (J1), which the driver does not write; while the journal has an
+ * operation in progress the volume is left to the firmware's next boot.
+ */
+int obj_check(sieffs_volume_t *vol, int fix) {
+	sieffs_hdr_t hdr;
+	rec_loc_t loc;
+	int n = 0, r, more, unsure = 0;
+	if (journal_busy(vol))
+		return 0;
+	/* Counted through the index; mended, if there is anything, id by id, as writes move the
+	 * index's slots. */
+	for (uint32_t k = 0; k < vol->nslots; k++) {
+		uint32_t id = vol->keys[k];
+		if (id == ID_NONE || (id & 1) || obj_hdr_read(vol, id, &hdr) || !is_dir(&hdr))
+			continue;
+		r = check_entries(vol, &hdr, 0);
+		if (r < 0)
+			return r;
+		n += r;
+	}
+	for (uint32_t id = ROOT_ID; n && fix && id <= ID_MAX; id += 2) {
+		if (st_locate(vol, id, &loc) || obj_hdr_read(vol, id, &hdr) || !is_dir(&hdr))
+			continue;
+		r = check_entries(vol, &hdr, 1);
+		if (r < 0)
+			return r;
+	}
+	/* Reached: the root, and every header an entry of a reached directory leads to, until a pass
+	 * reaches nothing new. Marks live in the index, which nothing moves until they are cleared. */
+	if (obj_hdr_read(vol, ROOT_ID, &hdr))
+		return n;
+	mark_chain(vol, &hdr);
+	do {
+		more = 0;
+		for (uint32_t k = 0; k < vol->nslots; k++) {
+			uint32_t id = vol->keys[k];
+			dir_it_t it;
+			uint32_t d, s;
+			if (id == ID_NONE || (id & 1) || (vol->vals[k] & (REACHED | EXPANDED)) != REACHED)
+				continue;
+			vol->vals[k] |= EXPANDED;
+			more++;
+			if (obj_hdr_read(vol, id, &hdr)) {
+				/* An entry leads to a record the driver does not read as a header: what it leads
+				 * to cannot be told, and nothing is deleted. */
+				if (part_read(vol, id, &(part_t){0}))
+					unsure = 1;
+				continue;
+			}
+			mark_chain(vol, &hdr);
+			if (!is_dir(&hdr) || dir_start(vol, &hdr, &it))
+				continue;
+			while (dir_next(&it, &d, &s)) {
+				if (entry_taken(&it, s))
+					st_mark(vol, get32(it.rec + s * ENTRY_SIZE));
+			}
+		}
+	} while (more);
+	r = SIEFFS_OK;
+	more = 0;
+	for (uint32_t k = 0; !unsure && k < vol->nslots; k++)
+		if (vol->keys[k] != ID_NONE && vol->keys[k] >= FIRST_ID && !(vol->vals[k] & REACHED))
+			more++;
+	n += more;
+	/* Deleting moves no mark: the index shifts its values with their keys. */
+	for (uint32_t id = FIRST_ID; more && fix && id <= ID_MAX && !r; id++)
+		if (st_locate(vol, id, &loc) == SIEFFS_OK && !st_marked(vol, id))
+			r = st_delete_record(vol, &loc);
+	st_unmark_all(vol);
+	return r ? r : n;
 }

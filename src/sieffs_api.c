@@ -39,7 +39,7 @@ void sieffs_set_clock(sieffs_volume_t *vol, uint32_t fat_time) {
 }
 
 static int check_flash(const sieffs_flash_t *flash, sieffs_layout_t layout) {
-	if (!flash || !flash->read || !flash->program || !flash->erase || !flash->nblocks || flash->nblocks > 0xFFFF)
+	if (!flash || !flash->read || !flash->program || !flash->erase || !flash->nblocks || flash->nblocks > MAX_BLOCKS)
 		return SIEFFS_ERR_INVAL;
 	if (flash->block_size < 1024 || flash->block_size > (layout == SIEFFS_LAYOUT_ELKA ? 0x200000u : 0x100000u))
 		return SIEFFS_ERR_INVAL;
@@ -62,6 +62,8 @@ static int check_config(const sieffs_config_t *cfg, const sieffs_flash_t *flash)
 	if (!cfg->index.keys || !cfg->index.vals || cfg->index.n < 2 || !power_of_two(cfg->index.n))
 		return SIEFFS_ERR_INVAL;
 	if (!power_of_two(cfg->chunk_size) || cfg->chunk_size < 256 || cfg->chunk_size > 4096)
+		return SIEFFS_ERR_INVAL;
+	if (cfg->id_limit && (cfg->id_limit < FIRST_ID + 2 || cfg->id_limit > ID_MAX + 1))
 		return SIEFFS_ERR_INVAL;
 	return SIEFFS_OK;
 }
@@ -142,6 +144,14 @@ int sieffs_mount(sieffs_volume_t *vol, const sieffs_flash_t *flash, const sieffs
 		if (r)
 			return r;
 	}
+	/* What a cut of power left of an operation of more records than one (obj_check): counted on
+	 * any volume, mended on one the mount may write to. */
+	if (!damaged) {
+		r = obj_check(vol, !vol->readonly);
+		if (r < 0)
+			return r;
+		vol->mended = (uint32_t)r;
+	}
 	return SIEFFS_OK;
 }
 
@@ -182,26 +192,18 @@ int sieffs_format(sieffs_volume_t *vol) {
 		return r;
 	/* The firmware's own records after a format, in its order (M1): without them it takes a
 	 * volume for not initialised and builds its root anew, dropping what is in it. Record 3
-	 * holds a time and a 1; record 1 a table of twenty (0x00050000, id), the ids 150 to 188;
-	 * record 4 the words below. The driver leaves the three alone afterwards. */
+	 * holds a time and a 1; record 1 (the operation journal, J1) and record 4 (the files open for
+	 * writing) are written with nothing in them, all FF. */
 	put32(b, vol->time);
 	put32(b + 4, 1);
 	r = st_write_record(vol, 3, b, 8);
 	if (r)
 		return r;
-	for (uint32_t i = 0; i < 20; i++) {
-		put32(b + 8 * i, i == 19 ? 0x00053333u : 0x00050000u);
-		put32(b + 8 * i + 4, 150 + 2 * i);
-	}
+	for (uint32_t i = 0; i < 160; i++)
+		b[i] = 0xFF;
 	r = st_write_record(vol, 1, b, 160);
-	if (r)
-		return r;
-	for (uint32_t i = 0; i < 100; i++)
-		b[i] = 0;
-	put32(b, 110);
-	put32(b + 4, 128);
-	put32(b + 64, 0x144);
-	r = st_write_record(vol, 4, b, 100);
+	if (!r)
+		r = st_write_record(vol, 4, b, 100);
 	if (r)
 		return r;
 	root.id = ROOT_ID;
@@ -383,7 +385,9 @@ int sieffs_rename(sieffs_volume_t *vol, const char *from, const char *to) {
 	} else if (r != SIEFFS_ERR_NOENT) {
 		return r;
 	}
-	/* 1: the header as a new record, with the new name and directory (D1). */
+	/* 1: the header as a new record, with the new name and directory. The firmware clears the
+	 * source entry first (D1), which its journal makes safe; without one, a cut there would
+	 * leave the file with no entry at all. */
 	hdr.parent = pt.dir;
 	hdr.name = pt.name;
 	if ((r = obj_hdr_write(vol, &hdr)))

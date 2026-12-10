@@ -14,6 +14,10 @@ typedef struct {
 	const uint8_t *flash;
 	uint32_t bs;
 	int elka;
+	/* Per block, as memman_account_eit_entry sums it: the next free FIT slot, the end of the
+	 * data area, the storage of the valid records. */
+	uint32_t next_free[1024], data_end[1024], valid[1024];
+	uint32_t id_limit;
 } vol_t;
 
 static uint32_t get32(const uint8_t *b) {
@@ -60,6 +64,11 @@ static uint32_t data_size(const vol_t *v, uint32_t size) {
 	return (head_size(v, size) + 0x3FFu) & ~0x3FFu;
 }
 
+/* memman_get_entry_storage_size: what a record takes of its block. */
+static uint32_t storage(const vol_t *v, uint32_t size) {
+	return v->elka ? fit_size(v, size) + data_size(v, size) : size + 16;
+}
+
 static int size_ok(const vol_t *v, uint32_t size) {
 	return size <= (v->elka ? 0x1000u : 0xFFFFu);
 }
@@ -81,7 +90,7 @@ static void fatal(fw_result_t *r, int code, const char *fmt, uint32_t a, uint32_
 
 /* One block's FIT from its top entry down, as the firmware walks it. gc says it is the block
  * being reclaimed, walked last. */
-static void walk(const vol_t *v, uint32_t bi, int gc, uint32_t gc_block, int *dup_seen,
+static void walk(vol_t *v, uint32_t bi, int gc, uint32_t gc_block, int *dup_seen,
                  uint32_t *inc_block, uint32_t *inc_fit, uint32_t *inc_state, uint32_t *inc_size,
                  int *held, fw_result_t *r) {
 	const uint8_t *b = v->flash + (size_t)bi * v->bs;
@@ -128,6 +137,11 @@ static void walk(const vol_t *v, uint32_t bi, int gc, uint32_t gc_block, int *du
 				fatal(r, 0x86, "a valid entry of size %u at 0x%x", size, off);
 				return;
 			}
+			/* Its id is looked up in the volume's index, which holds the drive's ids (F11). */
+			if (v->id_limit && id >= v->id_limit) {
+				fatal(r, 0x5, "a valid record of id 0x%x past the drive's ids, block %u", id, bi);
+				return;
+			}
 			if (gc && *inc_block != 0xFFFFFFFFu && !*held) {
 				/* The record whose move the cut stopped: the firmware completes it. */
 				*held = 1;
@@ -147,11 +161,17 @@ static void walk(const vol_t *v, uint32_t bi, int gc, uint32_t gc_block, int *du
 						fatal(r, 0xb3, "an id found twice with a block being reclaimed: %u (block %u)", id, bi);
 				}
 				r->duplicates++;
+				r->dup_id = id;
+				r->dup_block = bi;
+				r->dup_fit = off;
 				if (r->block[id] != bi)
 					r->cross++;
-			} else if (id < FW_IDS) {
-				r->block[id] = (uint16_t)bi;
-				r->fit[id] = off;
+			} else {
+				if (id < FW_IDS) {
+					r->block[id] = (uint16_t)bi;
+					r->fit[id] = off;
+				}
+				v->valid[bi] += storage(v, size);
 			}
 		} else {
 			fatal(r, gc ? 0x87 : 0x86, "an entry in state 0x%08x at 0x%x", raw, off);
@@ -164,18 +184,57 @@ static void walk(const vol_t *v, uint32_t bi, int gc, uint32_t gc_block, int *du
 		}
 		off -= fit_size(v, size);
 	}
+	v->next_free[bi] = top(v);
+	v->data_end[bi] = data_end;
 	if (any) {
 		/* The firmware keeps a free slot between its data and its FIT (M2). */
 		uint32_t size = get32(b + lowest + 8);
 		uint32_t bottom = size_ok(v, size) ? lowest - fit_size(v, size) + unit(v) : lowest;
 		if (bottom < data_end + unit(v))
 			r->full_blocks++;
+		v->next_free[bi] = bottom - unit(v);
 	}
 }
 
+/* FFS_RecalculateBlockStatistics, as the mount calls it at its end when no block is being
+ * reclaimed: the block with the most free room must take the live records of the block the
+ * firmware would reclaim next (the one with dead space holding the least, else the least full),
+ * or the mount stops with 0x97. */
+static void spare_check(vol_t *v, uint32_t nblocks, fw_result_t *r) {
+	uint32_t best = 0, best_bi = 0xFFFFFFFFu, dead_min = 0xFFFFFFFFu, live_min = 0xFFFFFFFFu, need;
+	for (uint32_t bi = 0; bi < nblocks; bi++) {
+		uint32_t f = v->next_free[bi] - v->data_end[bi];
+		if (f > best) {
+			best = f;
+			best_bi = bi;
+		}
+	}
+	for (uint32_t bi = 0; bi < nblocks; bi++) {
+		uint32_t used = v->bs - 2 * unit(v) - (v->next_free[bi] - v->data_end[bi]);
+		if (bi == best_bi && v->valid[bi])
+			continue;
+		if (used == v->valid[bi]) {
+			if (v->valid[bi] < live_min)
+				live_min = v->valid[bi];
+		} else if (v->valid[bi] < dead_min) {
+			dead_min = v->valid[bi];
+		}
+	}
+	need = dead_min != 0xFFFFFFFFu ? dead_min : live_min;
+	r->spare_free = best;
+	r->spare_need = need;
+	if (best < need)
+		fatal(r, 0x97, "no block can take another's live records: %u bytes free at most, %u needed", best, need);
+}
+
 void fw_mount(const uint8_t *flash, uint32_t block_size, uint32_t nblocks, sieffs_layout_t layout,
-              const char *name, uint32_t scan_first, fw_result_t *r) {
-	vol_t v = {flash, block_size, layout == SIEFFS_LAYOUT_ELKA};
+              const char *name, uint32_t scan_first, uint32_t id_limit, fw_result_t *r) {
+	static vol_t v;
+	memset(&v, 0, sizeof(v));
+	v.flash = flash;
+	v.bs = block_size;
+	v.elka = layout == SIEFFS_LAYOUT_ELKA;
+	v.id_limit = id_limit;
 	uint8_t want[8] = {0};
 	uint32_t gc_block = 0xFFFFFFFFu, inc_block = 0xFFFFFFFFu, inc_fit = 0, inc_state = 0, inc_size = 0;
 	int dup_seen = 0, held = 0, formatted = 0;
@@ -183,6 +242,10 @@ void fw_mount(const uint8_t *flash, uint32_t block_size, uint32_t nblocks, sieff
 	memset(r, 0, sizeof(*r));
 	for (uint32_t i = 0; i < FW_IDS; i++)
 		r->block[i] = 0xFFFF;
+	for (uint32_t i = 0; i < nblocks && i < 1024; i++) {
+		v.next_free[i] = top(&v);
+		v.data_end[i] = v.elka ? 0 : 16;
+	}
 	for (uint32_t i = 0; i < 8 && name[i]; i++)
 		want[i] = (uint8_t)name[i];
 
@@ -220,8 +283,11 @@ void fw_mount(const uint8_t *flash, uint32_t block_size, uint32_t nblocks, sieff
 			continue;
 		walk(&v, bi, 0, gc_block, &dup_seen, &inc_block, &inc_fit, &inc_state, &inc_size, &held, r);
 	}
-	if (gc_block != 0xFFFFFFFFu)
+	if (gc_block != 0xFFFFFFFFu) {
 		walk(&v, gc_block, 1, gc_block, &dup_seen, &inc_block, &inc_fit, &inc_state, &inc_size, &held, r);
+		return;
+	}
+	spare_check(&v, nblocks, r);
 }
 
 int fw_clean(const fw_result_t *r) {

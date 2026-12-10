@@ -13,7 +13,11 @@
  * behind the other in the image, or where SIEFFSIMG_MAP says. What a command changes, and what the
  * mount repairs of a cut of power (W2, W4, B4), is written back to IMAGE by the commands that
  * write; with SIEFFSIMG_RO set, nothing is, and the mount repairs nothing. SIEFFSIMG_SCAN_FIRST
- * is the block the phone's block table lists first (sieffs_config_t.scan_first).
+ * is the block the phone's block table lists first (sieffs_config_t.scan_first);
+ * SIEFFSIMG_ID_LIMIT the ids the firmware's index holds for the volume (sieffs_config_t.id_limit).
+ * SIEFFSIMG_CUT=N cuts the power after N flash operations (programs and erases, the mount's
+ * included): every one after fails, and the image is written back as the cut left it; the tool
+ * tells how many operations ran.
  */
 #include <dirent.h>
 #include <stdio.h>
@@ -36,6 +40,21 @@ typedef struct image {
 	uint32_t *blocks;   /* where each block is in the image: SIEFFSIMG_MAP, else one run from OFFSET */
 } image_t;
 
+/* SIEFFSIMG_CUT: the flash operations (programs and erases) that may run before the power is
+ * cut; from then on each fails, and the image is saved as the cut left it. */
+static long cut_at = -1, flash_ops;
+static int cut_hit;
+static image_t *saved_im;
+
+static int cut_now(void) {
+	if (cut_at >= 0 && flash_ops >= cut_at) {
+		cut_hit = 1;
+		return 1;
+	}
+	flash_ops++;
+	return 0;
+}
+
 /* The driver's offset, in the volume, to one in the image. */
 static uint32_t at(sieffs_flash_t *f, uint32_t off) {
 	image_t *im = f->ctx;
@@ -54,6 +73,8 @@ static int img_read(sieffs_flash_t *f, uint32_t off, void *buf, uint32_t len) {
 static int img_program(sieffs_flash_t *f, uint32_t off, const void *buf, uint32_t len) {
 	image_t *im = f->ctx;
 	const uint8_t *b = buf;
+	if (cut_now())
+		return -1;
 	off = at(f, off);
 	if (off + len > (uint32_t)im->size)
 		return -1;
@@ -68,6 +89,8 @@ static int img_program(sieffs_flash_t *f, uint32_t off, const void *buf, uint32_
 
 static int img_erase(sieffs_flash_t *f, uint32_t block) {
 	image_t *im = f->ctx;
+	if (cut_now())
+		return -1;
 	uint32_t off = im->blocks[block];
 	if (off + f->block_size > (uint32_t)im->size)
 		return -1;
@@ -198,6 +221,14 @@ static int save(image_t *im) {
 	return 0;
 }
 
+static void at_exit(void) {
+	if (cut_at < 0)
+		return;
+	fprintf(stderr, "sieffsimg: %ld flash operations%s\n", flash_ops, cut_hit ? ", then the cut" : "");
+	if (cut_hit && saved_im)
+		save(saved_im);
+}
+
 static int number(const char *s) {
 	return (int)strtoul(s, NULL, 0);
 }
@@ -227,6 +258,9 @@ int main(int argc, char **argv) {
 	if (!im.data || fseek(im.file, 0, SEEK_SET) || fread(im.data, 1, (size_t)im.size, im.file) != (size_t)im.size)
 		return fail("read the image", -1);
 	flash.ctx = &im;
+	saved_im = &im;
+	cut_at = getenv("SIEFFSIMG_CUT") ? strtol(getenv("SIEFFSIMG_CUT"), NULL, 0) : -1;
+	atexit(at_exit);
 	flash.read = img_read;
 	flash.program = img_program;
 	flash.erase = img_erase;
@@ -261,6 +295,7 @@ int main(int argc, char **argv) {
 	/* The block the phone's table lists first (W4): 32 for the S75's FFS_0 mapped from 0xA1C00000. */
 	cfg.scan_first = getenv("SIEFFSIMG_SCAN_FIRST") ? (uint32_t)strtoul(getenv("SIEFFSIMG_SCAN_FIRST"), NULL, 0) : 0;
 	cfg.readonly = (uint8_t)(ro != 0);
+	cfg.id_limit = getenv("SIEFFSIMG_ID_LIMIT") ? (uint32_t)strtoul(getenv("SIEFFSIMG_ID_LIMIT"), NULL, 0) : 0;
 	if (flash.nblocks > BLOCKS)
 		return fail("too many blocks for this tool", -1);
 	r = sieffs_mount(&vol, &flash, &cfg);
@@ -279,8 +314,8 @@ int main(int argc, char **argv) {
 	if (!strcmp(argv[8], "info")) {
 		uint32_t total, freeb;
 		sieffs_statvfs(&vol, &total, &freeb);
-		printf("formatted %d readonly %d records %u chunk %u total %u free %u\n", sieffs_formatted(&vol), vol.readonly,
-		       vol.nrecords, vol.chunk_size, total, freeb);
+		printf("formatted %d readonly %d records %u chunk %u total %u free %u repairs %u mended %u\n",
+		       sieffs_formatted(&vol), vol.readonly, vol.nrecords, vol.chunk_size, total, freeb, vol.repairs, vol.mended);
 		return 0;
 	}
 	if (ro) {
