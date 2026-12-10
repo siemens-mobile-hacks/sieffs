@@ -145,12 +145,32 @@ or directory, a **part** (the 12-byte record that chains a file's or a directory
 
   *(The trace of a format followed by file writes, replayed with `tools/trace-ops.py rules`: 0
   programs the chip would refuse.)*
-- **W2. Why the states:** FUN_a0573020 rounds a state word down to an even number of cleared
-  bits, which the mount applies to every state it reads, so that a write of a state word that
-  stops half way is read as the state before it. `FFS_ScanAndMountPartition` also takes
-  `AAAAAA80` for the block header's state and for an entry's as states a cut of power leaves,
-  and repairs them. An entry with its state alone written (`FC` or `F0` and nothing else) is the
-  end of what the block holds.
+- **W2. How a state word is read.** FUN_a0573020 rounds a state word to the state of the pair
+  its highest cleared bit is in (`FFFFFFFE` and `FFFFFFF8` read as `FFFFFFFC` and `FFFFFFF0`,
+  `FFFFFFE0` as `FFFFFFC0`, `FFFFFF80` and `FFFFFF30` as `FFFFFF00`); the mount applies it to
+  every block header's and entry's state, masks it with `AAAAAAAA`, and writes the rounded word
+  back where it differs. So a program of a state that a cut of power stopped half way reads as
+  the state it was going to. The mount then repairs, before the volume is used:
+  - a block header that is not a formatted header of the volume (erased, `FFFFFFFC`, `0`, or
+    another name) is formatted (`FFS_FormatBlockHeader`: erase, state `FFFFFFFC`, the 16 bytes,
+    `FFFFFFF0`) with the erase counter half way between the lowest and the highest of the
+    volume's formatted blocks;
+  - an entry at `FFFFFFFC` is filled with zeros (16 bytes: `FFFFFFFC`, id 0, size 0, offset 0),
+    then gets `FFFFFF3C` and `FFFFFF00`: a deleted entry of one slot; an entry at `FFFFFFF0` gets
+    `FFFFFF30` and `FFFFFF00`, and keeps what it took of the block. Only the last such entry the
+    scan finds is repaired, and only when no block is being reclaimed (then it is the
+    reclaim's interrupted move, B4);
+  - of two valid records of one id the second found is deleted (W4).
+  *(Decompilation of `FFS_ScanAndMountPartition`, `a0573218`, and of FUN_a0573020, `a0573020`.)*
+- **W5. What stops the boot.** `eefull_error` restarts the phone unless bit 15 of its second
+  argument is set, and the mount passes it clear for these: an entry at `FC` or `F0` with any
+  entry under it in its block (`0xb1`), a second id found twice in one mount (`0xb2`), an id
+  found twice while a block is being reclaimed (`0xb3`), an entry at `FC` or `F0` in the block
+  being reclaimed (`0xb4`), two blocks being reclaimed (`0xb0`), an entry in no known state
+  (`0x86`, `0x87` in the block being reclaimed), and an interrupted move whose two records differ
+  in size (`0xa4`). A block header in no known state is `0x208` with bit 15 set: it is formatted.
+  The phone restarts into the same mount, so each of these is a phone that does not boot.
+  *(Decompilation of `eefull_error`, `a05712c0`, and of its calls in `a0573218`.)*
 - **W3. The header is not rewritten for every write.** A file of 3,000,000 bytes pushed over
   OBEX, 1,465 records of data, has its header record written 89 times, about once per 16 pieces,
   and its record beside the header (id + 2) as often; a file of 153,616 bytes twice; a file of
@@ -192,6 +212,13 @@ or directory, a **part** (the 12-byte record that chains a file's or a directory
   frees the spare it used. *(node-sie-ffs `records.ts`, whose blocks the stock firmware reads in
   the emulator; `FFS_ScanAndMountPartition` and FUN_a05727fc; a stock image's headers.)*
 
+- **B4. A reclaim a cut of power stopped** is finished after the mount. The mount walks the block
+  whose header is `FFFFFFC0` last: its valid records are in the index only where no copy was found
+  before (the copies are deleted), and when an entry elsewhere was left at `FC` or `F0`, the
+  first valid record of the block is taken to be the one whose move was cut: the mount writes the
+  entry whole, copies the record's bytes into it, then `C0` on it and `00` on the old one. The
+  reclaim then goes on in the background. *(`a0573218`, `a0573b48`–`a0573f8c`.)*
+
 ## Files
 
 - **D1. Rename** writes the header as a new record with the new parent and name, then the entry
@@ -224,6 +251,8 @@ or directory, a **part** (the 12-byte record that chains a file's or a directory
 - What the stock firmware does to a directory's deleted entries at boot (the trace shows entries
   cleared at 2.18 s: their id written as 0).
 - Whether the stock firmware reclaims a block at boot or only when a write needs room; the
-  driver does only the latter.
+  driver does only the latter. (node-sie-ffs's notes: the ELKA firmware reclaims every block with
+  deleted records before it starts; the EL71 erased 7 blocks at boot on a volume the driver had
+  written.)
 - What the firmware keeps in records 1, 3 and 4, and whether it needs them current: the driver
   writes them once, at a format, and leaves them alone.

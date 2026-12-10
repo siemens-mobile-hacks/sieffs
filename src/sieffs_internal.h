@@ -97,7 +97,8 @@ int st_program(sieffs_volume_t *vol, uint32_t off, const void *buf, uint32_t len
 int st_locate(const sieffs_volume_t *vol, uint32_t id, rec_loc_t *loc);
 uint32_t st_cost(const sieffs_volume_t *vol, uint32_t size);
 uint32_t st_fit_size(const sieffs_volume_t *vol, uint32_t size);
-int st_scan(sieffs_volume_t *vol);
+int st_scan(sieffs_volume_t *vol, int fix);
+int st_repair_blocks(sieffs_volume_t *vol);
 int st_read_record(const sieffs_volume_t *vol, const rec_loc_t *loc, uint32_t off, void *buf, uint32_t len);
 int st_write_record(sieffs_volume_t *vol, uint32_t id, const void *data, uint32_t len);
 int st_delete_record(sieffs_volume_t *vol, const rec_loc_t *loc);

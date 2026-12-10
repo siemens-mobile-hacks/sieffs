@@ -10,8 +10,10 @@
  *   sieffsimg ... format [tree DIR] | gc | info
  *
  * OFFSET, BLOCK_SIZE and NBLOCKS are hexadecimal or decimal; the volume's blocks must be one
- * behind the other in the image. What a command changes is written back to IMAGE unless the
- * environment SIEFFSIMG_RO is set.
+ * behind the other in the image, or where SIEFFSIMG_MAP says. What a command changes, and what the
+ * mount repairs of a cut of power (W2, W4, B4), is written back to IMAGE by the commands that
+ * write; with SIEFFSIMG_RO set, nothing is, and the mount repairs nothing. SIEFFSIMG_SCAN_FIRST
+ * is the block the phone's block table lists first (sieffs_config_t.scan_first).
  */
 #include <dirent.h>
 #include <stdio.h>
@@ -256,6 +258,9 @@ int main(int argc, char **argv) {
 	cfg.blocks = blocks;
 	cfg.scratch = scratch;
 	cfg.scratch_size = sizeof(scratch);
+	/* The block the phone's table lists first (W4): 32 for the S75's FFS_0 mapped from 0xA1C00000. */
+	cfg.scan_first = getenv("SIEFFSIMG_SCAN_FIRST") ? (uint32_t)strtoul(getenv("SIEFFSIMG_SCAN_FIRST"), NULL, 0) : 0;
+	cfg.readonly = (uint8_t)(ro != 0);
 	if (flash.nblocks > BLOCKS)
 		return fail("too many blocks for this tool", -1);
 	r = sieffs_mount(&vol, &flash, &cfg);

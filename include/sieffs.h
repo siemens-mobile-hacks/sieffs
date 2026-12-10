@@ -104,11 +104,19 @@ typedef struct sieffs_config {
 	/* Scratch for the records the driver composes: sieffs_scratch_size() bytes. */
 	uint8_t *scratch;
 	uint32_t scratch_size;
+	/* The block the phone's block table lists first; the blocks before it come after the last
+	 * (W4: the order of the mount's scan). 0 but for the S75's FFS_0 in its two runs mapped as
+	 * one from 0xA1C00000: 32, the first block of 0xA2000000. */
+	uint32_t scan_first;
+	/* Mount without writing anything: what a cut of power left is not repaired (W2, W4, B4), and
+	 * the volume is read only. */
+	uint8_t readonly;
 } sieffs_config_t;
 
 #define SIEFFS_BF_FORMATTED 1 /* the block's header names this volume (F1) */
 #define SIEFFS_BF_GC       2 /* the block is being reclaimed: nothing is placed in it */
 #define SIEFFS_BF_SPARE    4 /* the block has no valid record: left empty for a reclaim */
+#define SIEFFS_BF_FORMAT   8 /* the block is erased or its format was cut: formatted at the mount */
 
 typedef struct sieffs_volume {
 	const sieffs_flash_t *flash;
@@ -130,6 +138,9 @@ typedef struct sieffs_volume {
 	uint8_t readonly;
 	uint8_t in_gc;
 	uint16_t spare;     /* the block a reclaim moves to, 0xFFFF for none (B2) */
+	uint16_t resume;    /* a block a cut of power left being reclaimed, 0xFFFF for none (B4) */
+	uint16_t fresh_count; /* the erase counter of a block formatted at the mount */
+	uint32_t repairs;   /* what the mount found to repair of what a cut of power left (W2, W4) */
 	uint8_t *scratch;
 } sieffs_volume_t;
 
@@ -201,7 +212,12 @@ void sieffs_set_clock(sieffs_volume_t *vol, uint32_t fat_time);
 /*
  * Mounts the volume. A volume whose blocks were never formatted mounts empty and read only
  * (SIEFFS_OK, sieffs_formatted() false) until sieffs_format() is called; one with a record
- * outside its block or two records of one id mounts read only.
+ * outside its block, or a state the firmware does not know, mounts read only. Otherwise the
+ * mount writes what the stock firmware's boot writes after a cut of power (W2, W4, B4): an
+ * entry whose write was cut is deleted, of two valid records of one id the one found first in
+ * the firmware's order is kept and the other deleted, a block whose format was cut is
+ * formatted, and a reclaim that was cut is finished. Nothing is written when there is nothing
+ * of the kind, or with cfg->readonly.
  */
 int sieffs_mount(sieffs_volume_t *vol, const sieffs_flash_t *flash, const sieffs_config_t *cfg);
 int sieffs_unmount(sieffs_volume_t *vol);

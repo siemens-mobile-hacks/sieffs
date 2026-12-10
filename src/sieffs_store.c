@@ -252,6 +252,23 @@ int st_locate(const sieffs_volume_t *vol, uint32_t id, rec_loc_t *loc) {
 
 /* ---------------------------------------------------------------- mount */
 
+/*
+ * A state word as the firmware reads it (W2, FUN_a0573020): the state of the pair its highest
+ * cleared bit is in, so that a program of a state that a cut of power stopped half way reads as
+ * the state it was going to.
+ */
+static uint32_t state_round(uint32_t v) {
+	uint32_t c = ~v;
+	int level;
+	if (!c)
+		return F_FREE;
+	level = (31 - __builtin_clz(c)) | 1;
+	return level < 31 ? ~((1u << (level + 1)) - 1u) : 0;
+}
+
+static int format_block_as(sieffs_volume_t *vol, uint32_t bi, uint32_t count);
+static int reclaim(sieffs_volume_t *vol, uint32_t src);
+
 /* Reads a block's header: its name, its erase counter and its state. */
 static int header_read(const sieffs_volume_t *vol, uint32_t block, uint8_t name[8], uint32_t *count, uint32_t *state) {
 	uint8_t b[16];
@@ -265,12 +282,25 @@ static int header_read(const sieffs_volume_t *vol, uint32_t block, uint8_t name[
 	return SIEFFS_OK;
 }
 
-/* Reads the FIT of a formatted block and sums up what it holds. Returns SIEFFS_ERR_ROFS when
- * something in it lies outside the block: the volume is then mounted read only. */
-static int scan_block(sieffs_volume_t *vol, uint32_t bi) {
+/* Programs a state word of an entry or a header. */
+static int state_program(sieffs_volume_t *vol, uint32_t off, uint32_t state) {
+	uint8_t b[4];
+	put32(b, state);
+	return st_program(vol, off, b, 4);
+}
+
+/*
+ * Reads the FIT of a formatted block and sums up what it holds, as the firmware's mount reads it
+ * (W2, W4): an entry a cut of power left at FC or F0 is deleted, and of two valid records of one
+ * id the one found first is kept and the other deleted. With fix, what the firmware's mount
+ * writes for these is written; without, they are only counted in vol->repairs. Returns
+ * SIEFFS_ERR_ROFS when something in the block lies outside it or is in no state the firmware
+ * knows: the volume is then mounted read only.
+ */
+static int scan_block(sieffs_volume_t *vol, uint32_t bi, int fix) {
 	sieffs_block_t *b = &vol->blocks[bi];
 	uint32_t base = block_off(vol, bi), off = fit_top(vol);
-	int damaged = 0, r;
+	int damaged = 0, r = SIEFFS_OK;
 	entry_t e;
 	uint8_t raw[16];
 
@@ -282,9 +312,9 @@ static int scan_block(sieffs_volume_t *vol, uint32_t bi) {
 	b->valid_bytes = 0;
 	b->dead_bytes = 0;
 
-	while (off + unit(vol) > unit(vol)) {
-		uint32_t cost, end;
-		/* The FIT ends where the data area begins; under the oldest entry all is erased. */
+	while (!r && off + unit(vol) > unit(vol)) {
+		uint32_t cost, end, state;
+		/* The FIT ends where the data area begins, or at its first erased entry. */
 		if (off < b->data_end)
 			break;
 		if (st_read(vol, base + off, raw, 16))
@@ -293,12 +323,56 @@ static int scan_block(sieffs_volume_t *vol, uint32_t bi) {
 		e.id = get32(raw + 4);
 		e.size = get32(raw + 8);
 		e.data = get32(raw + 12);
-		if (e.flags == F_FREE && e.id == F_FREE && e.size == F_FREE && e.data == F_FREE)
+		state = state_round(e.flags);
+		if (state == F_FREE)
 			break;
-		/* A write a cut of power stopped after its first program: the state alone is there.
-		 * Nothing lies under it, and the next entry takes its place. */
-		if ((e.flags == F_WRITING || e.flags == F_MID) && !size_ok(vol, e.size))
+		if (state != e.flags) {
+			vol->repairs++;
+			if (fix)
+				r = state_program(vol, base + off, state);
+		}
+		e.flags = state;
+		if (state == F_WRITING) {
+			/* A write a cut of power stopped before its data: nothing is under the entry. The
+			 * firmware fills it with zeros and deletes it, which makes it one slot. */
+			vol->repairs++;
+			if (!fix)
+				break;
+			{
+				uint8_t zero[16] = {0xFC, 0xFF, 0xFF, 0xFF};
+				if (!r)
+					r = st_program(vol, base + off, zero, 16);
+				if (!r)
+					r = state_program(vol, base + off, 0xFFFFFF3Cu);
+				if (!r)
+					r = state_program(vol, base + off, F_DELETED);
+			}
+			e.flags = F_DELETED;
+			e.id = e.size = e.data = 0;
+		} else if (state == F_MID) {
+			/* A write a cut of power stopped in its data: the firmware deletes the entry, its top
+			 * bits first, and with it what it took of the block. */
+			if (!size_ok(vol, e.size))
+				break;
+			vol->repairs++;
+			if (fix && !r)
+				r = state_program(vol, base + off, 0xFFFFFF30u);
+			if (fix && !r)
+				r = state_program(vol, base + off, F_DELETED);
+			e.flags = F_DELETED;
+		} else if (state != F_VALID && state != F_DELETED) {
+			damaged = 1;
 			break;
+		}
+		if (e.size == 0 && e.flags == F_DELETED) {
+			/* An entry the firmware filled with zeros: one slot, nothing in the data area. */
+			cost = st_cost(vol, 0);
+			b->nentries++;
+			b->first_fit = off;
+			b->dead_bytes += cost;
+			off -= st_fit_size(vol, 0);
+			continue;
+		}
 		if (!entry_in_block(vol, &e, off)) {
 			damaged = 1;
 			break;
@@ -310,71 +384,146 @@ static int scan_block(sieffs_volume_t *vol, uint32_t bi) {
 		b->nentries++;
 		b->first_fit = off;
 		if (e.flags == F_VALID) {
-			rec_loc_t loc = {bi, off, e.size, e.data}, prev = {0, 0, 0, 0};
-			/* Two records of one id, as a cut of power leaves between a record's C0 and its
-			 * old entry's deletion: the one read last is kept, as the firmware keeps it (W2). */
-			if (index_get(vol, e.id, &prev)) {
-				sieffs_block_t *pb = &vol->blocks[prev.block];
-				uint32_t pcost = st_cost(vol, prev.size);
-				pb->valid--;
-				pb->valid_bytes -= pcost;
-				pb->dead_bytes += pcost;
-				vol->total_bytes -= pcost;
+			rec_loc_t loc = {bi, off, e.size, e.data}, first;
+			if (index_get(vol, e.id, &first)) {
+				/* Two records of one id, as a cut of power leaves between a record's C0 and its
+				 * old entry's deletion: the one found first is kept, and this one deleted (W4). */
+				vol->repairs++;
+				if (fix && !r)
+					r = state_program(vol, base + off, F_DELETED);
+				b->dead_bytes += cost;
+			} else {
+				int ri = index_put(vol, e.id, &loc);
+				if (ri)
+					return ri;
+				b->valid++;
+				b->valid_bytes += cost;
+				vol->total_bytes += cost;
 			}
-			r = index_put(vol, e.id, &loc);
-			if (r)
-				return r;
-			b->valid++;
-			b->valid_bytes += cost;
-			vol->total_bytes += cost;
 		} else {
-			/* Deleted, or a write that a cut of power stopped (W2). */
 			b->dead_bytes += cost;
 		}
 		off -= st_fit_size(vol, e.size);
 	}
+	if (r)
+		return r;
 	b->fit_next = b->nentries ? off + unit(vol) : fit_top(vol);
 	return damaged ? SIEFFS_ERR_ROFS : SIEFFS_OK;
 }
 
-int st_scan(sieffs_volume_t *vol) {
+/*
+ * Reads the volume as the firmware's mount does (W2, W4, B4): the headers first, then each
+ * block's FIT in the order of the phone's block table, the block a cut reclaim left (header C0)
+ * last. A block of the run that is not a formatted block of the volume, nor another volume's, is
+ * marked to be formatted (SIEFFS_BF_FORMAT), as the firmware formats it; the block being
+ * reclaimed is marked SIEFFS_BF_GC and kept in vol->resume. With fix, what the firmware writes
+ * for a cut of power is written (scan_block).
+ */
+int st_scan(sieffs_volume_t *vol, int fix) {
 	uint8_t name[8], want[8] = {0, 0, 0, 0, 0, 0, 0, 0};
-	uint32_t count, state;
+	uint32_t count, state, n = vol->flash->nblocks, lo = 0xFFFFFFFFu, hi = 0;
 	int damaged = 0;
 
 	for (uint32_t i = 0; i < 8 && vol->cfg.name && vol->cfg.name[i]; i++)
 		want[i] = (uint8_t)vol->cfg.name[i];
+	for (uint32_t i = 0; i < vol->nslots; i++)
+		vol->keys[i] = ID_NONE;
+	vol->nrecords = 0;
+	vol->nformatted = 0;
+	vol->capacity = 0;
+	vol->total_bytes = 0;
+	vol->repairs = 0;
+	vol->resume = 0xFFFF;
 
-	for (uint32_t bi = 0; bi < vol->flash->nblocks; bi++) {
+	for (uint32_t bi = 0; bi < n; bi++) {
 		sieffs_block_t *b = &vol->blocks[bi];
-		uint32_t usable;
+		uint32_t st;
+		int ours = 1;
 		b->flags = 0;
 		if (header_read(vol, bi, name, &count, &state))
 			return SIEFFS_ERR_IO;
-		/* Formatted: the header names this volume and its state is one a formatted block has
-		 * (F1): F0, or FC or C0, which a write or a reclaim stopped in (W2). */
-		if ((state & 0xFFFFFFC0u) != 0xFFFFFFC0u)
-			continue;
 		for (uint32_t i = 0; i < 8; i++)
 			if (name[i] != want[i])
-				goto next;
+				ours = 0;
+		st = state_round(state);
+		if (st != F_MID && st != F_VALID) {
+			/* Erased, or a format a cut of power stopped: the firmware formats it. A block of
+			 * another name is left alone: the firmware's table says which blocks are the
+			 * volume's, the run given to the driver may be wrong. */
+			int erased = 1;
+			for (uint32_t i = 0; i < 8; i++)
+				if (name[i] != 0xFF)
+					erased = 0;
+			if (ours || erased)
+				b->flags = SIEFFS_BF_FORMAT;
+			continue;
+		}
+		if (!ours)
+			continue;   /* another volume's block: left alone */
+		if (st != state) {
+			vol->repairs++;
+			if (fix && state_program(vol, block_off(vol, bi) + header_off(vol) + 12, st))
+				return SIEFFS_ERR_IO;
+		}
 		b->flags |= SIEFFS_BF_FORMATTED;
 		b->erase_count = count;
 		vol->nformatted++;
-		usable = vol->flash->block_size - (is_elka(vol) ? 2 * ELKA_UNIT : 32u);
-		vol->capacity += usable;
-		{
-			int r = scan_block(vol, bi);
-			if (r == SIEFFS_ERR_OVERFLOW || r == SIEFFS_ERR_IO)
-				return r;
-			if (r)
+		vol->capacity += vol->flash->block_size - (is_elka(vol) ? 2 * ELKA_UNIT : 32u);
+		if (st == F_VALID) {
+			/* A reclaim a cut of power stopped (B4): it is finished after the mount. */
+			if (vol->resume != 0xFFFF)
 				damaged = 1;
+			vol->resume = (uint16_t)bi;
+			b->flags |= SIEFFS_BF_GC;
+		} else {
+			lo = count < lo ? count : lo;
+			hi = count > hi ? count : hi;
 		}
-next:;
+	}
+	/* The erase counter the firmware gives a block it formats at its mount. */
+	vol->fresh_count = (uint16_t)(((lo == 0xFFFFFFFFu ? 0 : lo) + hi) >> 1);
+
+	for (uint32_t k = 0; k <= n; k++) {
+		uint32_t bi = k < n ? (vol->cfg.scan_first + k) % n : vol->resume;
+		int r;
+		if (k == n && vol->resume == 0xFFFF)
+			break;
+		if (!(vol->blocks[bi].flags & SIEFFS_BF_FORMATTED) || (k < n && bi == vol->resume))
+			continue;
+		r = scan_block(vol, bi, fix);
+		if (r == SIEFFS_ERR_OVERFLOW || r == SIEFFS_ERR_IO)
+			return r;
+		if (r)
+			damaged = 1;
 	}
 	/* A block's worth stays in hand, so that a reclaim always finds where to put what it moves. */
 	vol->capacity_usable = vol->capacity > vol->flash->block_size ? vol->capacity - vol->flash->block_size : 0;
 	return damaged ? SIEFFS_ERR_ROFS : SIEFFS_OK;
+}
+
+/*
+ * What the firmware's mount does to the blocks after its scan, on a volume that mounted whole and
+ * writable: the blocks marked to be formatted are, with the erase counter it gives them, and a
+ * reclaim a cut of power stopped is finished (B4).
+ */
+int st_repair_blocks(sieffs_volume_t *vol) {
+	int r = SIEFFS_OK;
+	for (uint32_t bi = 0; bi < vol->flash->nblocks && !r; bi++) {
+		if (!(vol->blocks[bi].flags & SIEFFS_BF_FORMAT))
+			continue;
+		r = format_block_as(vol, bi, vol->fresh_count);
+		if (!r) {
+			vol->nformatted++;
+			vol->capacity += vol->flash->block_size - (is_elka(vol) ? 2 * ELKA_UNIT : 32u);
+		}
+	}
+	vol->capacity_usable = vol->capacity > vol->flash->block_size ? vol->capacity - vol->flash->block_size : 0;
+	if (!r && vol->resume != 0xFFFF) {
+		uint32_t src = vol->resume;
+		vol->resume = 0xFFFF;
+		r = reclaim(vol, src);
+	}
+	return r;
 }
 
 /* ---------------------------------------------------------------- read */
@@ -446,14 +595,19 @@ static int header_write(sieffs_volume_t *vol, uint32_t bi, uint32_t count) {
  * is empty afterwards.
  */
 int st_format_block(sieffs_volume_t *vol, uint32_t bi, int count_up) {
-	sieffs_block_t *b = &vol->blocks[bi];
 	uint8_t name[8];
-	uint32_t count, state, lost = b->valid_bytes;
+	uint32_t count = 0, state;
+	if (vol->blocks[bi].flags & SIEFFS_BF_FORMATTED && header_read(vol, bi, name, &count, &state) == SIEFFS_OK && count_up)
+		count = (count + 1) & 0xFFFF;
+	return format_block_as(vol, bi, count);
+}
+
+/* Erases a block and formats its header with the erase counter given. */
+static int format_block_as(sieffs_volume_t *vol, uint32_t bi, uint32_t count) {
+	sieffs_block_t *b = &vol->blocks[bi];
+	uint32_t lost = b->valid_bytes;
 	int r;
 
-	count = 0;
-	if (b->flags & SIEFFS_BF_FORMATTED && header_read(vol, bi, name, &count, &state) == SIEFFS_OK && count_up)
-		count = (count + 1) & 0xFFFF;
 	r = block_erase(vol, bi);
 	if (!r)
 		r = header_write(vol, bi, count);
@@ -501,7 +655,6 @@ static int fits(const sieffs_volume_t *vol, const sieffs_block_t *b, uint32_t si
 int st_gc(sieffs_volume_t *vol) {
 	uint32_t n = vol->flash->nblocks, src = n;
 	sieffs_block_t *b;
-	int r;
 
 	if (vol->in_gc)
 		return SIEFFS_ERR_NOSPC;
@@ -519,7 +672,15 @@ int st_gc(sieffs_volume_t *vol) {
 	}
 	if (src == n || !vol->blocks[src].dead_bytes)
 		return SIEFFS_ERR_NOSPC;
-	b = &vol->blocks[src];
+	return reclaim(vol, src);
+}
+
+/* Moves a block's valid records to the others and erases it (B3). */
+static int reclaim(sieffs_volume_t *vol, uint32_t src) {
+	uint32_t n = vol->flash->nblocks, hdr = block_off(vol, src) + header_off(vol) + 12;
+	sieffs_block_t *b = &vol->blocks[src];
+	int r = SIEFFS_OK;
+
 	vol->in_gc = 1;
 	b->flags |= SIEFFS_BF_GC;
 	vol->spare = 0xFFFF;
@@ -527,52 +688,43 @@ int st_gc(sieffs_volume_t *vol) {
 		if (bi != src && (vol->blocks[bi].flags & SIEFFS_BF_FORMATTED) && !vol->blocks[bi].nentries)
 			vol->spare = (uint16_t)bi;
 
-	/* The block's header says it is being reclaimed: F0 becomes C0 (B3). */
-	r = st_program(vol, block_off(vol, src) + header_off(vol) + 12, (const uint8_t[]){0xC0, 0xFF, 0xFF, 0xFF}, 4);
+	/* The block's header says it is being reclaimed: F0 becomes C0 (B3), unless a reclaim a cut
+	 * of power stopped wrote it already. */
+	if (rd32(vol, hdr) != F_VALID)
+		r = state_program(vol, hdr, F_VALID);
 
 	/* Its valid records go to the other blocks, the oldest first; writing each one marks its
-	 * old entry deleted (W1, step 6). An entry is found only from the one above it, whose data
-	 * slots lie between: the records are taken by walking down from the top, one further each
-	 * time, to the last one. */
-	for (uint32_t depth = 0; !r; depth++) {
-		uint32_t base = block_off(vol, src), off = fit_top(vol), size, id, d;
-		for (d = 0; d < depth; d++) {
-			size = rd32(vol, base + off + 8);
-			/* An entry a cut of power left with its state alone ends the FIT. */
-			if (!size_ok(vol, size) && (rd32(vol, base + off) & F_MID) == F_MID) {
-				off = 0;
+	 * old entry deleted (W1, step 6). Moving a record changes no size in this block's FIT, so
+	 * one walk down from the top finds every entry. */
+	{
+		uint32_t base = block_off(vol, src), off = fit_top(vol);
+		while (!r && off >= b->data_end) {
+			uint32_t state = rd32(vol, base + off), id = rd32(vol, base + off + 4), size = rd32(vol, base + off + 8), step;
+			if (state == F_FREE)
 				break;
-			}
-			if (!size_ok(vol, size)) {
-				r = SIEFFS_ERR_TOOBIG;
+			if (!size && state == F_DELETED) {
+				step = st_fit_size(vol, 0);   /* an entry the mount filled with zeros (W2) */
+			} else if (!size_ok(vol, size)) {
+				/* An entry with its state alone is the end; anything else is not read. */
+				if ((state & F_MID) != F_MID)
+					r = SIEFFS_ERR_TOOBIG;
 				break;
+			} else {
+				step = st_fit_size(vol, size);
+				if (state == F_VALID) {
+					rec_loc_t loc = {src, off, size, rd32(vol, base + off + 12)};
+					if (size > REC_MAX) {
+						r = SIEFFS_ERR_TOOBIG;
+						break;
+					}
+					r = st_read_record(vol, &loc, 0, vol->scratch, size);
+					if (!r)
+						r = st_write_record(vol, id, vol->scratch, size);
+				}
 			}
-			off -= st_fit_size(vol, size);
-			/* Under the oldest entry all is erased, or the data area begins there. */
-			if (off < b->data_end || rd32(vol, base + off) == F_FREE) {
-				off = 0;   /* past the oldest entry */
+			if (step > off)
 				break;
-			}
-		}
-		if (r || d < depth || !off)
-			break;
-		size = rd32(vol, base + off + 8);
-		id = rd32(vol, base + off + 4);
-		if (!size_ok(vol, size)) {
-			/* An entry with its state alone is the end; anything else is not read. */
-			if ((rd32(vol, base + off) & F_MID) != F_MID)
-				r = SIEFFS_ERR_TOOBIG;
-			break;
-		}
-		if (rd32(vol, base + off) == F_VALID) {
-			rec_loc_t loc = {src, off, size, rd32(vol, base + off + 12)};
-			if (size > REC_MAX) {
-				r = SIEFFS_ERR_TOOBIG;
-				break;
-			}
-			r = st_read_record(vol, &loc, 0, vol->scratch, size);
-			if (!r)
-				r = st_write_record(vol, id, vol->scratch, size);
+			off -= step;
 		}
 	}
 	vol->spare = 0xFFFF;

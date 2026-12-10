@@ -12,8 +12,10 @@ wanted.
 - The caller gives the flash (read, program, erase over `nblocks` blocks) and all memory; the
   driver allocates nothing and keeps no state outside the structures it is given.
 - Power loss at any point leaves the volume mountable with every file as it was before the
-  operation or after it: each change is a new record, marked valid when complete, and the mount
-  reads past what a cut left half written.
+  operation or after it: each change is a new record, marked valid when complete. The mount
+  repairs what a cut left as the stock firmware's boot does, so that both take the same records
+  and the firmware still boots after the driver writes on; it writes nothing when no cut left
+  anything (`cfg.readonly`: never).
 
 ## Build
 

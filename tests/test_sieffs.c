@@ -5,6 +5,8 @@
 #include <string.h>
 #include "sieffs.h"
 #include "nor_sim.h"
+#include "fw_model.h"
+#include "sieffs_internal.h"
 
 #define BS     (256u * 1024u)
 #define NB     8u
@@ -197,6 +199,30 @@ static int cut_ok(const char *path, uint32_t len) {
 	return verify(path, len);
 }
 
+/*
+ * What the stock firmware's mount makes of the simulated flash (fw_model.c). NULL when it would
+ * boot, and, with clean, leave the volume as it is; else why not.
+ */
+static fw_result_t fw;   /* what the last firmware_takes() found */
+
+static const char *firmware_takes(const nor_sim_t *sim, const sieffs_config_t *cfg, int clean) {
+	static char why[200];
+	fw_mount(sim->data, sim->block_size, sim->nblocks, cfg->layout, cfg->name, cfg->scan_first, &fw);
+	if (fw.fatal) {
+		snprintf(why, sizeof(why), "firmware error 0x%x: %s", fw.fatal, fw.why);
+		return why;
+	}
+	if (clean && !fw_clean(&fw)) {
+		snprintf(why, sizeof(why), "firmware's boot would change it: formats %d roundings %d incomplete %d duplicates %d reclaim %d full %d",
+		         fw.formats, fw.roundings, fw.incomplete, fw.duplicates, fw.reclaim, fw.full_blocks);
+		return why;
+	}
+	return NULL;
+}
+
+#define FIRMWARE_TAKES(sim, cfg, clean) do { const char *_w = firmware_takes((sim), (cfg), (clean)); checks++; \
+	if (_w) { failures++; printf("FAIL %s:%d %s\n", group, __LINE__, _w); return -1; } } while (0)
+
 /* Writes len bytes through a handle, in one call that must take them all. */
 static int wr(sieffs_file_t *f, const void *buf, uint32_t len) {
 	int r = sieffs_write(f, buf, len);
@@ -238,6 +264,7 @@ static int t_empty(void) {
 	cfg.chunk_size = 512;
 	OK(sieffs_mount(&vol, &sim.flash, &cfg));
 	EQ(vol.chunk_size, CHUNK);
+	FIRMWARE_TAKES(&sim, &cfg, 1);
 	sim_free(&sim);
 	return 0;
 }
@@ -348,6 +375,7 @@ static int t_files(void) {
 	EQ(verify_lit("/big", "ab", 2), 1);
 	EQ(exists("/none"), 0);
 	EQ(sim.failed, 0);
+	FIRMWARE_TAKES(&sim, &cfg, 1);
 	sim_free(&sim);
 	return 0;
 }
@@ -487,6 +515,7 @@ static int t_dirs(void) {
 	EQ(st.time, 0x50000000u);
 	EQ(st.attributes, 0x0021);
 	EQ(sim.failed, 0);
+	FIRMWARE_TAKES(&sim, &cfg, 1);
 	sim_free(&sim);
 	return 0;
 }
@@ -530,6 +559,7 @@ static int t_many(void) {
 	OK(sieffs_mount(&vol, &sim.flash, &cfg));
 	EQ(verify("/huge", 700000), 1);
 	EQ(sim.failed, 0);
+	FIRMWARE_TAKES(&sim, &cfg, 1);
 	sim_free(&sim);
 	return 0;
 }
@@ -595,6 +625,7 @@ static int t_full(void) {
 		}
 	}
 	EQ(sim.failed, 0);
+	FIRMWARE_TAKES(&sim, &cfg, 1);
 	sim_free(&sim);
 	return 0;
 }
@@ -613,6 +644,7 @@ static int t_small(void) {
 	put("/b", NULL, 40000);
 	EQ(verify("/b", 40000), 1);
 	EQ(sim.failed, 0);
+	FIRMWARE_TAKES(&sim, &cfg, 1);
 	sim_free(&sim);
 	return 0;
 }
@@ -666,10 +698,135 @@ static int script(nor_sim_t *sim, const sieffs_config_t *cfg) {
 	return 0;
 }
 
+/*
+ * Whether the driver, mounting read only, takes for every id the record the stock firmware's
+ * mount takes (W4). A record whose move a cut stopped the firmware completes where the move
+ * went, the driver reads where it was: the same bytes, not compared. NULL when it does.
+ */
+static const char *same_choice(nor_sim_t *sim, const sieffs_config_t *cfg) {
+	static fw_result_t fw;
+	static char why[160];
+	sieffs_config_t ro = *cfg;
+	int r;
+	fw_mount(sim->data, sim->block_size, sim->nblocks, cfg->layout, cfg->name, cfg->scan_first, &fw);
+	if (fw.fatal)
+		return NULL;
+	ro.readonly = 1;
+	r = sieffs_mount(&vol, &sim->flash, &ro);
+	if (r)
+		return "read only mount fails";
+	why[0] = 0;
+	for (uint32_t id = 0; id <= ID_MAX && !why[0]; id++) {
+		rec_loc_t loc;
+		int have = st_locate(&vol, id, &loc) == SIEFFS_OK;
+		if (fw.block[id] == 0xFFFF) {
+			if (have)
+				snprintf(why, sizeof(why), "id %u: the driver has it, the firmware not", id);
+			continue;
+		}
+		if (!have) {
+			snprintf(why, sizeof(why), "id %u: the firmware has it, the driver not", id);
+			continue;
+		}
+		{
+			const uint8_t *e = sim->data + (size_t)fw.block[id] * sim->block_size + fw.fit[id];
+			uint32_t st = (uint32_t)e[0] | (uint32_t)e[1] << 8 | (uint32_t)e[2] << 16 | (uint32_t)e[3] << 24;
+			if (st != F_VALID)
+				continue;   /* the move the firmware completes */
+		}
+		if (loc.block != fw.block[id] || loc.fit != fw.fit[id])
+			snprintf(why, sizeof(why), "id %u: the driver takes block %u at 0x%x, the firmware block %u at 0x%x",
+			         id, loc.block, loc.fit, fw.block[id], fw.fit[id]);
+	}
+	sieffs_unmount(&vol);
+	return why[0] ? why : NULL;
+}
+
+static void sim_copy(nor_sim_t *to, const nor_sim_t *from) {
+	memcpy(to->data, from->data, from->size);
+	memcpy(to->mode, from->mode, from->size / SIM_REGION_SIZE + 1);
+}
+
+/* What the driver does after a cut and its mount, for a second cut: a write into the middle of
+ * a file, a new file renamed, a file removed, and a reclaim. */
+static void go_on(void) {
+	sieffs_file_t f;
+	if (!sieffs_open(&vol, "/cut", SIEFFS_O_RDWR, piece, &f)) {
+		sieffs_seek(&f, 2100, SIEFFS_SEEK_SET);
+		sieffs_write(&f, "second", 6);
+		sieffs_close(&f);
+	}
+	put("/two", NULL, 700);
+	sieffs_rename(&vol, "/two", "/three");
+	sieffs_unlink(&vol, "/keep");
+	sieffs_gc(&vol, 0);
+}
+
+/*
+ * A second cut, after every operation of go_on() on the volume a first cut and the driver's
+ * mount left: the firmware boots on what it leaves, and after the driver's mount again its
+ * boot changes nothing. NULL when so.
+ */
+static const char *second_cuts(nor_sim_t *first, const sieffs_config_t *cfg) {
+	static nor_sim_t sim;
+	static char why[240];
+	long total;
+	sim_init(&sim, first->block_size, first->nblocks, first->flags);
+	sim.silent = 1;
+	sim_copy(&sim, first);
+	quiet = 1;
+	if (sieffs_mount(&vol, &sim.flash, cfg)) {
+		quiet = 0;
+		sim_free(&sim);
+		return "the second mount fails";
+	}
+	sim.ops = 0;
+	go_on();
+	total = sim.ops;
+	why[0] = 0;
+	for (long j = 0; j < total && !why[0]; j++) {
+		const char *w;
+		int r;
+		sim_copy(&sim, first);
+		sim.ops = 0;
+		sim_cut(&sim, -1);
+		sieffs_mount(&vol, &sim.flash, cfg);
+		sim.ops = 0;
+		sim_cut(&sim, j);
+		go_on();
+		sim_cut(&sim, -1);
+		w = firmware_takes(&sim, cfg, 0);
+		if (w) {
+			snprintf(why, sizeof(why), "second cut at %ld of %ld, before the driver: %s", j, total, w);
+			break;
+		}
+		w = same_choice(&sim, cfg);
+		if (w) {
+			snprintf(why, sizeof(why), "second cut at %ld of %ld: %s", j, total, w);
+			break;
+		}
+		r = sieffs_mount(&vol, &sim.flash, cfg);
+		if (r || vol.readonly) {
+			snprintf(why, sizeof(why), "second cut at %ld of %ld: mount %d, read only %d", j, total, r, vol.readonly);
+			break;
+		}
+		w = firmware_takes(&sim, cfg, 1);
+		if (w)
+			snprintf(why, sizeof(why), "second cut at %ld of %ld, after the driver's mount: %s", j, total, w);
+	}
+	quiet = 0;
+	sim_free(&sim);
+	return why[0] ? why : NULL;
+}
+
 static int t_power(void) {
 	sieffs_config_t cfg;
 	nor_sim_t sim;
 	long total, k, bad = 0;
+	static char before_driver[300];
+	/* Second cuts after every first one take long: SIEFFS_TEST_QUICK runs them after one in 8. */
+	int quick = getenv("SIEFFS_TEST_QUICK") != NULL, second;
+	long seen_reclaim = 0, seen_dup = 0, seen_incomplete = 0;
 	group = "power";
 	cfg_of(&cfg, (sieffs_layout_t)layout_under_test, CHUNK);
 	nliterals = 0;
@@ -685,6 +842,7 @@ static int t_power(void) {
 	sim_free(&sim);
 	for (k = 0; k < total; k++) {
 		int r;
+		second = !quick || k % 8 == 0;
 		sim_init(&sim, BS, NB, RULES);
 		sim.silent = 1;
 		sim_cut(&sim, k);
@@ -694,8 +852,24 @@ static int t_power(void) {
 		quiet = 0;
 		failures = 0;
 		sim_cut(&sim, -1);
+		/* The stock firmware boots on what the cut left, before the driver has seen it: judged
+		 * below, where a cut in the format itself is told apart. */
+		{
+			const char *w = firmware_takes(&sim, &cfg, 0);
+			seen_reclaim += fw.reclaim;
+			seen_dup += fw.duplicates;
+			seen_incomplete += fw.incomplete;
+			if (!w)
+				w = same_choice(&sim, &cfg);
+			snprintf(before_driver, sizeof(before_driver), "%s", w ? w : "");
+		}
 		r = sieffs_mount(&vol, &sim.flash, &cfg);
 		checks++;
+		if (!r && sieffs_formatted(&vol) && before_driver[0]) {
+			bad++;
+			if (bad < 8)
+				printf("FAIL power: cut at %ld of %ld, before the driver: %s\n", k, total, before_driver);
+		}
 		if (r) {
 			bad++;
 			if (bad < 8)
@@ -728,6 +902,23 @@ static int t_power(void) {
 				why = why ? why : "/old under no name";
 			if (!renamed_ok("/d/moved", "/moved", 7) && exists("/after-d"))
 				why = why ? why : "moved under no name";
+			/* The driver's mount left the volume as the firmware's boot would. */
+			if (!why)
+				why = firmware_takes(&sim, &cfg, 1);
+			/* A second cut, in what the driver does next. */
+			if (!why && second)
+				why = second_cuts(&sim, &cfg);
+			if (!why) {
+				sieffs_unmount(&vol);
+				sieffs_mount(&vol, &sim.flash, &cfg);
+			}
+			/* The driver writes on, and the stock firmware still boots on the volume. */
+			if (!why) {
+				quiet = 1;
+				put("/later", NULL, 3000);
+				quiet = 0;
+				why = firmware_takes(&sim, &cfg, 0);
+			}
 			/* What is on the volume stays readable after a reclaim. */
 			{ int g = sieffs_gc(&vol, 0);
 			  if (g < 0) {
@@ -747,6 +938,11 @@ static int t_power(void) {
 		sim_free(&sim);
 	}
 	EQ(bad, 0);
+	/* The cuts left what the mount repairs: a reclaim, two records of one id, a write in its
+	 * data. */
+	EQ(seen_reclaim > 0, 1);
+	EQ(seen_dup > 0, 1);
+	EQ(seen_incomplete > 0, 1);
 	nliterals = 0;
 	return 0;
 }
@@ -780,6 +976,7 @@ static int t_space(void) {
 	sieffs_statvfs(&vol, &total, &free_bytes);
 	EQ(total, elka ? 17573880u : 27085295u);
 	EQ(free_bytes, elka ? 17569852u : 27084296u);
+	FIRMWARE_TAKES(&sim, &cfg, 1);
 	sim_free(&sim);
 	return 0;
 }
@@ -890,6 +1087,7 @@ static int t_cost(void) {
 		EQ(memcmp(got, "TWO", 3), 0);
 	}
 	OK(sieffs_close(&f));
+	FIRMWARE_TAKES(&sim, &cfg, 1);
 	sim_free(&sim);
 	return 0;
 }
@@ -981,6 +1179,7 @@ static int t_used(void) {
 			EQ(verify(path, sizeof(data)), 1);
 	}
 	EQ(sim.failed, 0);
+	FIRMWARE_TAKES(&sim, &cfg, 1);
 	sim_free(&sim);
 	return 0;
 }
@@ -1056,6 +1255,225 @@ static int t_tiny(void) {
 		EQ(verify(path, sizeof(data)), 1);
 	}
 	EQ(sim.failed, 0);
+	FIRMWARE_TAKES(&sim, &cfg, 1);
+	sim_free(&sim);
+	return 0;
+}
+
+static uint32_t raw32(const nor_sim_t *sim, uint32_t off) {
+	const uint8_t *b = sim->data + off;
+	return (uint32_t)b[0] | (uint32_t)b[1] << 8 | (uint32_t)b[2] << 16 | (uint32_t)b[3] << 24;
+}
+
+static void plant32(nor_sim_t *sim, uint32_t off, uint32_t v) {
+	for (int i = 0; i < 4; i++)
+		sim->data[off + i] = (uint8_t)(v >> (8 * i));
+}
+
+static uint32_t id_of(const char *path) {
+	sieffs_file_t f;
+	uint32_t id;
+	if (sieffs_open(&vol, path, SIEFFS_O_RDONLY, NULL, &f))
+		return ID_NONE;
+	id = f.id;
+	sieffs_close(&f);
+	return id;
+}
+
+/*
+ * What the firmware's mount repairs, planted into a volume the way a cut of power leaves it
+ * (W2, W4, B3), and repaired by the driver's mount as the firmware's boot does: a state word
+ * programmed half way, an entry whose write stopped in its data, two valid records of one id,
+ * an erased block and one whose format stopped, and a reclaim that stopped.
+ */
+static int t_mount(void) {
+	sieffs_config_t cfg;
+	nor_sim_t sim;
+	const int elka = layout_under_test == SIEFFS_LAYOUT_ELKA;
+	const uint32_t unit = elka ? 32u : 16u, hdr = elka ? BS - 32u : 0u;
+	uint32_t idb, bi, fit, nf, size, lo = 0xFFFFFFFFu, hi = 0;
+	rec_loc_t loc;
+	long before;
+	group = "mount";
+	cfg_of(&cfg, (sieffs_layout_t)layout_under_test, CHUNK);
+	OK(format_sim(&sim, &cfg, RULES));
+	put_lit_reset();
+	put("/a", NULL, 3000);
+	put("/b", "bee", 3);
+	put("/c", "sea", 3);
+	idb = id_of("/b");
+
+	/* Nothing to repair: a mount writes nothing; a read only mount neither, ever. */
+	before = sim.programs + sim.erases;
+	OK(sieffs_mount(&vol, &sim.flash, &cfg));
+	EQ(sim.programs + sim.erases, before);
+
+	/* Two valid records of /b's header: a copy of it, its inline bytes with it, under the last
+	 * entry of its block. The one found first, the original, is kept; the copy is deleted. */
+	OK(st_locate(&vol, idb, &loc));
+	bi = loc.block;
+	fit = loc.fit;
+	size = loc.size;
+	nf = vol.blocks[bi].fit_next - unit;
+	{
+		uint32_t span = st_fit_size(&vol, size), from = bi * BS + fit + unit - span, to = bi * BS + nf + unit - span;
+		memcpy(sim.data + to, sim.data + from, span);
+	}
+	/* An entry whose write stopped in its data, under the copy: F0, programmed half way (F4). */
+	{
+		uint32_t at = nf - st_fit_size(&vol, size), e = bi * BS + at;
+		plant32(&sim, e, 0xFFFFFFF4u);
+		plant32(&sim, e + 4, 0x500);
+		plant32(&sim, e + 8, 100);
+		plant32(&sim, e + 12, vol.blocks[bi].data_end);
+		/* A read only mount writes nothing. */
+		before = sim.programs + sim.erases;
+		cfg.readonly = 1;
+		OK(sieffs_mount(&vol, &sim.flash, &cfg));
+		EQ(vol.readonly, 1);
+		EQ(sim.programs + sim.erases, before);
+		cfg.readonly = 0;
+		OK(sieffs_mount(&vol, &sim.flash, &cfg));
+		EQ(vol.readonly, 0);
+		EQ(raw32(&sim, bi * BS + fit), 0xFFFFFFC0u);
+		EQ(raw32(&sim, bi * BS + nf), 0xFFFFFF00u);
+		EQ(raw32(&sim, e), 0xFFFFFF00u);
+	}
+	EQ(verify_lit("/b", "bee", 3), 1);
+	FIRMWARE_TAKES(&sim, &cfg, 1);
+	/* Written on: the next entry goes under the deleted ones, and the firmware still boots. */
+	put("/d", NULL, 1500);
+	FIRMWARE_TAKES(&sim, &cfg, 1);
+
+	/* An erased block, one whose format stopped after its state, and an erase counter apart:
+	 * both are formatted at the mount with the counter the firmware gives them, the middle of
+	 * the formatted blocks'. */
+	sieffs_unmount(&vol);
+	plant32(&sim, 2 * BS + hdr + 8, 10);   /* block 2 erased ten times */
+	memset(sim.data + 7 * BS, 0xFF, BS);
+	memset(sim.data + 6 * BS, 0xFF, BS);
+	plant32(&sim, 6 * BS + hdr + 12, 0xFFFFFFFCu);
+	for (uint32_t b = 0; b < 6; b++) {
+		uint32_t c = sim.data[b * BS + hdr + 8] | (uint32_t)sim.data[b * BS + hdr + 9] << 8;
+		lo = c < lo ? c : lo;
+		hi = c > hi ? c : hi;
+	}
+	OK(sieffs_mount(&vol, &sim.flash, &cfg));
+	EQ(vol.nformatted, NB);
+	for (uint32_t b = 6; b < 8; b++) {
+		EQ(raw32(&sim, b * BS + hdr + 12), 0xFFFFFFF0u);
+		EQ(memcmp(sim.data + b * BS + hdr, "FFS_0\0\0\0", 8), 0);
+		EQ(sim.data[b * BS + hdr + 8] | sim.data[b * BS + hdr + 9] << 8, (lo + hi) / 2);
+	}
+	FIRMWARE_TAKES(&sim, &cfg, 1);
+
+	/* A reclaim that stopped once its header said so, its C0 programmed half way: finished at
+	 * the mount, the block erased with its counter one more, the files moved. */
+	OK(st_locate(&vol, id_of("/a"), &loc));
+	bi = loc.block;
+	{
+		uint32_t c = sim.data[bi * BS + hdr + 8] | (uint32_t)sim.data[bi * BS + hdr + 9] << 8;
+		sieffs_unmount(&vol);
+		plant32(&sim, bi * BS + hdr + 12, 0xFFFFFFE0u);
+		OK(sieffs_mount(&vol, &sim.flash, &cfg));
+		EQ(vol.blocks[bi].nentries, 0);
+		EQ(raw32(&sim, bi * BS + hdr + 12), 0xFFFFFFF0u);
+		EQ(sim.data[bi * BS + hdr + 8] | sim.data[bi * BS + hdr + 9] << 8, c + 1);
+	}
+	EQ(verify("/a", 3000), 1);
+	EQ(verify_lit("/b", "bee", 3), 1);
+	EQ(verify_lit("/c", "sea", 3), 1);
+	EQ(verify("/d", 1500), 1);
+	FIRMWARE_TAKES(&sim, &cfg, 1);
+	EQ(sim.failed, 0);
+	sim_free(&sim);
+	return 0;
+}
+
+/* Rewrites every third of t_order's files a byte longer, and reclaims a block. */
+static void order_rewrite(void) {
+	char path[16];
+	for (int i = 0; i < 36; i += 3) {
+		snprintf(path, sizeof(path), "/o%02d", i);
+		put(path, NULL, 601);
+	}
+	sieffs_gc(&vol, 3);
+}
+
+/*
+ * The firmware's order (W4) where it matters: a volume of small blocks, its files in many of
+ * them, rewritten so that a new record goes to another block than its old one, with a cut after
+ * every operation. The driver reading read only takes for every id the record the firmware
+ * takes, whichever block the phone's table lists first; and its mount leaves what the
+ * firmware's boot would.
+ */
+static int t_order(void) {
+	sieffs_config_t cfg;
+	static nor_sim_t sim, base;
+	static sieffs_block_t small[8];
+	char path[16];
+	long total;
+	int cross = 0, bad = 0;
+	group = "order";
+	cfg_of(&cfg, (sieffs_layout_t)layout_under_test, CHUNK);
+	cfg.blocks = small;
+	sim_init(&sim, 0x8000, 8, RULES);
+	sim.silent = 1;
+	OK(sieffs_mount(&vol, &sim.flash, &cfg));
+	OK(sieffs_format(&vol));
+	for (int i = 0; i < 36; i++) {
+		snprintf(path, sizeof(path), "/o%02d", i);
+		put(path, NULL, 600);
+	}
+	sim_init(&base, 0x8000, 8, RULES);
+	sim_copy(&base, &sim);
+	sim.ops = 0;
+	order_rewrite();
+	total = sim.ops;
+	for (long j = 0; j < total; j++) {
+		const char *w;
+		sim_copy(&sim, &base);
+		sim_cut(&sim, -1);
+		OK(sieffs_mount(&vol, &sim.flash, &cfg));
+		sim.ops = 0;
+		sim_cut(&sim, j);
+		quiet = 1;
+		order_rewrite();
+		quiet = 0;
+		sim_cut(&sim, -1);
+		w = firmware_takes(&sim, &cfg, 0);
+		cross += fw.cross;
+		for (uint32_t sf = 0; !w && sf < 8; sf++) {
+			sieffs_config_t c = cfg;
+			c.scan_first = sf;
+			w = same_choice(&sim, &c);
+		}
+		if (!w) {
+			OK(sieffs_mount(&vol, &sim.flash, &cfg));
+			w = firmware_takes(&sim, &cfg, 1);
+		}
+		for (int i = 0; !w && i < 36; i++) {
+			sieffs_stat_t st;
+			snprintf(path, sizeof(path), "/o%02d", i);
+			if (sieffs_stat(&vol, path, &st) || (st.size != 600 && st.size != 601 && st.size != 0))
+				w = "a file lost";
+			else if (st.size && !verify(path, st.size))
+				w = "a file's bytes";
+		}
+		if (w) {
+			bad++;
+			if (bad < 6)
+				printf("FAIL order: cut at %ld of %ld: %s\n", j, total, w);
+		}
+	}
+	EQ(bad, 0);
+	/* The cuts left records of one id in two blocks. */
+	checks++;
+	if (!cross) {
+		failures++;
+		printf("FAIL order: no cut left two records of one id in two blocks\n");
+	}
+	sim_free(&base);
 	sim_free(&sim);
 	return 0;
 }
@@ -1064,6 +1482,7 @@ typedef int (*test_fn)(void);
 static const struct { const char *name; test_fn fn; } tests[] = {
 	{"empty", t_empty}, {"files", t_files}, {"dirs", t_dirs}, {"many", t_many},
 	{"full", t_full}, {"used", t_used}, {"tiny", t_tiny}, {"small", t_small}, {"space", t_space}, {"cost", t_cost}, {"power", t_power},
+	{"mount", t_mount}, {"order", t_order},
 };
 
 

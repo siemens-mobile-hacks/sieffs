@@ -95,7 +95,13 @@ int sieffs_mount(sieffs_volume_t *vol, const sieffs_flash_t *flash, const sieffs
 	for (uint32_t i = 0; i < vol->nslots; i++)
 		vol->keys[i] = ID_NONE;
 
-	r = st_scan(vol);
+	if (cfg->scan_first >= flash->nblocks)
+		return SIEFFS_ERR_INVAL;
+	/* Read first, written only when a cut of power left something to repair and the volume is
+	 * whole: the repairs are what the firmware's boot writes (W2, W4). */
+	r = st_scan(vol, 0);
+	if (!r && vol->repairs && !cfg->readonly)
+		r = st_scan(vol, 1);
 	if (r == SIEFFS_ERR_OVERFLOW || r == SIEFFS_ERR_IO)
 		return r;
 	if (r)
@@ -130,7 +136,12 @@ int sieffs_mount(sieffs_volume_t *vol, const sieffs_flash_t *flash, const sieffs
 	for (uint32_t k = 0; k < vol->nslots; k++)
 		if (vol->keys[k] != ID_NONE && vol->keys[k] > vol->last_id && vol->keys[k] <= ID_MAX)
 			vol->last_id = vol->keys[k] & ~1u;
-	vol->readonly = damaged;
+	vol->readonly = (uint8_t)(damaged || cfg->readonly);
+	if (!vol->readonly) {
+		r = st_repair_blocks(vol);
+		if (r)
+			return r;
+	}
 	return SIEFFS_OK;
 }
 
