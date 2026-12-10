@@ -158,6 +158,22 @@ or directory, a **part** (the 12-byte record that chains a file's or a directory
   size of the writes that fill it: five operations for one of 2048 bytes in the data area, six
   for one of 12 bytes under its entry. *(The stock EL71's trace in pmb887x-emu.)*
 
+- **W4. Two valid records of one id, at mount: the first found is kept, the other is deleted
+  on the flash.** `FFS_ScanAndMountPartition` walks the blocks in the order of the volume's
+  block table, the block being reclaimed (header `FFFFFFC0`) last, and each block's FIT from its
+  top entry down (`memman_get_previous_eit_entry` starts at the block's end less 0x20), so the
+  oldest entry of a block first. For each valid entry it asks the id index (the partition's
+  ops `+4`: `memman_index_get_block`, `a0577200`, or `FUN_a0628b48`; both return 0 when the id
+  is already there). When the id is new, the entry is put in the index (ops `+0`,
+  `memman_index_set_block`, `a05770d0`). When it is already there, the entry being looked at
+  gets `FFFFFF00` written to its state word, at once. A second such entry in one mount is
+  `eefull_error(0xb2)`. So a cut between W1 steps 5 and 6 is undone at the next boot: the new
+  record is deleted and the old one stays. (The plate comment on `memman_index_set_block` in
+  the Ghidra program, "a later valid entry replaces an earlier duplicate", is wrong for this
+  caller: it is called only after the lookup has failed.) *(Decompilation of `a0573218`:
+  the lookup at `a05736e8`, the branch for an id already there at `a05737a4`; the emulator's
+  cut images: the firmware read the old record on all four.)*
+
 ## Choosing and reclaiming blocks
 
 - **B1.** The blocks of a volume are kept in a list ordered by their free space, the fullest
