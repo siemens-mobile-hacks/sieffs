@@ -45,17 +45,19 @@ sieffs_mount(&vol, &flash, &cfg);          /* a volume that was never formatted 
 sieffs_set_clock(&vol, sieffs_fat_time(year, month, day, hour, min, sec));
 sieffs_mkdir(&vol, "/dir");
 sieffs_file_t f;
-uint8_t piece[sieffs_piece_size(cfg.chunk_size)];  /* where a write composes a piece */
+uint8_t piece[sieffs_piece_size(cfg.chunk_size)];  /* two pieces: one a write composes in, one for a piece not complete yet */
 sieffs_open(&vol, "/dir/file", SIEFFS_O_WRONLY | SIEFFS_O_CREAT, piece, &f);
 sieffs_write(&f, data, sizeof(data));
 sieffs_close(&f);
 ```
 
-The API: `mount`, `unmount`, `format`, `formatted`; files `open`, `close`, `read`, `write`,
+The API: `mount`, `unmount`, `format`, `formatted`; files `open`, `close`, `flush`, `read`, `write`,
 `seek`, `truncate`; names `unlink`, `mkdir`, `rmdir`, `rename`, `stat`, `set_time`, `set_attr`;
 directories `opendir`, `readdir`, `closedir`; `statvfs`, `gc`. Paths are UTF-8 with `/` as the
 separator and are stored as the firmware stores them, in UTF-16. `sieffs_write(file, NULL, n)`
-writes `n` zero bytes. The driver is not reentrant: one writer at a time per volume is the
+writes `n` zero bytes. What is written is on the flash in whole pieces: a piece the writes
+leave short of its end, and the file's header, go to the flash when the piece is complete, the
+file is flushed or closed (`doc/differences.md`, W3). The driver is not reentrant: one writer at a time per volume is the
 caller's to see to.
 
 A flash port programs as its chip takes it. On the EL71 that is words at even addresses, and the

@@ -145,16 +145,36 @@ typedef struct sieffs_dirent {
 	uint8_t is_dir;
 } sieffs_dirent_t;
 
-/* An open file: the caller allocates it, with a piece buffer when it is written to. */
+/*
+ * An open file: the caller allocates it, with a piece buffer when it is written to. What is
+ * written is on the flash in whole pieces (W3): the piece being filled waits in the buffer
+ * until it is complete, the write goes on elsewhere, the file is read, truncated, flushed or
+ * closed; and the header is written by sieffs_flush(), not after every write. Until then the
+ * header on the flash is the file's as it was opened: another handle, and stat(), see that one.
+ */
 typedef struct sieffs_file {
 	sieffs_volume_t *vol;
 	uint32_t id;        /* the header's id */
 	uint32_t size;
 	uint32_t pos;
+	uint32_t next;      /* the first part of the chain, as the header will say it */
 	uint16_t attributes;
 	uint8_t open;
 	uint8_t writing;
-	uint8_t *piece;     /* sieffs_piece_size() bytes, where a piece is composed: the caller's */
+	uint8_t trunc;      /* opened with SIEFFS_O_TRUNC over a file not truncated yet */
+	uint8_t dirty;      /* the header on the flash is not the file's */
+	uint8_t *piece;     /* sieffs_piece_size() bytes: the first piece's size is where a piece
+	                     * is composed, the second where the waiting bytes are kept; the caller's */
+	uint32_t pend_piece;   /* the piece the waiting bytes belong to, */
+	uint32_t pend_off;     /* where they start in it, */
+	uint32_t pend_len;     /* and how many there are: none when 0 */
+	uint32_t pend_part;    /* the piece's part and data records, when it has them, and the chain
+	                        * records around them, as the write that left them found them */
+	uint32_t pend_data;
+	uint32_t pend_link;
+	uint32_t pend_link_next;
+	uint32_t pend_size;    /* the piece's length */
+	uint8_t pend_have;
 } sieffs_file_t;
 
 /* A directory being read: the caller allocates it. */
@@ -167,7 +187,8 @@ typedef struct sieffs_dir {
 	uint8_t open;
 } sieffs_dir_t;
 
-/* The scratch a configuration needs, and the piece buffer an open writing file needs. */
+/* The scratch a configuration needs, and the piece buffer an open writing file needs: two
+ * pieces, one to compose in and one for the bytes waiting for their piece to be complete. */
 size_t sieffs_scratch_size(void);
 size_t sieffs_piece_size(uint32_t chunk_size);
 
@@ -197,8 +218,11 @@ int sieffs_open(sieffs_volume_t *vol, const char *path, int flags, uint8_t *piec
 #define SIEFFS_O_TRUNC  8
 #define SIEFFS_O_EXCL   16
 int sieffs_close(sieffs_file_t *file);
+/* Writes what waits in an open file, its truncation, its pieces and its header (W3). */
+int sieffs_flush(sieffs_file_t *file);
 int sieffs_read(sieffs_file_t *file, void *buf, uint32_t len);
-/* Writes at the file's position; every piece it touches becomes a new record (W1). */
+/* Writes at the file's position; every piece it touches becomes a new record (W1), a piece
+ * that is not complete yet once it is (W3). */
 int sieffs_write(sieffs_file_t *file, const void *buf, uint32_t len);
 int sieffs_seek(sieffs_file_t *file, int32_t off, int whence);
 #define SIEFFS_SEEK_SET 0

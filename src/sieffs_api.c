@@ -22,7 +22,7 @@ size_t sieffs_scratch_size(void) {
 }
 
 size_t sieffs_piece_size(uint32_t chunk_size) {
-	return chunk_size;
+	return 2 * chunk_size;   /* a piece to compose in, and one for the bytes waiting (W3) */
 }
 
 uint32_t sieffs_fat_time(uint32_t year, uint8_t month, uint8_t day, uint8_t hour, uint8_t min, uint8_t sec) {
@@ -247,20 +247,38 @@ int sieffs_open(sieffs_volume_t *vol, const char *path, int flags, uint8_t *piec
 	file->id = hdr.id;
 	file->size = hdr.size;
 	file->pos = 0;
+	file->next = hdr.next;
 	file->attributes = hdr.attr;
 	file->writing = (uint8_t)writing;
 	file->piece = piece;
 	file->open = 1;
-	if ((flags & SIEFFS_O_TRUNC) && writing && hdr.size)
-		return sieffs_truncate(file, 0);
+	file->dirty = 0;
+	file->pend_len = 0;
+	/* A file opened to be written from its start is truncated when its first piece is written,
+	 * or at its close when nothing is written to it (W3). */
+	file->trunc = (uint8_t)((flags & SIEFFS_O_TRUNC) && writing && hdr.size);
+	if (file->trunc) {
+		/* The file is empty from here; what it held is cut away with the first piece written. */
+		file->size = 0;
+		file->next = ID_NONE;
+	}
 	return SIEFFS_OK;
 }
 
 int sieffs_close(sieffs_file_t *file) {
+	int r = SIEFFS_OK;
 	if (!file || !file->open)
 		return SIEFFS_ERR_INVAL;
+	if (file->writing)
+		r = obj_flush(file);
 	file->open = 0;
-	return SIEFFS_OK;
+	return r;
+}
+
+int sieffs_flush(sieffs_file_t *file) {
+	if (!file || !file->open)
+		return SIEFFS_ERR_INVAL;
+	return file->writing ? obj_flush(file) : SIEFFS_OK;
 }
 
 /* ---------------------------------------------------------------- directories and names */

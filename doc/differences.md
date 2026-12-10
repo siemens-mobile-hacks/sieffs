@@ -30,6 +30,17 @@ the stock firmware and node-sie-ffs read a volume the driver wrote.
   it touches as new records, as the firmware does (W1, state 0x10). A write past the end writes
   only the pieces it reaches; the pieces in between are never written and read as zeros. A
   `truncate` that grows a file writes the added bytes as zeros.
+- **A piece that is not complete waits (W3).** The firmware writes whole records; the driver did
+  too, but for every `write()` call, so that a file written in small calls cost a record a call.
+  A piece the write leaves short of its end now waits in the buffer for the rest of it, and the
+  header is written once, by `sieffs_close()` or `sieffs_flush()`, not after every call: what a
+  file costs does not depend on how many calls write it (`tests`, "cost"). Until then the header
+  on the flash is the file's as it was opened: another handle, and `stat()`, see that one. A file
+  opened with `SIEFFS_O_TRUNC` is cut when its first piece is written, or at its close when
+  nothing is written to it; one rewritten to the same length in a single piece keeps its header,
+  as the firmware replaces a small file, and costs the piece's record and the header. A cut of
+  power still leaves the old file, an empty one, or the new one. The piece buffer is two pieces
+  (`sieffs_piece_size()`).
 - **Names with a NUL unit.** A name is stored without a terminator (F6), so it can hold a NUL
   unit; the firmware has no API to make one, but one such file is in a stock S75 dump. The
   driver lists such a name cut at the NUL and cannot open it by path. It is left alone.

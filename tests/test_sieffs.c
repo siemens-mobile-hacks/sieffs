@@ -10,6 +10,7 @@
 #define NB     8u
 #define NSLOTS 4096u
 #define CHUNK  2048u
+#define SIEFFS_PIECE_MAX (2 * 4096u)   /* what sieffs_piece_size() asks of the largest piece */
 
 static int failures, checks, layout_under_test;
 static int script_failures(void);
@@ -25,7 +26,7 @@ static const char *group;
 
 static uint32_t keys[NSLOTS], vals[NSLOTS];
 static sieffs_block_t blocks[NB];
-static uint8_t scratch[8192], piece[CHUNK];
+static uint8_t scratch[8192], piece[SIEFFS_PIECE_MAX];
 static sieffs_volume_t vol;
 
 static void cfg_of(sieffs_config_t *cfg, sieffs_layout_t layout, uint32_t chunk) {
@@ -780,10 +781,108 @@ static int t_space(void) {
 	return 0;
 }
 
+/*
+ * What writing costs does not depend on how many calls do the writing (W3): a piece is one record
+ * whoever writes it, and a file one header. The limits are what the stock firmware wrote for the
+ * same files in pmb887x-emu, over OBEX: 300 bytes replacing 300 bytes 17.3 operations each on the
+ * S75 and 18.1 on the EL71, a 153,616 byte file written new 1,153 and 1,835.
+ */
+static int t_cost(void) {
+	sieffs_config_t cfg;
+	nor_sim_t sim;
+	sieffs_file_t f;
+	static uint8_t data[153616];
+	long one = 0;
+	group = "cost";
+	cfg_of(&cfg, (sieffs_layout_t)layout_under_test, CHUNK);
+	OK(format_sim(&sim, &cfg, RULES));
+	fill((char *)data, "/wall", sizeof(data));
+	/* Written once, so that every pass after it rewrites the file: the old file's records are
+	 * marked deleted in each, one operation for each of its 151. Then whole, in pieces of 4096,
+	 * of 512, and of 7 bytes. */
+	for (int pass = 0; pass < 5; pass++) {
+		uint32_t step = pass <= 1 ? sizeof(data) : pass == 2 ? 4096 : pass == 3 ? 512 : 7;
+		long before = sim.programs;
+		OK(sieffs_open(&vol, "/wall", SIEFFS_O_WRONLY | SIEFFS_O_CREAT | SIEFFS_O_TRUNC, piece, &f));
+		for (uint32_t o = 0; o < sizeof(data); o += step) {
+			uint32_t n = sizeof(data) - o < step ? sizeof(data) - o : step;
+			EQ(sieffs_write(&f, data + o, n), (int)n);
+		}
+		OK(sieffs_close(&f));
+		if (pass == 1)
+			one = sim.programs - before;
+		if (pass)
+			EQ(sim.programs - before, one);
+	}
+	if (one > 1153) {
+		failures++;
+		printf("FAIL cost: a 153,616 byte file rewritten takes %ld operations\n", one);
+	}
+	checks++;
+	EQ(verify("/wall", sizeof(data)), 1);
+	/* A file of 300 bytes, written whole and in calls of 7 bytes, then rewritten to the same
+	 * length each time: the piece's record and the header, nothing cut away first. */
+	for (int pass = 0; pass < 2; pass++) {
+		uint32_t step = pass ? 7 : 300;
+		long before;
+		OK(sieffs_open(&vol, "/set", SIEFFS_O_WRONLY | SIEFFS_O_CREAT | SIEFFS_O_TRUNC, piece, &f));
+		for (uint32_t i = 0; i < 300; i += step)
+			EQ(sieffs_write(&f, data + i, step), (int)step);
+		OK(sieffs_close(&f));
+		before = sim.programs;
+		OK(sieffs_open(&vol, "/set", SIEFFS_O_WRONLY | SIEFFS_O_TRUNC, piece, &f));
+		EQ(f.size, 0);
+		for (uint32_t i = 0; i < 300; i += step)
+			EQ(sieffs_write(&f, data + i, step), (int)step);
+		OK(sieffs_close(&f));
+		if (sim.programs - before > 17) {
+			failures++;
+			printf("FAIL cost: 300 bytes over 300 bytes take %ld operations\n", sim.programs - before);
+		}
+		checks++;
+	}
+	/* A file opened to be rewritten and closed empty is empty. */
+	OK(sieffs_open(&vol, "/set", SIEFFS_O_WRONLY | SIEFFS_O_TRUNC, piece, &f));
+	EQ(f.size, 0);
+	OK(sieffs_close(&f));
+	EQ(verify("/set", 0), 1);
+	/* Read back through the handle that writes, then written on: what waits goes to the flash. */
+	OK(sieffs_open(&vol, "/rdwr", SIEFFS_O_WRONLY | SIEFFS_O_CREAT | SIEFFS_O_TRUNC, piece, &f));
+	EQ(sieffs_write(&f, "abc", 3), 3);
+	EQ(f.size, 3);
+	EQ(sieffs_seek(&f, 0, SIEFFS_SEEK_SET), 0);
+	{
+		char got[8];
+		EQ(sieffs_read(&f, got, 3), 3);
+		EQ(memcmp(got, "abc", 3), 0);
+	}
+	EQ(sieffs_write(&f, "de", 2), 2);
+	OK(sieffs_close(&f));
+	EQ(verify_lit("/rdwr", "abcde", 5), 1);
+	/* Written at two places apart: what waits at the one goes to the flash before the other. */
+	OK(sieffs_open(&vol, "/two", SIEFFS_O_WRONLY | SIEFFS_O_CREAT | SIEFFS_O_TRUNC, piece, &f));
+	EQ(sieffs_write(&f, "one", 3), 3);
+	EQ(sieffs_seek(&f, 100, SIEFFS_SEEK_SET), 100);
+	EQ(sieffs_write(&f, "TWO", 3), 3);
+	OK(sieffs_close(&f));
+	OK(sieffs_open(&vol, "/two", SIEFFS_O_RDONLY, NULL, &f));
+	{
+		char got[128];
+		EQ(sieffs_read(&f, got, 3), 3);
+		EQ(memcmp(got, "one", 3), 0);
+		EQ(sieffs_seek(&f, 100, SIEFFS_SEEK_SET), 100);
+		EQ(sieffs_read(&f, got, 3), 3);
+		EQ(memcmp(got, "TWO", 3), 0);
+	}
+	OK(sieffs_close(&f));
+	sim_free(&sim);
+	return 0;
+}
+
 typedef int (*test_fn)(void);
 static const struct { const char *name; test_fn fn; } tests[] = {
 	{"empty", t_empty}, {"files", t_files}, {"dirs", t_dirs}, {"many", t_many},
-	{"full", t_full}, {"small", t_small}, {"space", t_space}, {"power", t_power},
+	{"full", t_full}, {"small", t_small}, {"space", t_space}, {"cost", t_cost}, {"power", t_power},
 };
 
 

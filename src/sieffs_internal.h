@@ -137,6 +137,8 @@ int resolve(sieffs_volume_t *vol, const char *path, path_t *p);
 int lookup(sieffs_volume_t *vol, const path_t *p, sieffs_hdr_t *hdr, uint32_t *data_id, uint32_t *slot);
 int create(sieffs_volume_t *vol, const path_t *p, uint16_t attr, sieffs_hdr_t *hdr);
 int remove_object(sieffs_volume_t *vol, const path_t *p, const sieffs_hdr_t *hdr);
+/* sieffs_flush() */
+int obj_flush(sieffs_file_t *file);
 
 extern const uint16_t sieffs_hash_table[64];
 extern const int16_t sieffs_case_folding[][4];
