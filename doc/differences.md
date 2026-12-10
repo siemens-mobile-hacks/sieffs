@@ -11,7 +11,7 @@ the stock firmware and node-sie-ffs read a volume the driver wrote.
 - **Stock partitions, where the phone keeps them.** The driver takes one run of blocks: a
   volume that lies in two runs (the S75's `FFS_0`) is a run that covers both. In FW89,
   `tools/fw89.py --data-fs sieffs --data-stock` mounts the phone's three partitions unformatted,
-  `/data` from `FFS_0` and `/ffs1`, `/ffs2` from the others.
+  `/data` from `FFS_0` and `/cache` and `/config` from the others.
 - **A reclaim is run only when a write needs room.** The firmware may also reclaim at boot
   (not established, `stock-ffs.md`). The driver reclaims the block with the most dead bytes when
   no block has room for a record, the least erased first of equals, where the firmware picks the
