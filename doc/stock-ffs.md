@@ -117,6 +117,16 @@ or directory, a **part** (the 12-byte record that chains a file's or a directory
   format. A volume whose record 0 differs is taken by the firmware for not initialised.)*
 - **F12. The root** is the header of id 10, attributes `0x8010`, name `\`; its directory record
   has id 11. *(Stock images.)*
+- **F13. The capacity and the free space** the firmware tells over OBEX. Of the blocks but one,
+  each less 32 bytes, a reserve is taken: 4 % of it, or a piece for every block and two more,
+  whichever is more but no more than a block; and a file of the largest record (`0x1FFFC`): its
+  pieces, each with a part of 12 bytes, and two more, and `0x134` bytes. What is left less the
+  parts, 44 bytes (a part and two index entries) per piece and one more, is the capacity. The
+  free space is the room the blocks but one leave for records (a block less the 64 bytes of its
+  two last index entries on the EL71, less its 32-byte header on the S75), less what the valid
+  records take up with their index entries, the reserve and the parts. *(The stock EL71 on its
+  dump, in pmb887x-emu: 17,573,880 and 6,435,064; the stock S75: 27,085,295 and 8,747,819. Both
+  of 2048 byte pieces; the reckoning is node-sie-ffs's, which gives the same.)*
 
 ## Writing a record
 

@@ -754,10 +754,36 @@ static int script_failures(void) {
 	         !sieffs_stat(&vol, "/cut", &st) && st.size == 5000);
 }
 
+/* The capacity and the free space as the stock firmware tells them over OBEX (F13), on volumes of
+ * the phones' own sizes. The stock EL71's answer for its dump, 17573880 and 6435064, the driver
+ * gives for the same dump too (checked by hand, a dump being no test fixture). */
+static int t_space(void) {
+	nor_sim_t sim;
+	sieffs_config_t cfg;
+	static sieffs_block_t phone_blocks[222];
+	uint32_t total, free_bytes;
+	const int elka = layout_under_test == SIEFFS_LAYOUT_ELKA;
+	group = "space";
+	sim_init(&sim, elka ? 256u * 1024u : 128u * 1024u, elka ? 71 : 222, RULES);
+	cfg_of(&cfg, (sieffs_layout_t)layout_under_test, CHUNK);
+	cfg.blocks = phone_blocks;
+	OK(sieffs_mount(&vol, &sim.flash, &cfg));
+	OK(sieffs_format(&vol));
+	sieffs_statvfs(&vol, &total, &free_bytes);
+	EQ(total, elka ? 17573880u : 27085295u);
+	EQ(free_bytes, elka ? 17570012u : 27084361u);
+	put("/a", "aaa", 3);
+	sieffs_statvfs(&vol, &total, &free_bytes);
+	EQ(total, elka ? 17573880u : 27085295u);
+	EQ(free_bytes, elka ? 17569852u : 27084296u);
+	sim_free(&sim);
+	return 0;
+}
+
 typedef int (*test_fn)(void);
 static const struct { const char *name; test_fn fn; } tests[] = {
 	{"empty", t_empty}, {"files", t_files}, {"dirs", t_dirs}, {"many", t_many},
-	{"full", t_full}, {"small", t_small}, {"power", t_power},
+	{"full", t_full}, {"small", t_small}, {"space", t_space}, {"power", t_power},
 };
 
 

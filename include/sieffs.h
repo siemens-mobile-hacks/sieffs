@@ -220,7 +220,11 @@ int sieffs_opendir(sieffs_volume_t *vol, const char *path, sieffs_dir_t *dir);
 int sieffs_readdir(sieffs_dir_t *dir, sieffs_dirent_t *entry);
 int sieffs_closedir(sieffs_dir_t *dir);
 
-/* What the blocks but the spare hold, and what is free of it, in bytes. */
+/*
+ * The capacity and the free space as the stock firmware tells them over OBEX (F13), in bytes:
+ * what a volume of these blocks holds without its reserve and its pieces' parts. The driver
+ * writes up to its own limit, `capacity_usable`, which is the larger.
+ */
 void sieffs_statvfs(const sieffs_volume_t *vol, uint32_t *total, uint32_t *free_bytes);
 /*
  * Reclaims blocks with deleted records, the one with the fewest valid records first, until

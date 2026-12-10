@@ -473,12 +473,41 @@ int sieffs_closedir(sieffs_dir_t *dir) {
 	return SIEFFS_OK;
 }
 
+/*
+ * What a number of bytes holds once its pieces' parts are taken off: a part, and the two index
+ * entries of the part and of the piece, for every piece and one more.
+ */
+static uint32_t less_parts(uint32_t bytes, uint32_t piece, uint32_t part) {
+	uint32_t unit = part + 2 * 16;
+	uint32_t taken = (bytes / (piece + unit) + 1) * unit;
+	return bytes > taken ? bytes - taken : 0;
+}
+
+/*
+ * As the firmware reckons a volume over OBEX (F12): of the blocks but one, less 32 bytes each,
+ * a reserve is taken, of 4 % or a piece for every block and two more, whichever is more but no
+ * more than a block, and of a file of the largest record. What is left without the parts is the
+ * capacity. The free space is the room the blocks but one leave for records, less what the valid
+ * records take up, the reserve and the parts. Found on the EL71 and the S75, both of 2048 byte
+ * pieces.
+ */
 void sieffs_statvfs(const sieffs_volume_t *vol, uint32_t *total, uint32_t *free_bytes) {
-	uint32_t used = vol->total_bytes;
+	const uint32_t piece = vol->chunk_size, part = 12, tail = 0x134, largest = 0x1FFFC;
+	const uint32_t block = vol->flash->block_size, blocks = vol->nformatted;
+	const uint32_t room = block - (vol->layout == SIEFFS_LAYOUT_ELKA ? 2 * ELKA_UNIT : 32u);   /* as vol->capacity counts it */
+	const uint32_t less_one = blocks > 1 ? blocks - 1 : 0;
+	const uint32_t usable = (block - 32u) * less_one;
+	const uint32_t share = usable / 25, pieces = piece * (blocks + 2);
+	uint32_t reserve = pieces > block || share < pieces ? pieces > share ? pieces : share : share > block ? block : share;
+	uint32_t left = room * less_one, rest;
+	reserve += (largest / piece + 2) * (piece + part) + tail;
 	if (total)
-		*total = vol->capacity_usable;
+		*total = usable > reserve ? less_parts(usable - reserve, piece, part) : 0;
+	/* The valid records can take up more than the room, a volume filled past its reserve. */
+	rest = left > vol->total_bytes ? left - vol->total_bytes : 0;
 	if (free_bytes)
-		*free_bytes = vol->capacity_usable > used ? vol->capacity_usable - used : 0;
+		*free_bytes = rest > reserve && less_parts(rest - reserve, piece, part) > tail ?
+			              less_parts(rest - reserve, piece, part) - tail : 0;
 }
 
 int sieffs_gc(sieffs_volume_t *vol, uint32_t keep) {

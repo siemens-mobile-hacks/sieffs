@@ -19,8 +19,13 @@ the stock firmware and node-sie-ffs read a volume the driver wrote.
   block as a rule: the dead bytes are what a block has free besides its valid records.
 - **A block's last slot stays free** (M2), on both layouts, as the firmware leaves it.
 - **No spare block in the firmware's sense.** The driver leaves one block's worth of capacity
-  unused over the volume (`sieffs_statvfs`), which is what the reclaim needs to move a block's
-  records elsewhere, and does not keep a named spare.
+  unused over the volume (`vol->capacity_usable`), which is what the reclaim needs to move a
+  block's records elsewhere, and does not keep a named spare.
+- **The capacity and the free space are told as the firmware tells them** (F13): `sieffs_statvfs`
+  gives what the stock firmware answers over OBEX, for the same volume to the byte (the EL71's
+  dump: 17,573,880 and 6,435,064; the S75's: 27,085,295 and 8,747,819). That is less than the
+  driver would write, by the firmware's reserve and the parts of the pieces; the driver's own
+  limit stays where it is.
 - **A file is rewritten piece by piece.** A write into the middle of a file rewrites every piece
   it touches as new records, as the firmware does (W1, state 0x10). A write past the end writes
   only the pieces it reaches; the pieces in between are never written and read as zeros. A
