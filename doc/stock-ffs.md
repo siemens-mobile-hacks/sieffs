@@ -151,6 +151,13 @@ or directory, a **part** (the 12-byte record that chains a file's or a directory
   `AAAAAA80` for the block header's state and for an entry's as states a cut of power leaves,
   and repairs them. An entry with its state alone written (`FC` or `F0` and nothing else) is the
   end of what the block holds.
+  end of what the block holds.
+- **W3. The header is not rewritten for every write.** A file of 3,000,000 bytes pushed over
+  OBEX, 1,465 records of data, has its header record written 89 times, about once per 16 pieces,
+  and its record beside the header (id + 2) as often; a file of 153,616 bytes twice; a file of
+  300 bytes replaced once per replacement (202 for 200). A piece is one record whatever the
+  size of the writes that fill it: five operations for one of 2048 bytes in the data area, six
+  for one of 12 bytes under its entry. *(The stock EL71's trace in pmb887x-emu.)*
 
 ## Choosing and reclaiming blocks
 
