@@ -46,9 +46,10 @@
 #define SG2_FIT_FIRST(bs) ((bs) - 16u)
 
 /* Offsets in the scratch (sieffs_scratch_size()). */
-#define SCRATCH_REC     0u       /* REC_MAX bytes: the record being composed or moved */
-#define SCRATCH_IMAGE   REC_MAX  /* 2048 bytes: an inline image, a header, bytes being patched */
-#define SCRATCH_SIZE    (REC_MAX + 2048u + 64u)
+#define SCRATCH_REC     0u          /* REC_MAX bytes: the record being composed or moved */
+#define SCRATCH_IMAGE   REC_MAX     /* 2048 bytes: an inline image, a header, bytes being patched */
+#define SCRATCH_IN      (2u * REC_MAX)   /* the bytes a write was given, while a reclaim uses the rest */
+#define SCRATCH_SIZE    (3u * REC_MAX + 64u)
 
 /* Where a record is. */
 typedef struct rec_loc {

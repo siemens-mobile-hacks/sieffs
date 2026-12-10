@@ -24,7 +24,7 @@
 
 static uint32_t keys[SLOTS], vals[SLOTS];
 static sieffs_block_t blocks[BLOCKS];
-static uint8_t scratch[8192], piece[8192]   /* two pieces: one to compose in, one for the bytes waiting */;
+static uint8_t scratch[16384], piece[8192]   /* two pieces: one to compose in, one for the bytes waiting */;
 static sieffs_volume_t vol;
 
 typedef struct image {

@@ -3,6 +3,7 @@
  * The records of a volume: the blocks with their FIT, the index, and the operations on a record
  * in the order the firmware does them (doc/stock-ffs.md, W1, B1 to B3).
  */
+#include <string.h>
 #include "sieffs_internal.h"
 
 typedef struct entry {
@@ -483,6 +484,10 @@ static int fits(const sieffs_volume_t *vol, const sieffs_block_t *b, uint32_t si
 	 * place left free: the firmware never fills a block to its last slot (every block of the
 	 * stock dumps keeps one slot, 0x20 bytes on the EL71 and 0x10 on the S75), and a block
 	 * without it stalls it. */
+	/* The entry alone can be more than what is left of the block's index: then the difference
+	 * below would wrap, and say the block fits. */
+	if (b->fit_next < st_fit_size(vol, size) + unit(vol))
+		return 0;
 	return b->fit_next - st_fit_size(vol, size) - unit(vol) >= b->data_end + data_size(vol, size);
 }
 
@@ -711,6 +716,14 @@ int st_write_record(sieffs_volume_t *vol, uint32_t id, const void *data, uint32_
 	r = st_writable(vol);
 	if (r)
 		return r;
+	/* The bytes are often composed in the scratch, which a reclaim uses to move records with:
+	 * they wait in their own part of it until the record is written. A reclaim's own records
+	 * are not staged: placing them runs no reclaim, and they would wait where the record that
+	 * ran the reclaim waits. */
+	if (!vol->in_gc && (const uint8_t *)data >= vol->scratch && (const uint8_t *)data < vol->scratch + SCRATCH_IN) {
+		memcpy(vol->scratch + SCRATCH_IN, data, len);
+		data = vol->scratch + SCRATCH_IN;
+	}
 	have_old = index_get(vol, id, &old);
 	/* A block's worth of room stays in hand for the reclaims (B2). */
 	if (!have_old && !vol->in_gc && vol->total_bytes + storage > vol->capacity_usable)

@@ -26,7 +26,7 @@ static const char *group;
 
 static uint32_t keys[NSLOTS], vals[NSLOTS];
 static sieffs_block_t blocks[NB];
-static uint8_t scratch[8192], piece[SIEFFS_PIECE_MAX];
+static uint8_t scratch[16384], piece[SIEFFS_PIECE_MAX];
 static sieffs_volume_t vol;
 
 static void cfg_of(sieffs_config_t *cfg, sieffs_layout_t layout, uint32_t chunk) {
@@ -985,10 +985,85 @@ static int t_used(void) {
 	return 0;
 }
 
+/* A volume of one-record files, as full as it gets, with every other one of a range gone and
+ * filled again: there a file's header is what finds no room, and its write is what runs the
+ * reclaim, which moves records with the buffer the header is composed in. */
+static int t_tiny(void) {
+	sieffs_config_t cfg;
+	nor_sim_t sim;
+	sieffs_file_t f;
+	char data[100], path[32];
+	static sieffs_block_t small[8];
+	int filled = 0, added = 0, r;
+	group = "tiny";
+	cfg_of(&cfg, (sieffs_layout_t)layout_under_test, CHUNK);
+	cfg.blocks = small;
+	sim_init(&sim, 0x8000, 8, RULES);
+	OK(sieffs_mount(&vol, &sim.flash, &cfg));
+	OK(sieffs_format(&vol));
+	for (; filled < 3000; filled++) {
+		snprintf(path, sizeof(path), "/t%04d", filled);
+		fill(data, path, sizeof(data));
+		r = sieffs_open(&vol, path, SIEFFS_O_WRONLY | SIEFFS_O_CREAT | SIEFFS_O_TRUNC, piece, &f);
+		if (!r) {
+			r = sieffs_write(&f, data, sizeof(data));
+			if (r > 0)
+				r = SIEFFS_OK;
+			else if (!r)
+				r = SIEFFS_ERR_IO;
+		}
+		if (!r)
+			r = sieffs_close(&f);
+		if (r == SIEFFS_ERR_NOSPC)
+			break;
+		OK(r);
+	}
+	if (filled < 200) {
+		printf("FAIL tiny: only %d files fill 8 blocks of 32 KiB\n", filled);
+		return -1;
+	}
+	for (int i = 0; i < filled; i += 2) {
+		snprintf(path, sizeof(path), "/t%04d", i);
+		OK(sieffs_unlink(&vol, path));
+	}
+	for (; added < 3000; added++) {
+		snprintf(path, sizeof(path), "/t%04d", filled + added);
+		fill(data, path, sizeof(data));
+		r = sieffs_open(&vol, path, SIEFFS_O_WRONLY | SIEFFS_O_CREAT | SIEFFS_O_TRUNC, piece, &f);
+		if (!r) {
+			r = sieffs_write(&f, data, sizeof(data));
+			if (r > 0)
+				r = SIEFFS_OK;
+			else if (!r)
+				r = SIEFFS_ERR_IO;
+		}
+		if (!r)
+			r = sieffs_close(&f);
+		if (r == SIEFFS_ERR_NOSPC)
+			break;
+		OK(r);
+	}
+	if (added < filled / 4) {
+		failures++;
+		printf("FAIL tiny: %d files more fit on a volume with half of it to reclaim\n", added);
+	}
+	for (int i = 1; i < filled; i += 2) {
+		snprintf(path, sizeof(path), "/t%04d", i);
+		EQ(verify(path, sizeof(data)), 1);
+	}
+	for (int i = 0; i < added; i++) {
+		snprintf(path, sizeof(path), "/t%04d", filled + i);
+		EQ(verify(path, sizeof(data)), 1);
+	}
+	EQ(sim.failed, 0);
+	sim_free(&sim);
+	return 0;
+}
+
 typedef int (*test_fn)(void);
 static const struct { const char *name; test_fn fn; } tests[] = {
 	{"empty", t_empty}, {"files", t_files}, {"dirs", t_dirs}, {"many", t_many},
-	{"full", t_full}, {"used", t_used}, {"small", t_small}, {"space", t_space}, {"cost", t_cost}, {"power", t_power},
+	{"full", t_full}, {"used", t_used}, {"tiny", t_tiny}, {"small", t_small}, {"space", t_space}, {"cost", t_cost}, {"power", t_power},
 };
 
 
