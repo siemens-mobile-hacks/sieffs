@@ -877,24 +877,33 @@ static int place(sieffs_volume_t *vol, uint32_t size, uint32_t *block) {
 			*block = vol->spare;
 			return SIEFFS_OK;
 		}
-		for (uint32_t bi = 0; bi < n; bi++) {
-			sieffs_block_t *b = &vol->blocks[bi];
-			uint32_t free;
-			if (!(b->flags & SIEFFS_BF_FORMATTED) || (b->flags & SIEFFS_BF_GC) || !fits(vol, b, size))
-				continue;
-			if (dead && b == spare)
-				continue;
-			if (!vol->in_gc && !fw_room_kept(vol, bi, size))
-				continue;
-			free = b->fit_next - b->data_end;
-			if (best == n || free < best_free) {
-				best = bi;
-				best_free = free;
+		/* The fullest block is chosen first and then checked, as the firmware checks the block it
+		 * chose (W6): when it keeps the room, it is the one the check of every block would choose
+		 * too, the first of the least free room among those that keep it; only when it does not
+		 * are the others checked. */
+		for (int checked = 0; checked < 2; checked++) {
+			best = n;
+			for (uint32_t bi = 0; bi < n; bi++) {
+				sieffs_block_t *b = &vol->blocks[bi];
+				uint32_t free;
+				if (!(b->flags & SIEFFS_BF_FORMATTED) || (b->flags & SIEFFS_BF_GC) || !fits(vol, b, size))
+					continue;
+				if (dead && b == spare)
+					continue;
+				if (checked && !fw_room_kept(vol, bi, size))
+					continue;
+				free = b->fit_next - b->data_end;
+				if (best == n || free < best_free) {
+					best = bi;
+					best_free = free;
+				}
 			}
-		}
-		if (best != n) {
-			*block = best;
-			return SIEFFS_OK;
+			if (best != n && (vol->in_gc || checked || fw_room_kept(vol, best, size))) {
+				*block = best;
+				return SIEFFS_OK;
+			}
+			if (vol->in_gc || best == n)
+				break;
 		}
 		if (vol->in_gc)
 			return SIEFFS_ERR_NOSPC;
