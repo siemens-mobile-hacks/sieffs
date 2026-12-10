@@ -235,7 +235,10 @@ int entry_write(sieffs_volume_t *vol, uint32_t data_id, uint32_t slot, uint32_t 
 }
 
 /* The entry of a name: its place and the header's id. */
-int dir_find(const sieffs_volume_t *vol, const sieffs_hdr_t *dir, const sieffs_name_t *name, uint32_t *data_id, uint32_t *slot, uint32_t *child) {
+/* The entries of a directory whose header is one the name is: by the hash the entry was given,
+ * or else by the header's name alone (see dir_find). */
+static int dir_find_in(const sieffs_volume_t *vol, const sieffs_hdr_t *dir, const sieffs_name_t *name,
+		int by_hash, uint32_t *data_id, uint32_t *slot, uint32_t *child) {
 	dir_it_t it;
 	uint32_t d, s, hash = nm_hash(name->units, name->len);
 	if (dir_start(vol, dir, &it))
@@ -243,8 +246,10 @@ int dir_find(const sieffs_volume_t *vol, const sieffs_hdr_t *dir, const sieffs_n
 	while (dir_next(&it, &d, &s)) {
 		uint32_t id = get32(it.rec + s * ENTRY_SIZE);
 		sieffs_hdr_t hdr;
-		if (!entry_taken(&it, s) || (get32(it.rec + s * ENTRY_SIZE + 4) >> 16) != 0xFFFF ||
-		    (uint16_t)get32(it.rec + s * ENTRY_SIZE + 4) != hash)
+		if (!entry_taken(&it, s))
+			continue;
+		if (by_hash && ((get32(it.rec + s * ENTRY_SIZE + 4) >> 16) != 0xFFFF ||
+		    (uint16_t)get32(it.rec + s * ENTRY_SIZE + 4) != hash))
 			continue;
 		/* Found by its hash, as the firmware finds it; then by its name (D2). */
 		if (obj_hdr_read(vol, id, &hdr) || !nm_equal(hdr.name.units, hdr.name.len, name->units, name->len))
@@ -255,6 +260,18 @@ int dir_find(const sieffs_volume_t *vol, const sieffs_hdr_t *dir, const sieffs_n
 		return 1;
 	}
 	return 0;
+}
+
+/*
+ * An entry of a directory by name. The hash comes first, as the firmware looks a name up (D2).
+ * A cut of power in a rename, between its new header and its new entry (D1), leaves the file
+ * under its new name with its old entry only, whose hash is the old name's: the entry is then
+ * found by the header's name alone, or the file would be listed and could not be opened.
+ */
+int dir_find(const sieffs_volume_t *vol, const sieffs_hdr_t *dir, const sieffs_name_t *name, uint32_t *data_id, uint32_t *slot, uint32_t *child) {
+	if (dir_find_in(vol, dir, name, 1, data_id, slot, child))
+		return 1;
+	return dir_find_in(vol, dir, name, 0, data_id, slot, child);
 }
 
 /* The first free entry, which is the first one never written: a deleted one has 0 where the

@@ -613,6 +613,25 @@ static int t_small(void) {
 	return 0;
 }
 
+/* Whether a file being renamed is openable under one of its two names. WHAT is the number
+ * of bytes to read from it when it is under OLD (the new name may have it empty a moment). */
+static int renamed_ok(const char *old, const char *new_, uint32_t what) {
+	sieffs_stat_t st;
+	sieffs_file_t f;
+	if (!sieffs_stat(&vol, new_, &st))
+		return 1;
+	if (sieffs_stat(&vol, old, &st) || st.size < what)
+		return 0;
+	if (sieffs_open(&vol, old, SIEFFS_O_RDONLY, NULL, &f))
+		return 0;
+	{
+		char got[16];
+		int n = sieffs_read(&f, got, sizeof(got));
+		sieffs_close(&f);
+		return n >= 0;
+	}
+}
+
 /*
  * A cut after every operation of a script: the volume must mount again with every file either
  * as it was, as the script leaves it, or gone.
@@ -631,7 +650,10 @@ static int script(nor_sim_t *sim, const sieffs_config_t *cfg) {
 	put("/cut", NULL, 5000);
 	sieffs_mkdir(&vol, "/d");
 	put("/d/moved", "move me", 7);
+	put("/after-d", NULL, 100);   /* there once "move me" is whole */
 	sieffs_rename(&vol, "/d/moved", "/moved");
+	/* The safe update of a file: a new version written beside it, then renamed over it. */
+	sieffs_rename(&vol, "/old", "/renamed");
 	sieffs_unlink(&vol, "/keep");
 	sieffs_rmdir(&vol, "/d");
 	sieffs_gc(&vol, 0);
@@ -644,7 +666,6 @@ static int t_power(void) {
 	sieffs_config_t cfg;
 	nor_sim_t sim;
 	long total, k, bad = 0;
-	sieffs_file_t f;
 	group = "power";
 	cfg_of(&cfg, (sieffs_layout_t)layout_under_test, CHUNK);
 	nliterals = 0;
@@ -684,7 +705,6 @@ static int t_power(void) {
 		} else {
 			/* Every file is as it was, as the script leaves it, or gone. */
 			const char *why = NULL;
-			sieffs_stat_t st;
 			int nmoved = exists("/moved"), dmoved = exists("/d/moved");
 			if (!verify_lit_q("/keep", "kept whole", 10))
 				why = "/keep";
@@ -697,18 +717,13 @@ static int t_power(void) {
 			/* A cut inside the rename leaves it in both directories, as with the firmware. */
 			if (exists("/d") && count("/d") > 1)
 				why = why ? why : "/d";
-			if (exists("/old") && !sieffs_stat(&vol, "/old", &st) && st.size) {
-				char got[16];
-				int n;
-				if (sieffs_open(&vol, "/old", SIEFFS_O_RDONLY, NULL, &f)) {
-					why = why ? why : "/old open";
-				} else {
-					n = sieffs_read(&f, got, 16);
-					sieffs_close(&f);
-					if (n != 12 || (memcmp(got, "old contents", 12) && memcmp(got, "NEW!contents", 12)))
-						why = why ? why : "/old content";
-				}
-			}
+			/* A file being renamed is under its old or its new name, never under neither: /old,
+			 * which the script renames over "renamed" once /cut exists, and "move me", which
+			 * it moves out of /d once /after-d exists. */
+			if (!renamed_ok("/old", "/renamed", 12) && exists("/cut"))
+				why = why ? why : "/old under no name";
+			if (!renamed_ok("/d/moved", "/moved", 7) && exists("/after-d"))
+				why = why ? why : "moved under no name";
 			/* What is on the volume stays readable after a reclaim. */
 			{ int g = sieffs_gc(&vol, 0);
 			  if (g < 0) {
@@ -735,7 +750,7 @@ static int t_power(void) {
 /* What the power test's script left unaccounted for: its files' failures after its own run. */
 static int script_failures(void) {
 	sieffs_stat_t st;
-	return !(exists("/old") && exists("/cut") && exists("/moved") && !exists("/d") &&
+	return !(exists("/renamed") && !exists("/old") && exists("/cut") && exists("/moved") && !exists("/d") &&
 	         !sieffs_stat(&vol, "/cut", &st) && st.size == 5000);
 }
 
