@@ -36,6 +36,12 @@ the stock firmware and node-sie-ffs read a volume the driver wrote.
   needs two ids per piece it has, of the 65536 ids a volume has.
 - **Time.** The driver stamps what it writes with the time the caller last gave
   (`sieffs_set_clock`); it has no clock. The FAT time word is the firmware's.
+- **A rename the power failed in.** The driver renames as the firmware does (D1): new header,
+  new entry, old entry cleared. A cut between the first two leaves the file with its new name
+  and only its old entry, whose hash is the old name's. The driver then finds the entry by the
+  header's name, so the file is openable under its new name; what the firmware does with such an
+  entry is not established. A cut between the last two leaves the old entry in place beside the
+  new one; it is not listed and stays until the block is reclaimed.
 - **What is refused.** A volume with a record that lies outside its block, or with more valid
   records than the index takes, mounts read only rather than being repaired. The firmware
   repairs some of what a cut of power leaves (`AAAAAA80` states, W2): the driver needs no
