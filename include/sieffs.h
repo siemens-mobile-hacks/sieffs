@@ -167,6 +167,11 @@ typedef struct sieffs_volume {
 	uint32_t mended;    /* entries and records a cut left in an operation, found by the mount */
 	uint32_t read_errors; /* reads the flash failed; one in a mount leaves the volume read only */
 	uint32_t gen;         /* the mount's: a handle opened before a format or unmount is closed */
+	uint32_t cuts;        /* ids freed and chains cut: a walk found before the last one may be wrong */
+	struct sieffs_walk_hint {
+		uint32_t id, piece, part, cuts;   /* a file's header id, and a piece's part a walk found */
+	} hints[4];           /* so that a file opened again does not walk its chain again */
+	uint32_t hint_next;
 	uint8_t *scratch;
 	/* The handles open for writing: a file has one at most. */
 	struct sieffs_file *writers[SIEFFS_WRITERS];
@@ -226,6 +231,7 @@ typedef struct sieffs_file {
 	uint32_t walk_piece;   /* a piece of the chain and its part, where the last read or write found
 	                        * them: the next one walks on from there (0: none) */
 	uint32_t walk_part;
+	uint32_t walk_cuts;    /* the volume's cuts when the walk was found */
 	uint32_t pend_old;     /* the file's size before the bytes waiting: what the piece held past
 	                        * it is not the file's */
 	uint8_t unlisted;      /* created, its header and entry not written yet: */
@@ -292,12 +298,14 @@ int sieffs_seek(sieffs_file_t *file, int32_t off, int whence);
 #define SIEFFS_SEEK_SET 0
 #define SIEFFS_SEEK_CUR 1
 #define SIEFFS_SEEK_END 2
+/* Sets the size, writing zeros to grow; the position stays where it is. */
 int sieffs_truncate(sieffs_file_t *file, uint32_t size);
 
 int sieffs_unlink(sieffs_volume_t *vol, const char *path);
 int sieffs_mkdir(sieffs_volume_t *vol, const char *path);
 int sieffs_rmdir(sieffs_volume_t *vol, const char *path);
-/* Moves or renames within the volume, as the firmware does (D1). */
+/* Moves or renames within the volume, as the firmware does (D1): a name that is taken is refused,
+ * SIEFFS_ERR_EXIST (ISDIR or NOTDIR when one of the two is a directory and the other not). */
 int sieffs_rename(sieffs_volume_t *vol, const char *from, const char *to);
 int sieffs_stat(sieffs_volume_t *vol, const char *path, sieffs_stat_t *st);
 int sieffs_set_time(sieffs_volume_t *vol, const char *path, uint32_t fat_time);

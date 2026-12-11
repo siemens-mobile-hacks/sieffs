@@ -459,10 +459,15 @@ static int t_dirs(void) {
 	EQ(sieffs_rmdir(&vol, "/"), SIEFFS_ERR_INVAL);
 	OK(sieffs_mkdir(&vol, "/A/B/C"));
 	put("/A/B/C/g", "gg", 2);
-	/* Renaming a file, into another directory and over an existing file. */
+	/* Renaming a file into another directory; onto a name that is taken it is refused (D1), and
+	 * once that name is free it goes. */
 	OK(sieffs_rename(&vol, "/A/f.TXT", "/A/B/renamed"));
 	EQ(exists("/A/f.txt"), 0);
 	EQ(verify_lit("/A/B/renamed", "upper", 5), 1);
+	EQ(sieffs_rename(&vol, "/A/B/renamed", "/A/B/C/g"), SIEFFS_ERR_EXIST);
+	EQ(verify_lit("/A/B/renamed", "upper", 5), 1);
+	EQ(verify_lit("/A/B/C/g", "gg", 2), 1);
+	OK(sieffs_unlink(&vol, "/A/B/C/g"));
 	OK(sieffs_rename(&vol, "/A/B/renamed", "/A/B/C/g"));
 	EQ(exists("/A/B/renamed"), 0);
 	EQ(verify_lit("/A/B/C/G", "upper", 5), 1);
@@ -2609,6 +2614,85 @@ static int t_reuse(void) {
 	return 0;
 }
 
+/* Writes len bytes of the pattern at off through a handle of its own, the file's end when off is
+ * past it; want follows. */
+static int hint_write(const char *path, uint8_t *want, uint32_t *size, uint32_t off, uint32_t len, uint8_t tag) {
+	sieffs_file_t f;
+	OK(sieffs_open(&vol, path, SIEFFS_O_WRONLY | SIEFFS_O_CREAT, piece, &f));
+	if (off > *size)
+		off = *size;
+	EQ(sieffs_seek(&f, (int32_t)off, SIEFFS_SEEK_SET), (int)off);
+	for (uint32_t i = 0; i < len; i++)
+		want[off + i] = (uint8_t)(tag + i * 7);
+	EQ(sieffs_write(&f, want + off, len), (int)len);
+	OK(sieffs_close(&f));
+	if (off + len > *size)
+		*size = off + len;
+	return 0;
+}
+
+static int hint_same(const char *path, const uint8_t *want, uint32_t size) {
+	static uint8_t got[64 * CHUNK];
+	sieffs_file_t f;
+	OK(sieffs_open(&vol, path, SIEFFS_O_RDONLY, NULL, &f));
+	EQ(sieffs_read(&f, got, sizeof(got)), (int)size);
+	OK(sieffs_close(&f));
+	EQ(memcmp(got, want, size), 0);
+	return 0;
+}
+
+/* A file opened again walks on from where an earlier handle's walk ended (vol->hints), and not
+ * after its chain was cut, or its ids freed and given out again. */
+static int t_hint(void) {
+	sieffs_config_t cfg;
+	nor_sim_t sim;
+	sieffs_file_t f;
+	static uint8_t want[64 * CHUNK];
+	uint32_t size = 0, other = 0;
+	long before;
+	group = "hint";
+	cfg_of(&cfg, (sieffs_layout_t)layout_under_test, CHUNK);
+	OK(format_sim(&sim, &cfg, RULES));
+	if (hint_write("/h", want, &size, 0, 40 * CHUNK + 5, 1) || hint_same("/h", want, size))
+		return -1;
+	/* An append after the file was read through: no walk of the chain. */
+	OK(sieffs_open(&vol, "/h", SIEFFS_O_WRONLY, piece, &f));
+	EQ(sieffs_seek(&f, 0, SIEFFS_SEEK_END), (int)size);
+	before = sim.reads;
+	for (uint32_t i = 0; i < CHUNK; i++)
+		want[size + i] = (uint8_t)(3 * i);
+	EQ(sieffs_write(&f, want + size, CHUNK), (int)CHUNK);
+	EQ(sim.reads - before < 40, 1);
+	OK(sieffs_close(&f));
+	size += CHUNK;
+	if (hint_same("/h", want, size))
+		return -1;
+	/* Cut by another handle and grown again: the hint is of a chain that is gone. */
+	OK(sieffs_open(&vol, "/h", SIEFFS_O_RDWR, piece, &f));
+	OK(sieffs_truncate(&f, 3 * CHUNK + 1));
+	OK(sieffs_close(&f));
+	size = 3 * CHUNK + 1;
+	if (hint_write("/h", want, &size, size, 10 * CHUNK, 2) || hint_same("/h", want, size) ||
+	    hint_write("/h", want, &size, size, CHUNK + 3, 3) || hint_same("/h", want, size))
+		return -1;
+	/* Deleted, its ids given to another file, and made again. */
+	OK(sieffs_unlink(&vol, "/h"));
+	static uint8_t want2[64 * CHUNK];
+	if (hint_write("/o", want2, &other, 0, 30 * CHUNK, 4))
+		return -1;
+	size = 0;
+	if (hint_write("/h", want, &size, 0, 5 * CHUNK + 9, 5) || hint_same("/h", want, size) ||
+	    hint_write("/h", want, &size, size, 2 * CHUNK, 6) || hint_same("/h", want, size) || hint_same("/o", want2, other))
+		return -1;
+	OK(sieffs_mount(&vol, &sim.flash, &cfg));
+	EQ(vol.mended, 0);
+	if (hint_same("/h", want, size) || hint_same("/o", want2, other))
+		return -1;
+	FIRMWARE_TAKES(&sim, &cfg, 1);
+	sim_free(&sim);
+	return 0;
+}
+
 /* M7, P5, L1: handles open for writing; a new file written as the firmware writes one. */
 static int t_writers(void) {
 	sieffs_config_t cfg;
@@ -2948,7 +3032,7 @@ static const struct { const char *name; test_fn fn; } tests[] = {
 	{"mount", t_mount}, {"order", t_order}, {"fill", t_fill}, {"index", t_index}, {"ids", t_ids}, {"shrink", t_shrink}, {"check", t_check},
 	{"trunc", t_trunc}, {"ixfull", t_ixfull}, {"checkio", t_checkio}, {"fold", t_fold}, {"odd", t_odd}, {"pfail", t_pfail},
 	{"gap", t_gap}, {"reuse", t_reuse}, {"writers", t_writers}, {"corrupt", t_corrupt}, {"foreign", t_foreign},
-	{"wear", t_wear},
+	{"wear", t_wear}, {"hint", t_hint},
 };
 
 

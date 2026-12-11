@@ -171,7 +171,9 @@ static void collisions(int layout) {
 			sieffs_close(h);
 		}
 		char r[700];
-		snprintf(r, sizeof(r), "%s-renamed", p);
+		/* One name a pair: two pairs' names may be one by case, and a rename onto a taken name
+		 * is refused (D1). */
+		snprintf(r, sizeof(r), "%s-renamed%d", p, i);
 		CHECK(!sieffs_rename(&e.ram->vol, p, r), "T16 %s: rename %s", bb_layout_name(layout), p);
 		CHECK(!sieffs_stat(&e.ram->vol, q, &st) && st.size == 7, "T16 %s: the rename of %s took %s", bb_layout_name(layout), p, q);
 		CHECK(!sieffs_unlink(&e.ram->vol, q), "T16 %s: unlink %s", bb_layout_name(layout), q);

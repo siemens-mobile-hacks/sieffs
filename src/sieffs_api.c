@@ -77,6 +77,8 @@ static void new_generation(sieffs_volume_t *vol) {
 	if (!++generation)
 		generation = 1;
 	vol->gen = generation;
+	for (uint32_t i = 0; i < 4; i++)
+		vol->hints[i].id = 0;
 }
 
 int sieffs_mount(sieffs_volume_t *vol, const sieffs_flash_t *flash, const sieffs_config_t *cfg) {
@@ -183,7 +185,7 @@ int sieffs_unmount(sieffs_volume_t *vol) {
 		if (!vol->writers[i])
 			continue;
 		if (vol->flash && !vol->readonly) {
-			int rf = obj_flush(vol->writers[i]);
+			int rf = obj_close(vol->writers[i]);
 			r = r ? r : rf;
 		}
 		vol->writers[i] = NULL;
@@ -352,7 +354,7 @@ int sieffs_open(sieffs_volume_t *vol, const char *path, int flags, uint8_t *piec
 	file->gen = vol->gen;
 	file->dirty = 0;
 	file->pend_len = 0;
-	file->walk_piece = 0;
+	obj_hint_get(file);
 	file->unlisted = (uint8_t)unlisted;
 	file->parent = p.dir;
 	file->name_len = p.name.len;
@@ -378,7 +380,7 @@ int sieffs_close(sieffs_file_t *file) {
 		return SIEFFS_ERR_INVAL;
 	}
 	if (file->writing) {
-		r = obj_flush(file);
+		r = obj_close(file);
 		writer_remove(file);
 	}
 	file->open = 0;
@@ -465,9 +467,10 @@ int sieffs_rename(sieffs_volume_t *vol, const char *from, const char *to) {
 			ancestor = cur.parent;
 		}
 	}
-	/* What is where the name goes is removed first, as the firmware refuses to overwrite. The
-	 * same file or directory under another case of its name takes that case: its header alone is
-	 * written anew, as its entry's hash folds case (F7). */
+	/* A name that is taken is refused, as the firmware refuses it (D1): replacing it would remove
+	 * the other file first, and a cut of power then would lose it. The same file or directory
+	 * under another case of its name takes that case: its header alone is written anew, as its
+	 * entry's hash folds case (F7). */
 	r = lookup(vol, &pt, &target, NULL, NULL);
 	if (r == SIEFFS_OK && target.id == hdr.id) {
 		if (nm_identical(&hdr.name, &pt.name))
@@ -478,14 +481,7 @@ int sieffs_rename(sieffs_volume_t *vol, const char *from, const char *to) {
 	if (r == SIEFFS_OK) {
 		if (is_dir(&hdr) != is_dir(&target))
 			return is_dir(&target) ? SIEFFS_ERR_ISDIR : SIEFFS_ERR_NOTDIR;
-		if (is_dir(&target)) {
-			if (target.id == hdr.id)
-				return SIEFFS_ERR_INVAL;
-			if (!dir_empty(vol, &target))
-				return SIEFFS_ERR_NOTEMPTY;
-		}
-		if ((r = remove_object(vol, &pt, &target)))
-			return r;
+		return SIEFFS_ERR_EXIST;
 	} else if (r != SIEFFS_ERR_NOENT) {
 		return r;
 	} else if (pending_name(vol, pt.dir, &pt.name)) {

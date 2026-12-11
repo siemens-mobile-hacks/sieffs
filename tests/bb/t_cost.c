@@ -17,7 +17,7 @@ static const struct {
 	{"create in a directory of N, per create", 5},
 	{"stat of the last of N", 5},
 	{"readdir of N entries, per entry", 5},
-	{"open of each of N files, per open", 1.5},
+	{"open of each of N files, per open", 5},   /* a lookup among the directory's N entries (D2) */
 	{"rename in a directory of N", 5},
 	{"unlink of N files, per unlink", 5},
 	{"sequential read of N pieces, per piece", 1.5},

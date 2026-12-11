@@ -173,6 +173,8 @@ int pending_name(const sieffs_volume_t *vol, uint32_t dir, const sieffs_name_t *
 int remove_object(sieffs_volume_t *vol, const path_t *p, const sieffs_hdr_t *hdr);
 /* sieffs_flush() */
 int obj_flush(sieffs_file_t *file);
+int obj_close(sieffs_file_t *file);
+void obj_hint_get(sieffs_file_t *file);
 
 extern const uint16_t sieffs_hash_table[64];
 extern const int16_t sieffs_case_folding[][4];

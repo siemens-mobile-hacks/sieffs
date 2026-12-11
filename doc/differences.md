@@ -4,10 +4,12 @@ The driver writes what the stock firmware would write, record for record (`stock
 These are the places where it does something else. None changes what a record looks like, so
 the stock firmware and node-sie-ffs read a volume the driver wrote.
 
-- **Formatting writes what the firmware writes** (M1): its six records in its order, with
-  records 1, 3 and 4 as the firmware's format leaves them, records 1 and 4 all `FF`. The firmware
-  changes the three afterwards; the driver does not, so after the stock firmware has run on a
-  volume they are the firmware's.
+- **Formatting writes what the firmware writes** (M1): its six records, with records 1, 3 and 4
+  as the firmware's format leaves them, records 1 and 4 all `FF`. The firmware changes the three
+  afterwards; the driver does not, so after the stock firmware has run on a volume they are the
+  firmware's. The order is the firmware's but for the root's two records: its record of entries
+  goes before its header, so that a cut of power between them leaves no root without entries. A
+  format closes every open handle, and is refused on a `cfg.readonly` mount.
 - **Stock partitions, where the phone keeps them.** The driver takes one run of blocks: a
   volume that lies in two runs (the S75's `FFS_0`) is a run that covers both. In FW89,
   `tools/fw89.py --data-fs sieffs --data-stock` mounts the phone's three partitions unformatted,
@@ -23,7 +25,9 @@ the stock firmware and node-sie-ffs read a volume the driver wrote.
   wrote on after a cut never holds what stops the firmware's boot (W5). Where the firmware's
   repair differs it is simpler and leaves a volume the firmware reads the same: every entry cut
   at `FC` or `F0` is deleted, not only the last, and a reclaim's cut move is not completed in
-  place, its entry is deleted and the record moved again. Without a cut the mount reads and
+  place, its entry is deleted and the record moved again. An entry at `F0` with nothing else of
+  it written, which the firmware's order never leaves, is deleted as one at `FC` is (zeros, then
+  `30`, then `00`), where the firmware would stop its walk of the block there. Without a cut the mount reads and
   writes nothing; `cfg.readonly` mounts without repairing. The order of the scan is the phone's
   block table's: `cfg.scan_first` is the block it lists first (32 for the S75's `FFS_0` mapped
   from `0xA1C00000`). A block of another name in the run is left alone, where the firmware would
@@ -85,9 +89,11 @@ the stock firmware and node-sie-ffs read a volume the driver wrote.
 - **A piece that is not complete waits (W3).** The firmware writes whole records; the driver did
   too, but for every `write()` call, so that a file written in small calls cost a record a call.
   A piece the write leaves short of its end now waits in the buffer for the rest of it, and the
-  header is written once, by `sieffs_close()` or `sieffs_flush()`, not after every call: what a
+  header is written once, by `sieffs_close()`, `sieffs_flush()` or `sieffs_truncate()`, not after
+  every call: what a
   file costs does not depend on how many calls write it (`tests`, "cost"). Until then the header
-  on the flash is the file's as it was opened: another handle, and `stat()`, see that one. A file
+  on the flash is the file's as it was opened: another handle, and `stat()`, see that one; the
+  writer's own reads take the waiting bytes from the buffer and write nothing. A file
   opened with `SIEFFS_O_TRUNC` is cut when its first piece is written, or at its close when
   nothing is written to it; one rewritten to the same length in a single piece keeps its header,
   as the firmware replaces a small file, and costs the piece's record and the header. A cut of
@@ -97,14 +103,20 @@ the stock firmware and node-sie-ffs read a volume the driver wrote.
   unit; the firmware has no API to make one, but one such file is in a stock S75 dump. The
   driver lists such a name cut at the NUL and cannot open it by path. It is left alone.
 - **Paths.** The firmware takes `\` and `/` as separators and `X:` for a drive (D2); the driver
-  takes `/` only, one volume at a time, with paths of up to 511 UTF-8 bytes. `.` and `..` are
+  takes `/` only, one volume at a time, with paths of up to 511 UTF-8 bytes (a longer one is
+  `SIEFFS_ERR_NAMETOOLONG`). `.` and `..` are
   ordinary names, as they are to the firmware.
 - **Sizes.** A record is at most 4096 bytes, so a piece size of at most 4096, and a name at most
   126 UTF-16 units, as the firmware's. A file is at most 2 GiB less one byte, and its chain
   needs two ids per piece it has, of the 65536 ids a volume has. The driver's scratch is
   `sieffs_scratch_size()` bytes, 12,352: a record being composed or moved, a header or image,
   and the bytes a write was given, kept apart so that a reclaim the write's own placing runs
-  does not overwrite them. A fixed buffer of 8 KiB is too small.
+  does not overwrite them. A fixed buffer of 8 KiB is too small; a smaller scratch is refused at
+  the mount (`SIEFFS_ERR_OVERFLOW`).
+- **A file's data stops a little before the volume's limit.** A data record is refused
+  (`SIEFFS_ERR_NOSPC`) when it would leave less than the room of two headers and four parts
+  below `vol->capacity_usable`: the writes that end a file, its header and its last parts, and a
+  rename's header, still go in on a volume its data has filled.
 - **Time.** The driver stamps what it writes with the time the caller last gave
   (`sieffs_set_clock`); it has no clock. The FAT time word is the firmware's.
 - **No operation journal** (J1). The firmware journals every operation that writes more than
@@ -119,8 +131,10 @@ the stock firmware and node-sie-ffs read a volume the driver wrote.
 - **The mount mends what a cut left in an operation, where the firmware's journal would**
   (`obj_check`). It walks the tree from the root: an entry whose hash a cut cleared without its
   id is cleared, the file deleted; a file renamed without its new entry gets it, and its old one
-  is cleared; an entry of a header that is not there is cleared; and every record nothing leads
-  to is deleted. The firmware leaves such records for ever: an EL71's dump of an old firmware
+  is cleared; an entry of a header that is not there, or one a cut left with half its id, is
+  cleared; a link of a chain a cut left half programmed is set to the part it was going to, or
+  the chain ends there; a file whose chain runs past its size is cut where the size ends; and
+  every record nothing leads to is deleted. The firmware leaves such records for ever: an EL71's dump of an old firmware
   holds three chains of a deleted file's pieces, 2.6 MiB, which the driver's mount frees. Nothing
   is deleted when an entry leads to a record the driver does not read as a header, or when a
   directory's entries or a file's chain on the way do not read to their end, and nothing
@@ -149,14 +163,17 @@ the stock firmware and node-sie-ffs read a volume the driver wrote.
   repaired: the firmware's boot stops on these (W5). A volume with more valid records than the
   index takes does not mount (`SIEFFS_ERR_OVERFLOW`); the driver refuses a record of a new id
   that would take its own index past that (`SIEFFS_ERR_NOSPC`), before writing anything.
-- **A new file is written as the firmware writes one, data, header, entry, at its first flush or
-  close.** The firmware writes a new file's header at its create and again with its size (W3: a
+- **A new file is written as the firmware writes one, data, header, entry, at its first flush,
+  truncate or close.** The firmware writes a new file's header at its create and again with its size (W3: a
   file of 153,616 bytes has its header written twice); the driver writes it once, so a small
   file costs two records, not three. Until the flush no path leads to the file: `stat` does not
   find it and `readdir` does not list it, its name is taken (another create of it is
   `SIEFFS_ERR_BUSY`, `mkdir` `SIEFFS_ERR_EXIST`, `rmdir` of its directory
   `SIEFFS_ERR_NOTEMPTY`), and a cut of power leaves no file, its records deleted by the next
-  mount.
+  mount. A new file its close cannot list is deleted again.
+- **Handles end with their mount.** `sieffs_unmount()` writes what its writers hold, then closes
+  every handle, and `sieffs_format()` closes them all: a call on such a handle is
+  `SIEFFS_ERR_INVAL`, never a write into the volume mounted or formatted since.
 - **A file has one writer at a time; at most 25 files are open for writing**, as many as the
   firmware's record 4 lists. Another writing open of a file, or a 26th, is `SIEFFS_ERR_BUSY`:
   two writers' handles each keep their own size and chain, and the second to flush would cut
@@ -166,11 +183,20 @@ the stock firmware and node-sie-ffs read a volume the driver wrote.
   cleared entries erased. Before, a directory grew a record of entries for every 32 creates for
   ever, and a temporary directory used through enough creates and deletes ran the volume out
   of ids.
-- **A program the flash refuses** leaves the slot it was in as the next mount will read it: the
-  driver takes the slot as used, so that nothing is programmed over it. A reclaim that fails
+- **A program the flash refuses** is tried once more, as is a format's erase. Refused again, it
+  leaves the slot it was in as the next mount will read it: the driver takes the slot as used,
+  so that nothing is programmed over it; an entry it left at `FC` or `F0` is deleted at once. A reclaim that fails
   keeps its block out of use, and the next reclaim finishes it before any other: a second block
   marked as being reclaimed stops the firmware (W5). A failure that leaves two valid records of
-  one id makes the volume read only until the next mount keeps one (W4).
+  one id makes the volume read only until the next mount keeps one (W4). The records a call
+  refused that way had written already, or had still to delete (an unlink's, after its entry),
+  stay with nothing leading to them until the next mount deletes them, as after a call refused
+  with `SIEFFS_ERR_NOSPC`: deleting them then would mean more programs on a flash that has just
+  refused one.
+- **A read the flash refuses fails the call** (`SIEFFS_ERR_IO`): a record, an entry or a piece
+  that could not be read is never taken for one that is not there, which would have the driver
+  create a second file of a name, link a second part for a piece, or read zeros. In a mount it
+  leaves the volume read only, with nothing repaired, mended or deleted after it.
 - **In FW89 without `--data-stock`**, the volume is not where the phones keep `FFS_0`
   (`A2840000` on the EL71), with their other two volumes beside it, but over FW89's whole data
   region from `A1800000`: one volume, in the phone's layout, named `FFS_0`. A phone that is to

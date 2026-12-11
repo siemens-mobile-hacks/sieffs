@@ -57,10 +57,16 @@ static int rd32(const sieffs_volume_t *vol, uint32_t off, uint32_t *v) {
 	return r;
 }
 
-/* Whether the state word at off reads as deleted (W2); a read that fails says no. */
-static int reads_deleted(const sieffs_volume_t *vol, uint32_t off) {
+/* Whether the state word at off reads as deleted (W2), after a program of it that failed; a read
+ * that fails says no. One that stopped half way is programmed again, whole. */
+static int reads_deleted(sieffs_volume_t *vol, uint32_t off) {
 	uint32_t v;
-	return !rd32(vol, off, &v) && state_round(v) == F_DELETED;
+	uint8_t b[4] = {0x00, 0xFF, 0xFF, 0xFF};
+	if (rd32(vol, off, &v) || state_round(v) != F_DELETED)
+		return 0;
+	if (v != F_DELETED)
+		(void)st_program(vol, off, b, 4);
+	return 1;
 }
 
 static int block_erase(sieffs_volume_t *vol, uint32_t block) {
@@ -275,6 +281,8 @@ static int index_put(sieffs_volume_t *vol, uint32_t id, const rec_loc_t *loc) {
 
 static void index_remove(sieffs_volume_t *vol, uint32_t id) {
 	uint32_t nslots = vol->nslots, s = slot_of(id, nslots), hole = 0, i;
+	/* The id may be given out again: a walk that found it is no longer sure. */
+	vol->cuts++;
 	for (i = 0; i < nslots; i++) {
 		uint32_t k = (s + i) & (nslots - 1);
 		WORK(1);
@@ -427,6 +435,23 @@ static int scan_block(sieffs_volume_t *vol, uint32_t bi, int fix) {
 					r = st_program(vol, base + off, zero, 16);
 				if (!r)
 					r = state_program(vol, base + off, 0xFFFFFF3Cu);
+				if (!r)
+					r = state_program(vol, base + off, F_DELETED);
+			}
+			e.flags = F_DELETED;
+			e.id = e.size = e.data = 0;
+		} else if (state == F_MID && e.id == 0xFFFFFFFFu && e.size == 0xFFFFFFFFu && e.data == 0xFFFFFFFFu) {
+			/* F0 with nothing else of the entry written, which the firmware's order never leaves:
+			 * mended as an entry at FC is, through 30 (F0 cannot become 3C). */
+			vol->repairs++;
+			if (!fix)
+				break;
+			{
+				uint8_t zero[16] = {0xF0, 0xFF, 0xFF, 0xFF};
+				if (!r)
+					r = st_program(vol, base + off, zero, 16);
+				if (!r)
+					r = state_program(vol, base + off, 0xFFFFFF30u);
 				if (!r)
 					r = state_program(vol, base + off, F_DELETED);
 			}
@@ -1224,7 +1249,11 @@ int st_write_record(sieffs_volume_t *vol, uint32_t id, const void *data, uint32_
 			vol->readonly = 1;   /* a slot in no state a write leaves: nothing more until a mount */
 			return r;
 		}
-		r = SIEFFS_OK;   /* C0 is there: the record is complete */
+		/* C0 is there, or a program of it that stopped half way, which reads as C0 (W2): the
+		 * record is complete, and its state is written whole. */
+		r = SIEFFS_OK;
+		if (get32(raw) != F_VALID && state_program(vol, base + fit, F_VALID))
+			vol->readonly = 1;
 	}
 	if (!b->nentries)
 		b->first_fit = fit;

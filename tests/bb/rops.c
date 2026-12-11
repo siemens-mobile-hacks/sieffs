@@ -310,8 +310,8 @@ static int adopt(runner_t *r, int node, const mhandle_t *w, int idx, const char 
 	return 0;
 }
 
-/* A writer's read or truncate, or a write away from the pending piece of a file opened empty,
- * writes the file's header (not documented: T14 and T9 pin it). */
+/* A writer's pieces are on the flash as it completes them (W1), and its truncate writes the
+ * header: the model takes what another handle sees, which must be the writer's bytes. */
 static int sync_committed(runner_t *r, int node, int idx) {
 	mnode_t *n = &r->m.n[node];
 	const mhandle_t *w = n->writer >= 0 ? &r->m.h[n->writer] : NULL;
@@ -651,6 +651,7 @@ static int exec(runner_t *r, const op_t *op, int idx) {
 						memset(h->priv + h->pos, 0, len);
 				}
 				h->pos += len;
+				return sync_committed(r, h->node, idx);
 			}
 			return 0;
 		}
@@ -1121,12 +1122,19 @@ static int fault_trial(runner_t *r, const op_t *op, int idx, long dp, long de, l
 	ff_arm(&r->e.ff, kinds[which], at, rng_next(&r->rng));
 	rc = drive(r, op);
 	ff_disarm(&r->e.ff);
+	if (bb_env_int("BB_TRACE", 0) >= 2)
+		fprintf(stderr, "  fault: %s -> %s\n", ctx, bb_err(rc));
 	r->st.faults++;
 	r->faulted = 1;
 	r->e.fsck_cut = 1;
 	r->e.fsck_incomplete_ok = 1;
-	if (rc < 0)
+	if (rc < 0) {
 		r->st.fault_errors++;
+		/* Records a refused call had written, or had still to delete, stay until the next
+		 * mount, as after NOSPC (doc/differences.md). */
+		if (kinds[which] != FF_READ_FAIL)
+			r->e.fsck_orphans_ok = 1;
+	}
 	if (r->e.ff.sim.failed)
 		return fail(r, "%s: flash rules broken: %s", ctx, r->e.ff.sim.why);
 	/* The live volume and the flash say the same. */

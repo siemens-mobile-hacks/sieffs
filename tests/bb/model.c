@@ -319,7 +319,13 @@ int model_allowed(const model_t *before, const model_t *after, const view_t *obs
 			}
 			continue;
 		}
-		if (identical) {
+		/* A writer whose bytes the model lost track of may have put them there: the bytes are
+		 * checked one by one below. */
+		int nt, pt;
+		const char *lt;
+		int tainted = !model_lookup(before, p, &nt, &pt, &lt, 1) && nt >= 0 && before->n[nt].writer >= 0 &&
+		              before->h[before->n[nt].writer].tainted;
+		if (identical && !tainted) {
 			const vnode_t *a = c.v[0];
 			if (a->is_dir != o->is_dir || a->size != o->size || (!a->is_dir && memcmp(a->data, o->data, a->size))) {
 				snprintf(why, n, "%s changed (untouched by the call): size %u, expected %u", p, o->size, a->size);
