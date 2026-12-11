@@ -44,6 +44,10 @@ extern "C" {
 #define SIEFFS_ERR_TOOBIG    (-11)  /* a record larger than the driver can move */
 #define SIEFFS_ERR_OVERFLOW  (-12) /* the caller's memory is too small */
 #define SIEFFS_ERR_RANGE     (-13) /* seek or write outside what a file can be */
+#define SIEFFS_ERR_BUSY      (-14) /* the file is open for writing already, or SIEFFS_WRITERS files are */
+
+/* Files open for writing at once, as many as the firmware's record 4 lists (J1). */
+#define SIEFFS_WRITERS 25
 
 /* The volume's block layout. */
 typedef enum {
@@ -79,7 +83,7 @@ typedef struct sieffs_block {
 	uint32_t dead_bytes;  /* what the deleted ones do */
 	uint32_t erase_count; /* the block header's counter */
 	uint16_t nentries;    /* entries the FIT holds, valid or not */
-	uint8_t valid;        /* of which valid */
+	uint16_t valid;       /* of which valid */
 	uint8_t flags;        /* SIEFFS_BF_* */
 	uint8_t end_pad;      /* SGOLD2: the byte data_end has past the last record's data (odd size) */
 } sieffs_block_t;
@@ -98,7 +102,8 @@ typedef struct sieffs_config {
 	 */
 	uint32_t chunk_size;
 	/* The record index: n entries of 8 bytes in two arrays, n a power of two. A volume with more
-	 * valid records than 3n/4 does not mount (SIEFFS_ERR_OVERFLOW). */
+	 * valid records than 3n/4 does not mount (SIEFFS_ERR_OVERFLOW); a record that would take the
+	 * volume past them is refused (SIEFFS_ERR_NOSPC). */
 	struct { uint32_t *keys; uint32_t *vals; uint32_t n; } index;
 	/* The blocks' states: flash->nblocks entries. */
 	sieffs_block_t *blocks;
@@ -126,6 +131,8 @@ typedef struct sieffs_config {
 #define SIEFFS_BF_SPARE    4 /* the block has no valid record: left empty for a reclaim */
 #define SIEFFS_BF_FORMAT   8 /* the block is erased or its format was cut: formatted at the mount */
 
+struct sieffs_file;
+
 typedef struct sieffs_volume {
 	const sieffs_flash_t *flash;
 	sieffs_config_t cfg;
@@ -151,6 +158,11 @@ typedef struct sieffs_volume {
 	uint32_t repairs;   /* what the mount found to repair of what a cut of power left (W2, W4) */
 	uint32_t mended;    /* entries and records a cut left in an operation, found by the mount */
 	uint8_t *scratch;
+	/* The handles open for writing: a file has one at most. */
+	struct sieffs_file *writers[SIEFFS_WRITERS];
+	/* Names are looked up by the headers' names too, not by their entries' hashes alone: the
+	 * mount did not mend what a cut rename leaves (obj_check), or a rename failed. */
+	uint8_t by_name;
 } sieffs_volume_t;
 
 typedef struct sieffs_stat {
@@ -168,11 +180,14 @@ typedef struct sieffs_dirent {
 } sieffs_dirent_t;
 
 /*
- * An open file: the caller allocates it, with a piece buffer when it is written to. What is
- * written is on the flash in whole pieces (W3): the piece being filled waits in the buffer
- * until it is complete, the write goes on elsewhere, the file is read, truncated, flushed or
- * closed; and the header is written by sieffs_flush(), not after every write. Until then the
- * header on the flash is the file's as it was opened: another handle, and stat(), see that one.
+ * An open file: the caller allocates it, with a piece buffer when it is written to, and does not
+ * move it until it is closed. What is written is on the flash in whole pieces (W3): the piece
+ * being filled waits in the buffer until it is complete, the write goes on elsewhere, the file
+ * is read, truncated, flushed or closed; and the header is written by sieffs_flush(), not after
+ * every write. Until then the header on the flash is the file's as it was opened: another
+ * handle, and stat(), see that one. A file created by a writing open is written as the firmware
+ * writes one, its data, then its header, then its entry, at its first flush or close: until then
+ * no path leads to it, and its name is taken.
  */
 typedef struct sieffs_file {
 	sieffs_volume_t *vol;
@@ -200,6 +215,12 @@ typedef struct sieffs_file {
 	uint32_t walk_piece;   /* a piece of the chain and its part, where the last read or write found
 	                        * them: the next one walks on from there (0: none) */
 	uint32_t walk_part;
+	uint32_t pend_old;     /* the file's size before the bytes waiting: what the piece held past
+	                        * it is not the file's */
+	uint8_t unlisted;      /* created, its header and entry not written yet: */
+	uint32_t parent;       /* its directory */
+	uint16_t name_len;     /* and its name, UTF-16 */
+	uint16_t name[SIEFFS_NAME_MAX];
 } sieffs_file_t;
 
 /* A directory being read: the caller allocates it. */

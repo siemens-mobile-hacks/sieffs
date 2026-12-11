@@ -269,8 +269,9 @@ or directory, a **part** (the 12-byte record that chains a file's or a directory
   hash word's low half (the hash; the high half is `FFFF`) written 0, then the id: the entry is
   `00000000 FFFF0000`. The firmware's free-slot search (`FFS_FindFreeDirectoryEntrySlot`) takes
   the first entry of id `FFFFFFFF` along the directory's chain; else, finding one of id 0, it
-  rewrites that directory record with every entry whose hash half is 0 made `FFFFFFFF 0000FFFF`
-  and takes the lowest of them, or slot 0 when there is none. An entry of id 0 under a live hash
+  rewrites that directory record with every entry whose hash half is 0 made erased (its id
+  `FFFFFFFF`, its hash half `FFFF`: all 8 bytes `FF`) and takes the lowest of them, or slot 0
+  when there is none. An entry of id 0 under a live hash
   is not freed, and a new entry then goes over slot 0, which may be taken: an in-place write that
   would set bits, which stops the phone. The driver clears in the same two programs: before,
   it wrote the 8 bytes in one program, the id first, and a cut could leave the second kind.

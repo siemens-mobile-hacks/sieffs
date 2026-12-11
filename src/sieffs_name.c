@@ -62,7 +62,7 @@ int nm_from_utf8_n(const char *utf8, uint32_t len, sieffs_name_t *name) {
 		}
 		if (c < min)
 			return SIEFFS_ERR_INVAL;   /* overlong */
-		if (c >= 0xD800 && c < 0xE000)
+		if ((c >= 0xD800 && c < 0xE000) || c > 0x10FFFF)
 			return SIEFFS_ERR_INVAL;
 		if (c >= 0x10000) {
 			if (n + 2 > SIEFFS_NAME_MAX)
@@ -129,7 +129,8 @@ uint16_t nm_fold(uint16_t c) {
 	if (!low)
 		return c;
 	run = sieffs_case_folding[low - 1];
-	if (c > run[1] || (c - run[0]) % run[2])
+	/* The bounds are code units: the table keeps them in its signed type, beside the deltas. */
+	if (c > (uint16_t)run[1] || (c - (uint16_t)run[0]) % run[2])
 		return c;
 	return (uint16_t)(c + run[3]);
 }

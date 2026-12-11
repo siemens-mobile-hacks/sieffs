@@ -61,7 +61,9 @@ the stock firmware and node-sie-ffs read a volume the driver wrote.
 - **On SGOLD2 a record's data starts on a word.** The S75's firmware packs records byte after
   byte (a record of one byte at an odd offset in its dump); the driver starts each at an even
   offset, as the flash programs words, and loses a byte per record of odd size. Both read
-  either.
+  either. After a record the firmware left ending at an odd offset (54 of the S75's 222 `FFS_0`
+  blocks end so) the driver's next record starts a byte later, and an entry of a record at an
+  odd offset is patched in whole words, the byte beside it programmed as it is.
 - **The capacity and the free space are told as the firmware tells them** (F13): `sieffs_statvfs`
   gives what the stock firmware answers over OBEX, for the same volume to the byte (the EL71's
   dump: 17,573,880 and 6,435,064; the S75's: 27,085,295 and 8,747,819). That is less than the
@@ -111,7 +113,8 @@ the stock firmware and node-sie-ffs read a volume the driver wrote.
   is cleared; an entry of a header that is not there is cleared; and every record nothing leads
   to is deleted. The firmware leaves such records for ever: an EL71's dump of an old firmware
   holds three chains of a deleted file's pieces, 2.6 MiB, which the driver's mount frees. Nothing
-  is deleted when an entry leads to a record the driver does not read as a header, and nothing
+  is deleted when an entry leads to a record the driver does not read as a header, or when a
+  directory's entries or a file's chain on the way do not read to their end, and nothing
   is touched while the firmware's journal has an operation in progress, which the firmware's
   next boot completes. On the stock dumps' volumes it finds nothing; it writes nothing when it
   finds nothing, and costs a mount a walk of the tree (2.5 ms on a PC for the S75's `FFS_0`,
@@ -121,8 +124,9 @@ the stock firmware and node-sie-ffs read a volume the driver wrote.
   the destination entry (D1); its journal finishes the rename after a cut, or deletes the file.
   The driver, with no journal, writes the header, then the new entry, then clears the old one.
   A cut between the first two leaves the file with its new name
-  and only its old entry, whose hash is the old name's. The driver then finds the entry by the
-  header's name, so the file is openable under its new name. The stock firmware lists it under
+  and only its old entry, whose hash is the old name's. Until a mount mends it, the driver finds
+  the entry by the header's name, so the file is openable under its new name; once the mount has
+  mended every entry, names are found by their hash alone, as the firmware finds them. The stock firmware lists it under
   the new name but cannot open it, as it finds a file by its name's hash (the emulator, a cut after
   the rename's sixth operation): the flash is the same, the driver reads more of it. A cut
   between the last two leaves the old entry in place beside the new one; it is not listed and
@@ -132,9 +136,32 @@ the stock firmware and node-sie-ffs read a volume the driver wrote.
   header's size): the firmware grows a file only from a last record shorter than the size it
   grows to, and its boot's size check (op 1 of the journal) sums the records.
 - **What is refused.** A volume with a record that lies outside its block, an entry in a state
-  the firmware does not know, two blocks being reclaimed, or more valid records than the index
-  takes, mounts read only and is not repaired: the firmware's boot stops on the first three
-  (W5).
+  the firmware does not know, or two blocks being reclaimed mounts read only and is not
+  repaired: the firmware's boot stops on these (W5). A volume with more valid records than the
+  index takes does not mount (`SIEFFS_ERR_OVERFLOW`); the driver refuses a record of a new id
+  that would take its own index past that (`SIEFFS_ERR_NOSPC`), before writing anything.
+- **A new file is written as the firmware writes one, data, header, entry, at its first flush or
+  close.** The firmware writes a new file's header at its create and again with its size (W3: a
+  file of 153,616 bytes has its header written twice); the driver writes it once, so a small
+  file costs two records, not three. Until the flush no path leads to the file: `stat` does not
+  find it and `readdir` does not list it, its name is taken (another create of it is
+  `SIEFFS_ERR_BUSY`, `mkdir` `SIEFFS_ERR_EXIST`, `rmdir` of its directory
+  `SIEFFS_ERR_NOTEMPTY`), and a cut of power leaves no file, its records deleted by the next
+  mount.
+- **A file has one writer at a time; at most 25 files are open for writing**, as many as the
+  firmware's record 4 lists. Another writing open of a file, or a 26th, is `SIEFFS_ERR_BUSY`:
+  two writers' handles each keep their own size and chain, and the second to flush would cut
+  the first's data away. A handle open for writing stays where it is until it is closed.
+- **A directory's cleared entries are taken again as the firmware takes them** (D3): with no
+  erased entry left, the first record of entries with an entry of id 0 is written anew with its
+  cleared entries erased. Before, a directory grew a record of entries for every 32 creates for
+  ever, and a temporary directory used through enough creates and deletes ran the volume out
+  of ids.
+- **A program the flash refuses** leaves the slot it was in as the next mount will read it: the
+  driver takes the slot as used, so that nothing is programmed over it. A reclaim that fails
+  keeps its block out of use, and the next reclaim finishes it before any other: a second block
+  marked as being reclaimed stops the firmware (W5). A failure that leaves two valid records of
+  one id makes the volume read only until the next mount keeps one (W4).
 - **In FW89 without `--data-stock`**, the volume is not where the phones keep `FFS_0`
   (`A2840000` on the EL71), with their other two volumes beside it, but over FW89's whole data
   region from `A1800000`: one volume, in the phone's layout, named `FFS_0`. A phone that is to

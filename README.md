@@ -61,7 +61,11 @@ directories `opendir`, `readdir`, `closedir`; `statvfs`, `gc`. Paths are UTF-8 w
 separator and are stored as the firmware stores them, in UTF-16. `sieffs_write(file, NULL, n)`
 writes `n` zero bytes. What is written is on the flash in whole pieces: a piece the writes
 leave short of its end, and the file's header, go to the flash when the piece is complete, the
-file is flushed or closed (`doc/differences.md`, W3). The driver is not reentrant: one writer at a time per volume is the
+file is flushed or closed (`doc/differences.md`, W3). A new file is written at its first flush or
+close, data, header, entry: until then no path finds it. A file has one handle open for writing
+at a time, and 25 files at most are open for writing (`SIEFFS_ERR_BUSY`); a handle open for
+writing needs its piece buffer, and is not moved until it is closed. A write past a file's end
+fills what lies between with zeros. The driver is not reentrant: one caller at a time per volume is the
 caller's to see to.
 
 A flash port programs as its chip takes it. On the EL71 that is words at even addresses, and the

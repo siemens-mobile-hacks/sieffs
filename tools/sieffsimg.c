@@ -75,6 +75,11 @@ static int img_program(sieffs_flash_t *f, uint32_t off, const void *buf, uint32_
 	const uint8_t *b = buf;
 	if (cut_now())
 		return -1;
+	/* The flash programs words, as tests/nor_sim.c takes them. */
+	if ((off | len) & 1) {
+		fprintf(stderr, "sieffsimg: program of %u bytes at 0x%x is not made of words\n", len, off);
+		return -1;
+	}
 	off = at(f, off);
 	if (off + len > (uint32_t)im->size)
 		return -1;

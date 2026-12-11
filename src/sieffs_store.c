@@ -123,11 +123,11 @@ static int size_ok(const sieffs_volume_t *vol, uint32_t size) {
 /* Whether a record lies in its block as it must be to be read: its data in the data area, under
  * the slots its entry and inline bytes take (fit is the entry's offset). */
 static int entry_in_block(const sieffs_volume_t *vol, const entry_t *e, uint32_t fit) {
-	if (!size_ok(vol, e->size) || fit < st_fit_size(vol, e->size))
+	if (!size_ok(vol, e->size) || fit < st_fit_size(vol, e->size) || e->data > fit)
 		return 0;
 	if (!is_elka(vol))
-		return e->data >= 16 && e->data + e->size <= fit;
-	return e->data + data_size(vol, e->size) <= fit - st_fit_size(vol, e->size) + ELKA_UNIT;
+		return e->data >= 16 && e->size <= fit - e->data;
+	return data_size(vol, e->size) <= fit - st_fit_size(vol, e->size) + ELKA_UNIT - e->data;
 }
 
 /*
@@ -183,6 +183,8 @@ static void decode(const sieffs_volume_t *vol, uint32_t v, rec_loc_t *loc) {
 
 static int index_get(const sieffs_volume_t *vol, uint32_t id, rec_loc_t *loc) {
 	uint32_t nslots = vol->nslots, s = slot_of(id, nslots);
+	if (id == ID_NONE)
+		return 0;   /* the key of a free slot */
 	for (uint32_t i = 0; i < nslots; i++) {
 		uint32_t k = (s + i) & (nslots - 1);
 		WORK(1);
@@ -197,17 +199,19 @@ static int index_get(const sieffs_volume_t *vol, uint32_t id, rec_loc_t *loc) {
 }
 
 /* The mark of a record the mount's check reached from the root (obj_check): the top bits of the
- * index's value, which no place uses with at most 1024 blocks. */
-int st_mark(sieffs_volume_t *vol, uint32_t id) {
+ * index's value, which no place uses with at most 1024 blocks. REACHED, with the bits given;
+ * 1 when the record was not reached before. */
+int st_mark(sieffs_volume_t *vol, uint32_t id, uint32_t bits) {
 	uint32_t nslots = vol->nslots, s = slot_of(id, nslots);
+	if (id == ID_NONE)
+		return 0;
 	for (uint32_t i = 0; i < nslots; i++) {
 		uint32_t k = (s + i) & (nslots - 1);
 		WORK(1);
 		if (vol->keys[k] == id) {
-			if (vol->vals[k] & REACHED)
-				return 0;
-			vol->vals[k] |= REACHED;
-			return 1;
+			uint32_t was = vol->vals[k] & REACHED;
+			vol->vals[k] |= REACHED | bits;
+			return !was;
 		}
 		if (vol->keys[k] == ID_NONE)
 			return 0;
@@ -217,6 +221,8 @@ int st_mark(sieffs_volume_t *vol, uint32_t id) {
 
 int st_marked(const sieffs_volume_t *vol, uint32_t id) {
 	uint32_t nslots = vol->nslots, s = slot_of(id, nslots);
+	if (id == ID_NONE)
+		return 0;
 	for (uint32_t i = 0; i < nslots; i++) {
 		uint32_t k = (s + i) & (nslots - 1);
 		WORK(1);
@@ -437,10 +443,12 @@ static int scan_block(sieffs_volume_t *vol, uint32_t bi, int fix) {
 			break;
 		}
 		cost = st_cost(vol, e.size);
-		end = e.data + data_size(vol, e.size);
+		/* The next record starts on a word: the S75's firmware packs records byte after byte, and
+		 * one of its records may end at an odd offset, where the flash takes no program. */
+		end = is_elka(vol) ? e.data + data_size(vol, e.size) : (e.data + e.size + 1) & ~1u;
 		if (end <= off && end > b->data_end) {
 			b->data_end = end;
-			b->end_pad = (uint8_t)(end - e.data - (is_elka(vol) ? end - e.data : e.size));
+			b->end_pad = (uint8_t)(is_elka(vol) ? 0 : end - e.data - e.size);
 		}
 		b->nentries++;
 		b->first_fit = off;
@@ -672,11 +680,22 @@ static int format_block_as(sieffs_volume_t *vol, uint32_t bi, uint32_t count) {
 	r = block_erase(vol, bi);
 	if (!r)
 		r = header_write(vol, bi, count);
-	/* What the block held is gone, whatever the erase did: the index and the sums follow. */
-	for (uint32_t id = 0; id <= ID_MAX; id++) {
-		rec_loc_t loc;
-		if (index_get(vol, id, &loc) && loc.block == bi)
-			index_remove(vol, id);
+	/* What the block held is gone, whatever the erase did: the index and the sums follow. A
+	 * block a reclaim emptied holds nothing the index has; else one walk of the index finds its
+	 * records, a removal moving the next ones back into the slot looked at. */
+	if (lost) {
+		WORK(vol->nslots);
+		for (uint32_t k = 0; k < vol->nslots;) {
+			rec_loc_t loc;
+			if (vol->keys[k] != ID_NONE) {
+				decode(vol, vol->vals[k], &loc);
+				if (loc.block == bi) {
+					index_remove(vol, vol->keys[k]);
+					continue;
+				}
+			}
+			k++;
+		}
 	}
 	vol->total_bytes -= lost;
 	b->fit_next = fit_top(vol);
@@ -720,6 +739,13 @@ int st_gc(sieffs_volume_t *vol) {
 
 	if (vol->in_gc)
 		return SIEFFS_ERR_NOSPC;
+	/* A reclaim that failed is finished first: its block's header says it is being reclaimed,
+	 * and a second such block stops the firmware (W5). */
+	if (vol->resume != 0xFFFF) {
+		src = vol->resume;
+		vol->resume = 0xFFFF;
+		return reclaim(vol, src);
+	}
 	WORK(n);
 	/* The block with the most to gain; one with nothing live needs nothing moved, so it is
 	 * taken before any other of equal gain. */
@@ -763,10 +789,12 @@ static int reclaim(sieffs_volume_t *vol, uint32_t src) {
 	{
 		uint32_t base = block_off(vol, src), off = fit_top(vol);
 		while (!r && off >= b->data_end) {
-			uint32_t state = rd32(vol, base + off), id = rd32(vol, base + off + 4), size = rd32(vol, base + off + 8), step;
+			uint32_t state = state_round(rd32(vol, base + off)), id = rd32(vol, base + off + 4), size = rd32(vol, base + off + 8), step;
 			if (state == F_FREE)
 				break;
-			if (!size && state == F_DELETED) {
+			if (state == F_WRITING || (!size && state == F_DELETED)) {
+				/* An entry whose write stopped before its data, as a refused program leaves it:
+				 * one slot, as the mount takes it (W2). */
 				step = st_fit_size(vol, 0);   /* an entry the mount filled with zeros (W2) */
 			} else if (!size_ok(vol, size)) {
 				/* An entry with its state alone is the end; anything else is not read. */
@@ -792,10 +820,15 @@ static int reclaim(sieffs_volume_t *vol, uint32_t src) {
 		}
 	}
 	vol->spare = 0xFFFF;
+	vol->in_gc = 0;
 	if (!r)
 		r = st_format_block(vol, src, 1);
+	if (r && (b->flags & SIEFFS_BF_FORMATTED)) {
+		/* Not finished: the block stays out of use, and the next reclaim takes it up again. */
+		vol->resume = (uint16_t)src;
+		return r;
+	}
 	b->flags &= (uint8_t)~SIEFFS_BF_GC;
-	vol->in_gc = 0;
 	return r;
 }
 
@@ -805,15 +838,18 @@ static int reclaim(sieffs_volume_t *vol, uint32_t src) {
  * data; live, what its valid records take. A block of the volume not formatted yet is empty to
  * the firmware, which formats it.
  */
-static void fw_counts(const sieffs_volume_t *vol, uint32_t x, uint32_t bi, uint32_t size, uint32_t *free,
-                      uint32_t *live) {
+static int fw_counts(const sieffs_volume_t *vol, uint32_t x, uint32_t bi, uint32_t size, uint32_t *free,
+                     uint32_t *live) {
 	const sieffs_block_t *b = &vol->blocks[x];
 	uint32_t next, end;
 	WORK(1);
 	if (!(b->flags & SIEFFS_BF_FORMATTED)) {
+		/* Another volume's block in the run is not the firmware's to count. */
+		if (!(b->flags & SIEFFS_BF_FORMAT))
+			return 0;
 		*free = fit_top(vol) - (is_elka(vol) ? 0 : 16);
 		*live = 0;
-		return;
+		return 1;
 	}
 	next = b->nentries ? b->fit_next - unit(vol) : fit_top(vol);
 	end = b->data_end - b->end_pad;
@@ -825,6 +861,7 @@ static void fw_counts(const sieffs_volume_t *vol, uint32_t x, uint32_t bi, uint3
 		*live += st_cost(vol, size);
 	}
 	*free = next > end ? next - end : 0;
+	return 1;
 }
 
 /*
@@ -837,7 +874,8 @@ static void fw_counts(const sieffs_volume_t *vol, uint32_t x, uint32_t bi, uint3
 static int fw_room_kept(const sieffs_volume_t *vol, uint32_t bi, uint32_t size) {
 	uint32_t n = vol->flash->nblocks, best = n, best_free = 0, free, live, ties = 0;
 	for (uint32_t x = 0; x < n; x++) {
-		fw_counts(vol, x, bi, size, &free, &live);
+		if (!fw_counts(vol, x, bi, size, &free, &live))
+			continue;
 		if (best == n || free > best_free) {
 			best = x;
 			best_free = free;
@@ -848,9 +886,8 @@ static int fw_room_kept(const sieffs_volume_t *vol, uint32_t bi, uint32_t size) 
 	}
 	/* Of blocks with equal room the firmware takes the first in its own order. */
 	for (uint32_t x = 0; x < n; x++) {
-		if (x == best && !ties)
+		if ((x == best && !ties) || !fw_counts(vol, x, bi, size, &free, &live))
 			continue;
-		fw_counts(vol, x, bi, size, &free, &live);
 		if (live > best_free)
 			return 0;
 	}
@@ -1012,9 +1049,17 @@ int st_write_record(sieffs_volume_t *vol, uint32_t id, const void *data, uint32_
 		data = vol->scratch + SCRATCH_IN;
 	}
 	have_old = index_get(vol, id, &old);
-	/* A block's worth of room stays in hand for the reclaims (B2). */
-	if (!have_old && !vol->in_gc && vol->total_bytes + storage > vol->capacity_usable)
+	/* A new id needs a slot of the index: refused before anything is written, or the volume
+	 * would hold more records than the next mount can index. */
+	if (!have_old && vol->nrecords >= vol->nslots / 4 * 3)
 		return SIEFFS_ERR_NOSPC;
+	/* A block's worth of room stays in hand for the reclaims (B2); a record replaced by a larger
+	 * one takes the difference. */
+	if (!vol->in_gc) {
+		uint32_t before = have_old ? st_cost(vol, rd32(vol, block_off(vol, old.block) + old.fit + 8)) : 0;
+		if (storage > before && vol->total_bytes + (storage - before) > vol->capacity_usable)
+			return SIEFFS_ERR_NOSPC;
+	}
 	r = place(vol, len, &bi);
 	if (r)
 		return r;
@@ -1046,19 +1091,38 @@ int st_write_record(sieffs_volume_t *vol, uint32_t id, const void *data, uint32_
 	/* 5: C0: from here the record is the one that counts. */
 	if (!r)
 		r = st_program(vol, base + fit, (const uint8_t[]){0xC0, 0xFF, 0xFF, 0xFF}, 4);
-	if (r)
-		return r;
-	/* 6: the old record's entry. */
-	if (have_old) {
-		sieffs_block_t *ob = &vol->blocks[old.block];
-		uint32_t cost = st_cost(vol, old.size);
-		r = st_program(vol, block_off(vol, old.block) + old.fit, (const uint8_t[]){0x00, 0xFF, 0xFF, 0xFF}, 4);
-		if (r)
+	if (r) {
+		/* A program the flash refused: the slot is taken as the next mount will read it (W2),
+		 * so that nothing is written over it. */
+		uint8_t raw[16];
+		uint32_t state, erased = 1;
+		if (st_read(vol, base + fit, raw, 16)) {
+			vol->readonly = 1;
 			return r;
-		ob->valid--;
-		ob->valid_bytes -= cost;
-		ob->dead_bytes += cost;
-		vol->total_bytes -= cost;
+		}
+		for (uint32_t i = 0; i < 16; i++)
+			erased &= raw[i] == 0xFF;
+		if (erased)
+			return r;   /* nothing was written: the slot is free */
+		state = state_round(get32(raw));
+		if (state == F_WRITING || state == F_MID) {
+			uint32_t size = state == F_MID ? len : 0;
+			if (!b->nentries)
+				b->first_fit = fit;
+			b->fit_next = fit - st_fit_size(vol, size) + unit(vol);
+			if (size) {
+				b->end_pad = (uint8_t)(data_size(vol, len) - (is_elka(vol) ? data_size(vol, len) : len));
+				b->data_end += data_size(vol, len);
+			}
+			b->nentries++;
+			b->dead_bytes += st_cost(vol, size);
+			return r;
+		}
+		if (state != F_VALID) {
+			vol->readonly = 1;   /* a slot in no state a write leaves: nothing more until a mount */
+			return r;
+		}
+		r = SIEFFS_OK;   /* C0 is there: the record is complete */
 	}
 	if (!b->nentries)
 		b->first_fit = fit;
@@ -1072,6 +1136,23 @@ int st_write_record(sieffs_volume_t *vol, uint32_t id, const void *data, uint32_
 	vol->total_bytes += storage;
 	loc.block = bi;
 	loc.fit = fit;
+	/* 6: the old record's entry. */
+	if (have_old) {
+		sieffs_block_t *ob = &vol->blocks[old.block];
+		uint32_t cost = st_cost(vol, old.size);
+		r = st_program(vol, block_off(vol, old.block) + old.fit, (const uint8_t[]){0x00, 0xFF, 0xFF, 0xFF}, 4);
+		if (r) {
+			/* Two valid records of the id: the next mount keeps one (W4), and until then nothing
+			 * is written, as a reclaim would move the old one back over the new. */
+			vol->readonly = 1;
+			(void)index_put(vol, id, &loc);
+			return r;
+		}
+		ob->valid--;
+		ob->valid_bytes -= cost;
+		ob->dead_bytes += cost;
+		vol->total_bytes -= cost;
+	}
 	return index_put(vol, id, &loc);
 }
 
@@ -1090,6 +1171,31 @@ int st_delete_record(sieffs_volume_t *vol, const rec_loc_t *loc) {
 	b->valid_bytes -= cost;
 	b->dead_bytes += cost;
 	vol->total_bytes -= cost;
+	return SIEFFS_OK;
+}
+
+/* Programs bytes in place, widened to whole words with the bytes around them as they are: a
+ * record the S75's firmware wrote may start at an odd offset, and the flash takes words. */
+static int program_words(sieffs_volume_t *vol, uint32_t off, const uint8_t *bytes, uint32_t len) {
+	uint8_t w[34];
+	while (len) {
+		uint32_t start = off & ~1u, n = len < 32 ? len : 32, span = (off + n + 1 - start) & ~1u;
+		int r;
+		if (start == off && !(n & 1)) {
+			r = st_program(vol, off, bytes, n);
+		} else {
+			r = st_read(vol, start, w, span);
+			for (uint32_t i = 0; !r && i < n; i++)
+				w[off - start + i] = bytes[i];
+			if (!r)
+				r = st_program(vol, start, w, span);
+		}
+		if (r)
+			return r;
+		off += n;
+		bytes += n;
+		len -= n;
+	}
 	return SIEFFS_OK;
 }
 
@@ -1114,7 +1220,7 @@ int st_patch_record(sieffs_volume_t *vol, const rec_loc_t *loc, uint32_t off, co
 			return SIEFFS_ERR_IO;
 
 	if (!is_elka(vol) || off + len <= head) {
-		return len ? st_program(vol, base + loc->data + off, data, len) : SIEFFS_OK;
+		return program_words(vol, base + loc->data + off, data, len);
 	}
 	while (len) {
 		run_t run;
@@ -1123,7 +1229,7 @@ int st_patch_record(sieffs_volume_t *vol, const rec_loc_t *loc, uint32_t off, co
 		n = run.len - (o - run.off);
 		if (n > len)
 			n = len;
-		r = st_program(vol, base + run.addr + (o - run.off), bytes, n);
+		r = program_words(vol, base + run.addr + (o - run.off), bytes, n);
 		if (r)
 			return r;
 		bytes += n;
@@ -1139,10 +1245,13 @@ int st_patch_record(sieffs_volume_t *vol, const rec_loc_t *loc, uint32_t off, co
 int st_format_all(sieffs_volume_t *vol) {
 	int r = SIEFFS_OK;
 	vol->readonly = 0;
-	for (uint32_t bi = 0; bi < vol->flash->nblocks && !r; bi++)
-		r = st_format_block(vol, bi, 1);
+	vol->resume = 0xFFFF;
 	for (uint32_t i = 0; i < vol->nslots; i++)
 		vol->keys[i] = ID_NONE;
+	for (uint32_t bi = 0; bi < vol->flash->nblocks; bi++)
+		vol->blocks[bi].valid_bytes = 0;
+	for (uint32_t bi = 0; bi < vol->flash->nblocks && !r; bi++)
+		r = st_format_block(vol, bi, 1);
 	vol->nrecords = 0;
 	vol->nformatted = r ? 0 : (uint16_t)vol->flash->nblocks;
 	vol->total_bytes = 0;

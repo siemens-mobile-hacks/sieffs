@@ -94,6 +94,7 @@ int sieffs_mount(sieffs_volume_t *vol, const sieffs_flash_t *flash, const sieffs
 	vol->chunk_size = cfg->chunk_size;
 	vol->last_id = FIRST_ID;
 	vol->spare = 0xFFFF;
+	vol->by_name = 1;
 	for (uint32_t i = 0; i < vol->nslots; i++)
 		vol->keys[i] = ID_NONE;
 
@@ -172,11 +173,13 @@ int sieffs_formatted(const sieffs_volume_t *vol) {
  */
 int sieffs_format(sieffs_volume_t *vol) {
 	sieffs_hdr_t root;
-	uint8_t *b = vol->scratch;
+	uint8_t *b;
 	int r;
 	if (!vol || !vol->flash)
 		return SIEFFS_ERR_INVAL;
+	b = vol->scratch;
 	vol->readonly = 0;
+	vol->by_name = 0;
 	r = st_format_all(vol);
 	if (r)
 		return r;
@@ -224,10 +227,33 @@ int sieffs_format(sieffs_volume_t *vol) {
 
 /* ---------------------------------------------------------------- files */
 
+/* The handle's place in the volume's table of handles open for writing: a file has one at most. */
+static int writer_add(sieffs_volume_t *vol, sieffs_file_t *file, uint32_t id) {
+	int free_at = -1;
+	for (int i = 0; i < SIEFFS_WRITERS; i++) {
+		if (vol->writers[i] == file)
+			vol->writers[i] = NULL;   /* the handle opened again without a close */
+		if (!vol->writers[i])
+			free_at = free_at < 0 ? i : free_at;
+		else if (vol->writers[i]->id == id)
+			return SIEFFS_ERR_BUSY;
+	}
+	if (free_at < 0)
+		return SIEFFS_ERR_BUSY;
+	vol->writers[free_at] = file;
+	return SIEFFS_OK;
+}
+
+static void writer_remove(sieffs_file_t *file) {
+	for (int i = 0; file->vol && i < SIEFFS_WRITERS; i++)
+		if (file->vol->writers[i] == file)
+			file->vol->writers[i] = NULL;
+}
+
 int sieffs_open(sieffs_volume_t *vol, const char *path, int flags, uint8_t *piece, sieffs_file_t *file) {
 	path_t p;
 	sieffs_hdr_t hdr;
-	int r, found, writing;
+	int r, found, writing, unlisted = 0;
 	const int access = SIEFFS_O_RDONLY | SIEFFS_O_WRONLY | SIEFFS_O_RDWR;
 	if (!vol || !vol->flash || !file)
 		return SIEFFS_ERR_INVAL;
@@ -236,7 +262,7 @@ int sieffs_open(sieffs_volume_t *vol, const char *path, int flags, uint8_t *piec
 	writing = (flags & (SIEFFS_O_WRONLY | SIEFFS_O_RDWR)) != 0;
 	if (writing && (r = st_writable(vol)))
 		return r;
-	if (writing && (flags & (SIEFFS_O_CREAT | SIEFFS_O_TRUNC)) && !piece)
+	if (writing && !piece)
 		return SIEFFS_ERR_INVAL;
 	r = resolve(vol, path, &p);
 	if (r)
@@ -253,10 +279,28 @@ int sieffs_open(sieffs_volume_t *vol, const char *path, int flags, uint8_t *piec
 			return r;
 		if (!(flags & SIEFFS_O_CREAT))
 			return SIEFFS_ERR_NOENT;
-		r = create(vol, &p, 0, &hdr);
-		if (r)
-			return r;
+		if (writing) {
+			/* Written at the first flush or close: data, header, entry (sieffs_file_t). */
+			if (pending_name(vol, p.dir, &p.name))
+				return SIEFFS_ERR_BUSY;
+			r = name_free(vol, &p);
+			if (r)
+				return r;
+			hdr.id = obj_new_id(vol);
+			if (hdr.id == ID_NONE)
+				return SIEFFS_ERR_NOSPC;
+			hdr.size = 0;
+			hdr.next = ID_NONE;
+			hdr.attr = 0;
+			unlisted = 1;
+		} else {
+			r = create(vol, &p, 0, &hdr);
+			if (r)
+				return r;
+		}
 	}
+	if (writing && (r = writer_add(vol, file, hdr.id)))
+		return r;
 	file->vol = vol;
 	file->id = hdr.id;
 	file->size = hdr.size;
@@ -269,6 +313,11 @@ int sieffs_open(sieffs_volume_t *vol, const char *path, int flags, uint8_t *piec
 	file->dirty = 0;
 	file->pend_len = 0;
 	file->walk_piece = 0;
+	file->unlisted = (uint8_t)unlisted;
+	file->parent = p.dir;
+	file->name_len = p.name.len;
+	for (uint32_t i = 0; i < p.name.len; i++)
+		file->name[i] = p.name.units[i];
 	/* A file opened to be written from its start is truncated when its first piece is written,
 	 * or at its close when nothing is written to it (W3). */
 	file->trunc = (uint8_t)((flags & SIEFFS_O_TRUNC) && writing && hdr.size);
@@ -284,8 +333,10 @@ int sieffs_close(sieffs_file_t *file) {
 	int r = SIEFFS_OK;
 	if (!file || !file->open)
 		return SIEFFS_ERR_INVAL;
-	if (file->writing)
+	if (file->writing) {
 		r = obj_flush(file);
+		writer_remove(file);
+	}
 	file->open = 0;
 	return r;
 }
@@ -339,6 +390,9 @@ int sieffs_rmdir(sieffs_volume_t *vol, const char *path) {
 		return SIEFFS_ERR_INVAL;
 	if (!dir_empty(vol, &hdr))
 		return SIEFFS_ERR_NOTEMPTY;
+	for (uint32_t i = 0; i < SIEFFS_WRITERS; i++)
+		if (vol->writers[i] && vol->writers[i]->unlisted && vol->writers[i]->parent == hdr.id)
+			return SIEFFS_ERR_NOTEMPTY;
 	return remove_object(vol, &p, &hdr);
 }
 
@@ -390,6 +444,8 @@ int sieffs_rename(sieffs_volume_t *vol, const char *from, const char *to) {
 			return r;
 	} else if (r != SIEFFS_ERR_NOENT) {
 		return r;
+	} else if (pending_name(vol, pt.dir, &pt.name)) {
+		return SIEFFS_ERR_EXIST;
 	}
 	/* 1: the header as a new record, with the new name and directory. The firmware clears the
 	 * source entry first (D1), which its journal makes safe; without one, a cut there would
@@ -398,13 +454,17 @@ int sieffs_rename(sieffs_volume_t *vol, const char *from, const char *to) {
 	hdr.name = pt.name;
 	if ((r = obj_hdr_write(vol, &hdr)))
 		return r;
-	/* 2: the entry in the destination. */
-	if ((r = obj_hdr_read(vol, pt.dir, &dir)))
-		return r;
-	if ((r = dir_add(vol, &dir, hdr.id, &pt.name)))
-		return r;
-	/* 3: the entry in the source, where it was: the header has its new name by now. */
-	return remove_entry(vol, data_id, slot);
+	/* 2: the entry in the destination; 3: the entry in the source, where it was: the header has
+	 * its new name by now. Stopped between them, the file is found by its header's name until
+	 * a mount mends its entries. */
+	r = obj_hdr_read(vol, pt.dir, &dir);
+	if (!r)
+		r = dir_add(vol, &dir, hdr.id, &pt.name);
+	if (!r)
+		r = remove_entry(vol, data_id, slot);
+	if (r)
+		vol->by_name = 1;
+	return r;
 }
 
 int sieffs_stat(sieffs_volume_t *vol, const char *path, sieffs_stat_t *st) {
@@ -483,22 +543,38 @@ int sieffs_opendir(sieffs_volume_t *vol, const char *path, sieffs_dir_t *dir) {
 	return SIEFFS_OK;
 }
 
+/* The entries one by one, each read by itself: an entry costs a read, not its record's. */
 int sieffs_readdir(sieffs_dir_t *dir, sieffs_dirent_t *entry) {
-	dir_it_t it;
-	uint32_t data_id, slot;
 	sieffs_hdr_t hdr;
+	rec_loc_t loc;
+	uint32_t located = ID_NONE;
 	if (!dir || !dir->open || !entry)
 		return SIEFFS_ERR_INVAL;
-	it.vol = dir->vol;
-	if (dir_load(&it, dir->data_id))
-		return SIEFFS_ERR_IO;
-	it.next_part = dir->next_part;
-	it.entry = dir->entry;
-	while (dir_next(&it, &data_id, &slot)) {
-		dir->data_id = it.data_id;
-		dir->next_part = it.next_part;
-		dir->entry = it.entry;
-		if (!entry_taken(&it, slot) || obj_hdr_read(dir->vol, get32(it.rec + slot * ENTRY_SIZE), &hdr))
+	for (uint32_t records = 0;;) {
+		uint8_t e[ENTRY_SIZE];
+		uint32_t id;
+		if (dir->entry >= DIR_ENTRIES) {
+			uint8_t part[PART_SIZE];
+			if (dir->next_part == ID_NONE)
+				return 0;
+			if (dir->next_part > ID_MAX || ++records > 0x10000 || st_locate(dir->vol, dir->next_part, &loc) ||
+			    loc.size != PART_SIZE || st_read_record(dir->vol, &loc, 0, part, PART_SIZE) ||
+			    get32(part) != dir->next_part)
+				return SIEFFS_ERR_IO;
+			dir->data_id = dir->next_part + 1;
+			dir->next_part = get32(part + 8);
+			dir->entry = 0;
+		}
+		if (located != dir->data_id) {
+			if (st_locate(dir->vol, dir->data_id, &loc) || loc.size != DIR_RECORD)
+				return SIEFFS_ERR_IO;
+			located = dir->data_id;
+		}
+		if (st_read_record(dir->vol, &loc, dir->entry * ENTRY_SIZE, e, ENTRY_SIZE))
+			return SIEFFS_ERR_IO;
+		dir->entry++;
+		id = get32(e);
+		if (id > ID_MAX || id < FIRST_ID || obj_hdr_read(dir->vol, id, &hdr))
 			continue;
 		nm_to_utf8(hdr.name.units, hdr.name.len, entry->name, sizeof(entry->name));
 		entry->size = hdr.size;
@@ -506,7 +582,6 @@ int sieffs_readdir(sieffs_dir_t *dir, sieffs_dirent_t *entry) {
 		entry->is_dir = is_dir(&hdr);
 		return 1;
 	}
-	return 0;
 }
 
 int sieffs_closedir(sieffs_dir_t *dir) {

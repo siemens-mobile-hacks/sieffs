@@ -96,6 +96,8 @@ typedef struct dir_it {
 	uint32_t data_id;   /* the record whose entries are in rec */
 	uint32_t next_part; /* the part after it, ID_NONE at the chain's end */
 	uint32_t entry;     /* the next entry of rec */
+	uint32_t records;   /* read so far: a chain that loops ends */
+	int err;            /* the chain ended in a record that could not be read */
 } dir_it_t;
 
 /* The last name of a path, and the directory it is in. */
@@ -123,7 +125,7 @@ int st_format_block(sieffs_volume_t *vol, uint32_t block, int count_up);
 int st_format_all(sieffs_volume_t *vol);
 int st_gc(sieffs_volume_t *vol);
 int st_writable(const sieffs_volume_t *vol);
-int st_mark(sieffs_volume_t *vol, uint32_t id);
+int st_mark(sieffs_volume_t *vol, uint32_t id, uint32_t bits);
 int st_marked(const sieffs_volume_t *vol, uint32_t id);
 void st_unmark_all(sieffs_volume_t *vol);
 int obj_check(sieffs_volume_t *vol, int fix);
@@ -159,6 +161,8 @@ int remove_entry(sieffs_volume_t *vol, uint32_t data_id, uint32_t slot);
 int resolve(sieffs_volume_t *vol, const char *path, path_t *p);
 int lookup(sieffs_volume_t *vol, const path_t *p, sieffs_hdr_t *hdr, uint32_t *data_id, uint32_t *slot);
 int create(sieffs_volume_t *vol, const path_t *p, uint16_t attr, sieffs_hdr_t *hdr);
+int name_free(sieffs_volume_t *vol, const path_t *p);
+int pending_name(const sieffs_volume_t *vol, uint32_t dir, const sieffs_name_t *name);
 int remove_object(sieffs_volume_t *vol, const path_t *p, const sieffs_hdr_t *hdr);
 /* sieffs_flush() */
 int obj_flush(sieffs_file_t *file);
