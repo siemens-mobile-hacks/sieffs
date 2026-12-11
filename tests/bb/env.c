@@ -185,7 +185,9 @@ int env_remount_check(env_t *e, const char *ctx) {
 		bad = 1;
 		goto out;
 	}
-	if (env_writes_since(e, m) || e->ram->vol.repairs || e->ram->vol.mended || e->ram->vol.readonly) {
+	/* With orphans allowed (a refused write left them), the mount may mend them. */
+	if ((env_writes_since(e, m) && !e->fsck_orphans_ok) || e->ram->vol.repairs || (e->ram->vol.mended && !e->fsck_orphans_ok) ||
+	    e->ram->vol.readonly) {
 		bb_fail(__FILE__, __LINE__, "%s: a mount after a clean unmount wrote %ld ops, repairs %u mended %u readonly %d", ctx,
 		        env_writes_since(e, m), e->ram->vol.repairs, e->ram->vol.mended, e->ram->vol.readonly);
 		bad = 1;
