@@ -83,7 +83,12 @@ static void partial_program(ff_t *ff, uint32_t off, uint32_t len, const uint8_t 
 	rng_seed(&r, ff->fault_seed);
 	if (off > ff->sim.size || len > ff->sim.size - off)
 		return;
-	if (rng_chance(&r, 60)) {
+	/* BB_TORN=1: a prefix of the bytes only; 2: a subset of the bits only; else either. */
+	int mode = bb_env_int("BB_TORN", 0);
+	int prefix = rng_chance(&r, 60);
+	if (mode)
+		prefix = mode == 1;
+	if (prefix) {
 		uint32_t n = len ? rng_below(&r, len) : 0;
 		if (rng_chance(&r, 50))
 			n &= ~1u;
@@ -186,7 +191,9 @@ static int ff_program(sieffs_flash_t *f, uint32_t off, const void *buf, uint32_t
 		}
 	}
 	uint8_t old[512];
-	int scan = len <= sizeof(old) && off <= ff->sim.size && len <= ff->sim.size - off;
+	/* A directory entry is cleared in programs of at most 8 bytes (D3); a longer program clearing a
+	 * word is something else (an entry a mount zeroes, W2). */
+	int scan = len <= 8 && off <= ff->sim.size && len <= ff->sim.size - off;
 	if (scan)
 		memcpy(old, ff->sim.data + off, len);
 	if (ff->sim.flash.program(&ff->sim.flash, off, buf, len))

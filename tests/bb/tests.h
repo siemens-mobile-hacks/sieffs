@@ -9,6 +9,7 @@ void t_smoke(void);
 void t1_random(void);
 void t2_cuts(void);
 void t3_faults(void);
+void t3_fixed(void);
 void t4_mount_reads(void);
 void t5_idempotence(void);
 void t6_metamorphic(void);

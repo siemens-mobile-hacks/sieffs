@@ -102,6 +102,8 @@ fsck_opts_t env_fsck_opts(const env_t *e) {
 	o.id_limit = e->c.id_limit;
 	o.cut = e->fsck_cut;
 	o.orphans_ok = e->fsck_orphans_ok;
+	o.torn_ok = e->fsck_torn_ok;
+	o.incomplete_ok = e->fsck_incomplete_ok;
 	return o;
 }
 
@@ -241,7 +243,7 @@ int env_image_problem(env_t *e, char *why, size_t n, view_t *fsck_view) {
 				fprintf(stderr, "    fsck: %s\n", rep.msg[i]);
 		return 1;
 	}
-	if (env_fw(e, &clean, fw, sizeof(fw)) || !clean) {
+	if (env_fw(e, &clean, fw, sizeof(fw)) || (!clean && !e->fsck_incomplete_ok)) {
 		snprintf(why, n, "fw_model: %s", fw);
 		return 1;
 	}

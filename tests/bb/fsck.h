@@ -23,6 +23,12 @@ typedef struct fsck_opts {
 	int cut;
 	/* Records nothing leads to are counted, not errors (after a refused close: T9 asserts it). */
 	int orphans_ok;
+	/* What a torn in-place program leaves and the mount keeps (a directory entry or a part link
+	 * half written, the records past it): counted in torn_left, not errors (BB_ALLOW_KNOWN). */
+	int torn_ok;
+	/* An entry a refused program left at FFFFFFFC or FFFFFFF0, which stays until the next mount
+	 * (differences.md): counted in incomplete. */
+	int incomplete_ok;
 } fsck_opts_t;
 
 typedef struct fsck_report {
@@ -33,7 +39,7 @@ typedef struct fsck_report {
 	uint32_t stale_entries;      /* entries left by a rename cut, not listed (differences.md) */
 	uint32_t dir_records_max;    /* records of entries of the largest directory */
 	uint32_t dir_live_max;       /* and its live entries */
-	uint32_t orphans;
+	uint32_t orphans, torn_left, incomplete;
 	uint32_t max_id;
 	uint32_t erase_min, erase_max; /* the headers' counters */
 } fsck_report_t;

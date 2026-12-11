@@ -48,6 +48,13 @@ static void err(ctx_t *c, const char *fmt, ...) {
 	c->r->errors++;
 }
 
+static int torn_left(ctx_t *c) {
+	if (!c->o->torn_ok)
+		return 0;
+	c->r->torn_left++;
+	return 1;
+}
+
 static uint32_t round_state(uint32_t v) {
 	uint32_t cl = ~v, h = 0;
 	int level;
@@ -117,7 +124,11 @@ static void scan_block(ctx_t *c, uint32_t bi) {
 			break;
 		}
 		if (!c->o->raw && raw != 0xFFFFFFC0u && raw != 0xFFFFFF00u) {
-			err(c, "block %u: FIT entry at 0x%x in state %08x", bi, off, raw);
+			int incomplete = st == 0xFFFFFFFCu || st == 0xFFFFFFF0u;
+			if (incomplete && c->o->incomplete_ok)
+				c->r->incomplete++;
+			else
+				err(c, "block %u: FIT entry at 0x%x in state %08x", bi, off, raw);
 		}
 		if (size > (c->elka ? 0x1000u : 0xFFFFu)) {
 			if (st != 0xFFFFFFFCu)
@@ -148,6 +159,8 @@ static void scan_block(ctx_t *c, uint32_t bi) {
 				else if (offset + ((head + 1023) & ~1023u) > data_end)
 					data_end = offset + ((head + 1023) & ~1023u);
 			}
+		} else if (st == 0xFFFFFF00u && size == 0 && offset == 0) {
+			/* An entry a cut left at FFFFFFFC, zeroed and deleted by a mount (W2). */
 		} else {
 			if (offset < 16 || offset + size > off) {
 				err(c, "block %u: record of the entry at 0x%x outside its block's data (0x%x+%u)", bi, off, offset, size);
@@ -231,7 +244,8 @@ static void walk_file(ctx_t *c, uint32_t hid, const uint8_t *h, const char *path
 			break;
 		}
 		if (next >= MAXID || next & 1) {
-			err(c, "%s: part id 0x%x", path, next);
+			if (!torn_left(c))
+				err(c, "%s: part id 0x%x", path, next);
 			break;
 		}
 		if (get(c, next, part, &rs)) {
@@ -309,14 +323,16 @@ static void walk_tree(ctx_t *c, view_t *view) {
 						continue;
 					}
 					if (id == 0xFFFFFFFFu || h == 0xFFFF) {
-						err(c, "%s/: entry %u.%d [%08x %08x] half free", cur.path, did, e, id, hw);
+						if (!torn_left(c))
+							err(c, "%s/: entry %u.%d [%08x %08x] half free", cur.path, did, e, id, hw);
 						continue;
 					}
 					uint8_t eh[4096];
 					uint32_t ehs;
 					if (id >= MAXID || get(c, id, eh, &ehs)) {
 						if (!c->o->raw)
-							err(c, "%s/: entry of id 0x%x leads to no record", cur.path, id);
+							if (!torn_left(c))
+								err(c, "%s/: entry of id 0x%x leads to no record", cur.path, id);
 						continue;
 					}
 					if (ehs < 28 || g32(eh) != id || g32(eh + 4) != 0xFFFFFFFFu || 28u + 2u * g16(eh + 26) != ehs) {
@@ -480,7 +496,8 @@ int fsck_image(const uint8_t *img, const fsck_opts_t *o, fsck_report_t *rep, vie
 		if (c.recs[id].valid && !c.reached[id]) {
 			rep->orphans++;
 			if (!o->raw && !o->orphans_ok)
-				err(&c, "record 0x%x (%u bytes) is not reachable from the root", id, c.recs[id].size);
+				if (!torn_left(&c))
+					err(&c, "record 0x%x (%u bytes) is not reachable from the root", id, c.recs[id].size);
 		}
 	if (view)
 		view_sort(view);

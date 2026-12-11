@@ -16,6 +16,7 @@ static const struct {
 	{"t1", t1_random, 0},
 	{"t2", t2_cuts, 0},
 	{"t3", t3_faults, 0},
+	{"t3f", t3_fixed, 0},
 	{"t4", t4_mount_reads, 0},
 	{"t5", t5_idempotence, 0},
 	{"t13", t13_handles, 0},

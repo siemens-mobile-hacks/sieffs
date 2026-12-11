@@ -72,7 +72,7 @@ void bb_fail(const char *file, int line, const char *fmt, ...) {
 	bb_test_fails++;
 	if (printed_for != bb_test)
 		printed = 0, printed_for = bb_test;
-	if (bb_mute || ++printed > 20)
+	if (!bb_env_int("BB_ALL_FAILS", 0) && (bb_mute || ++printed > 20))
 		return;
 	fprintf(stderr, "FAIL [%s seed=%llu] %s:%d: ", bb_test, (unsigned long long)bb_cur_seed, file, line);
 	va_start(ap, fmt);

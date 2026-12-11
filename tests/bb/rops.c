@@ -424,6 +424,7 @@ static int do_remount(runner_t *r, int idx) {
 		            V(r)->repairs, V(r)->mended, V(r)->readonly);
 	r->faulted = 0;
 	r->e.fsck_orphans_ok = 0;
+	r->e.fsck_incomplete_ok = 0;
 	if (check_quiet(r, ctx))
 		return 1;
 	if (view_diff(&r->v2, &r->v1, why, sizeof(why)))
@@ -1112,7 +1113,8 @@ static int fault_trial(runner_t *r, const op_t *op, int idx, long dp, long de, l
 		return 0;
 	int which = (int)rng_below(&r->rng, (uint32_t)nk);
 	long at = (long)rng_below(&r->rng, (uint32_t)counts[which]);
-	snprintf(ctx, sizeof(ctx), "op %d %s with fault %d at its op %ld", idx, opname(op->kind), kinds[which], at);
+	static const char *const kname[] = {"none", "PROG_FAIL", "PROG_PARTIAL", "ERASE_FAIL", "ERASE_PARTIAL", "READ_FAIL"};
+	snprintf(ctx, sizeof(ctx), "op %d %s with %s at its flash op %ld", idx, opname(op->kind), kname[kinds[which]], at);
 	model_copy(&r->after, &r->m);
 	model_copy(&r->m, &r->before);
 	env_restore(&r->e, 0);
@@ -1122,6 +1124,7 @@ static int fault_trial(runner_t *r, const op_t *op, int idx, long dp, long de, l
 	r->st.faults++;
 	r->faulted = 1;
 	r->e.fsck_cut = 1;
+	r->e.fsck_incomplete_ok = 1;
 	if (rc < 0)
 		r->st.fault_errors++;
 	if (r->e.ff.sim.failed)
@@ -1184,10 +1187,19 @@ static int fault_trial(runner_t *r, const op_t *op, int idx, long dp, long de, l
 				h->priv = malloc(ah->psize ? ah->psize : 1);
 				memcpy(h->priv, ah->priv, ah->psize);
 				h->psize = ah->psize;
-				h->pos = ah->pos;
 				for (int g = h->ngens; g < ah->ngens; g++)
 					model_add_gen(h, ah->gens[g]);
 			}
+		}
+		if (h->open && op->kind != OP_CLOSE) {
+			/* Where a failed call leaves the position is not documented: between where it was and
+			 * where the call meant to leave it; the model takes it. */
+			uint32_t lo = h->pos < r->after.h[s].pos ? h->pos : r->after.h[s].pos;
+			uint32_t hi = h->pos < r->after.h[s].pos ? r->after.h[s].pos : h->pos;
+			int p = sieffs_seek(&r->e.ram->files[s], 0, SIEFFS_SEEK_CUR);
+			if (p < 0 || (uint32_t)p < lo || (uint32_t)p > hi)
+				return fail(r, "%s: after the failure the position is %s (%d), not between %u and %u", ctx, bb_err(p), p, lo, hi);
+			h->pos = (uint32_t)p;
 		}
 		if (op->kind == OP_CLOSE && h->open) {
 			/* The close failed: the handle must still close, or say it is closed. */
@@ -1273,11 +1285,12 @@ static int run_one(runner_t *r, const op_t *op_in, int idx) {
 		if (fault_trial(r, op, idx, dp, de, dr))
 			return 1;
 	}
-	/* T17: the firmware would boot on the image as this call left it, and change nothing. */
+	/* T17: the firmware would boot on the image as this call left it, and change nothing; after a
+	 * refused program it may have to mend the slot the program was in (differences.md). */
 	{
 		char why[400];
 		int clean;
-		if (env_fw(&r->e, &clean, why, sizeof(why)) || !clean)
+		if (env_fw(&r->e, &clean, why, sizeof(why)) || (!clean && !r->faulted))
 			return fail(r, "%s: fw_model on the image the call left: %s", ctx, why);
 	}
 	if (r->c->check_every && idx % r->c->check_every == r->c->check_every - 1) {
@@ -1302,6 +1315,8 @@ int rops_run(const rcfg_t *c, const op_t *ops, int n, char *why, size_t wn, int 
 	env_init(&r->e, &c->ec);
 	env_init(&r->sh, &c->ec);
 	r->sh.fsck_cut = 1;
+	/* The torn leftovers T2 reports, let through on request to look past them. */
+	r->e.fsck_torn_ok = r->sh.fsck_torn_ok = bb_env_int("BB_ALLOW_KNOWN", 0);
 	model_init(&r->m);
 	model_init(&r->before);
 	model_init(&r->after);

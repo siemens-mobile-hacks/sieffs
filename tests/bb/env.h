@@ -45,6 +45,8 @@ typedef struct env {
 	ff_snap_t flash_snap[2];
 	int fsck_cut;            /* the image went through a cut: fsck_opts_t.cut */
 	int fsck_orphans_ok;     /* fsck_opts_t.orphans_ok */
+	int fsck_torn_ok;        /* fsck_opts_t.torn_ok */
+	int fsck_incomplete_ok;  /* fsck_opts_t.incomplete_ok */
 } env_t;
 
 void env_init(env_t *e, const env_cfg_t *c);
