@@ -165,6 +165,8 @@ typedef struct sieffs_volume {
 	uint16_t fresh_count; /* the erase counter of a block formatted at the mount */
 	uint32_t repairs;   /* what the mount found to repair of what a cut of power left (W2, W4) */
 	uint32_t mended;    /* entries and records a cut left in an operation, found by the mount */
+	uint32_t read_errors; /* reads the flash failed; one in a mount leaves the volume read only */
+	uint32_t gen;         /* the mount's: a handle opened before a format or unmount is closed */
 	uint8_t *scratch;
 	/* The handles open for writing: a file has one at most. */
 	struct sieffs_file *writers[SIEFFS_WRITERS];
@@ -191,11 +193,12 @@ typedef struct sieffs_dirent {
  * An open file: the caller allocates it, with a piece buffer when it is written to, and does not
  * move it until it is closed. What is written is on the flash in whole pieces (W3): the piece
  * being filled waits in the buffer until it is complete, the write goes on elsewhere, the file
- * is read, truncated, flushed or closed; and the header is written by sieffs_flush(), not after
- * every write. Until then the header on the flash is the file's as it was opened: another
- * handle, and stat(), see that one. A file created by a writing open is written as the firmware
- * writes one, its data, then its header, then its entry, at its first flush or close: until then
- * no path leads to it, and its name is taken.
+ * is truncated, flushed or closed (the writer's reads take it from the buffer); and the header
+ * is written by sieffs_flush() and sieffs_truncate(), not after every write. Until then the
+ * header on the flash is the file's as it was opened: another handle, and stat(), see that one.
+ * A file created by a writing open is written as the firmware writes one, its data, then its
+ * header, then its entry, at its first flush, truncate or close: until then no path leads to
+ * it, and its name is taken.
  */
 typedef struct sieffs_file {
 	sieffs_volume_t *vol;
@@ -229,6 +232,7 @@ typedef struct sieffs_file {
 	uint32_t parent;       /* its directory */
 	uint16_t name_len;     /* and its name, UTF-16 */
 	uint16_t name[SIEFFS_NAME_MAX];
+	uint32_t gen;          /* the volume's when it was opened */
 } sieffs_file_t;
 
 /* A directory being read: the caller allocates it. */
@@ -239,6 +243,7 @@ typedef struct sieffs_dir {
 	uint32_t next_part; /* the part after it */
 	uint32_t entry;     /* the next entry of the record */
 	uint8_t open;
+	uint32_t gen;       /* the volume's when it was opened */
 } sieffs_dir_t;
 
 /* The scratch a configuration needs, and the piece buffer an open writing file needs: two
@@ -296,6 +301,7 @@ int sieffs_rmdir(sieffs_volume_t *vol, const char *path);
 int sieffs_rename(sieffs_volume_t *vol, const char *from, const char *to);
 int sieffs_stat(sieffs_volume_t *vol, const char *path, sieffs_stat_t *st);
 int sieffs_set_time(sieffs_volume_t *vol, const char *path, uint32_t fat_time);
+/* Sets the attributes but the directory bit, which stays what the object is. */
 int sieffs_set_attr(sieffs_volume_t *vol, const char *path, uint16_t attributes);
 
 int sieffs_opendir(sieffs_volume_t *vol, const char *path, sieffs_dir_t *dir);

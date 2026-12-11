@@ -21,7 +21,10 @@ typedef struct entry {
 
 int st_read(const sieffs_volume_t *vol, uint32_t off, void *buf, uint32_t len) {
 	sieffs_flash_t *f = (sieffs_flash_t *)vol->flash;
-	return f->read(f, off, buf, len) ? SIEFFS_ERR_IO : SIEFFS_OK;
+	if (!f->read(f, off, buf, len))
+		return SIEFFS_OK;
+	((sieffs_volume_t *)vol)->read_errors++;
+	return SIEFFS_ERR_IO;
 }
 
 int st_program(sieffs_volume_t *vol, uint32_t off, const void *buf, uint32_t len) {
@@ -1144,7 +1147,15 @@ int st_write_record(sieffs_volume_t *vol, uint32_t id, const void *data, uint32_
 				return SIEFFS_ERR_IO;
 			before = st_cost(vol, old.size);
 		}
-		if (storage > before && vol->total_bytes + (storage - before) > vol->capacity_usable)
+		uint32_t limit = vol->capacity_usable;
+		/* A file's data keeps clear of room for two headers and four parts, which only those
+		 * take: the header and links that complete a write always find room, so a write the
+		 * space refuses is refused before its data, not between its data and its header. */
+		if (id & 1) {
+			uint32_t reserve = 2 * st_cost(vol, HDR_SIZE + 2 * SIEFFS_NAME_MAX) + 4 * st_cost(vol, PART_SIZE);
+			limit = limit > reserve ? limit - reserve : 0;
+		}
+		if (storage > before && vol->total_bytes + (storage - before) > limit)
 			return SIEFFS_ERR_NOSPC;
 	}
 	r = place(vol, len, &bi);

@@ -219,6 +219,11 @@ static int ff_erase(sieffs_flash_t *f, uint32_t block) {
 	ff->ops++;
 	ff->erases++;
 	record(ff, 'e', block, 0, NULL);
+	if (fire && ff->sticky)
+		ff->sticky_lo = block;
+	/* A sticky erase fault: the block never erases again. */
+	if (!fire && ff->sticky && ff->fired && (ff->kind == FF_ERASE_FAIL || ff->kind == FF_ERASE_PARTIAL) && block == ff->sticky_lo)
+		fire = 1;
 	if (fire) {
 		ff->fired = 1;
 		switch (ff->kind) {

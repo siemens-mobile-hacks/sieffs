@@ -54,7 +54,8 @@ struct ff {
 	long seen;
 	ff_pred_t pred;
 	void *pred_ctx;
-	int sticky;            /* READ_FAIL: every read overlapping [sticky_lo, sticky_hi) fails */
+	int sticky;            /* READ_FAIL: every read overlapping [sticky_lo, sticky_hi) fails;
+	                        * ERASE_*: block sticky_lo fails every erase */
 	uint32_t sticky_lo, sticky_hi;
 	uint64_t fault_seed;
 	int fired;

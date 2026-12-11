@@ -355,9 +355,14 @@ static void t14_header_rule(hctx_t *t, int layout) {
 	CHECK(!sieffs_stat(V(t), "/f", &st) && st.size == 300, "%s: after the writer's read, stat shows %u, not the size it was opened with (sieffs.h)",
 	      t->ctx, st.size);
 	sieffs_close(F(t, 0));
+	/* A truncate writes the header (sieffs.h): a new file is listed from then on, not before. */
 	CHECK(!OPEN(t, 0, "/new", SIEFFS_O_RDWR | SIEFFS_O_CREAT), "%s: open", t->ctx);
+	sieffs_write(F(t, 0), t->b, 6);
+	sieffs_seek(F(t, 0), 0, SIEFFS_SEEK_SET);
+	sieffs_read(F(t, 0), buf, 2);
+	CHECK(sieffs_stat(V(t), "/new", &st) == SIEFFS_ERR_NOENT, "%s: a new file is listed after its writer's read, before its first flush", t->ctx);
 	sieffs_truncate(F(t, 0), 10);
-	CHECK(sieffs_stat(V(t), "/new", &st) == SIEFFS_ERR_NOENT, "%s: a new file is listed after its writer's truncate, before its first flush", t->ctx);
+	CHECK(!sieffs_stat(V(t), "/new", &st) && st.size == 10, "%s: a new file is not listed as 10 bytes after its writer's truncate", t->ctx);
 	sieffs_close(F(t, 0));
 	end(t);
 }

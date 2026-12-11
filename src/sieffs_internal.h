@@ -64,6 +64,12 @@ extern unsigned long sieffs_work;
 #define SCRATCH_IN      (2u * REC_MAX)   /* the bytes a write was given, while a reclaim uses the rest */
 #define SCRATCH_SIZE    (3u * REC_MAX + 64u)
 
+/* Whether a handle opened at generation gen is of the volume as it is mounted now: a format or an
+ * unmount since closes it. */
+static inline int handle_live(const sieffs_volume_t *vol, uint32_t gen) {
+	return vol && vol->flash && vol->gen == gen;
+}
+
 /* Where a record is. */
 typedef struct rec_loc {
 	uint32_t block;

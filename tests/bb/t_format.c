@@ -68,16 +68,23 @@ static void format_cuts(int layout) {
 			after(&e, ctx);
 		}
 	}
-	for (int kind = FF_ERASE_FAIL; kind <= FF_ERASE_PARTIAL; kind++) {
-		for (long k = 0; k < (long)c.nblocks; k++) {
-			env_restore(&e, 0);
-			ff_arm(&e.ff, (ff_kind_t)kind, k, (uint64_t)k);
-			int rc = sieffs_format(&e.ram->vol);
-			ff_disarm(&e.ff);
-			snprintf(ctx, sizeof(ctx), "T23 %s format, erase %ld %s", bb_layout_name(layout), k, kind == FF_ERASE_FAIL ? "refused" : "partial");
-			CHECK(rc < 0, "%s: format returned %s", ctx, bb_err(rc));
-			env_unmount(&e);
-			after(&e, ctx);
+	/* A fault once may be tried again (differences.md): the format then succeeds, and after()
+	 * checks what it left; a block that never erases fails it. */
+	for (int sticky = 0; sticky < 2; sticky++) {
+		for (int kind = FF_ERASE_FAIL; kind <= FF_ERASE_PARTIAL; kind++) {
+			for (long k = 0; k < (long)c.nblocks; k++) {
+				env_restore(&e, 0);
+				ff_arm(&e.ff, (ff_kind_t)kind, k, (uint64_t)k);
+				e.ff.sticky = sticky;
+				int rc = sieffs_format(&e.ram->vol);
+				ff_disarm(&e.ff);
+				snprintf(ctx, sizeof(ctx), "T23 %s format, erase %ld %s%s", bb_layout_name(layout), k, kind == FF_ERASE_FAIL ? "refused" : "partial",
+				         sticky ? " for good" : " once");
+				if (sticky)
+					CHECK(rc < 0, "%s: format returned %s", ctx, bb_err(rc));
+				env_unmount(&e);
+				after(&e, ctx);
+			}
 		}
 	}
 	env_free(&e);

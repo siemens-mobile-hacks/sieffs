@@ -57,8 +57,10 @@ static int check_config(const sieffs_config_t *cfg, const sieffs_flash_t *flash)
 		return SIEFFS_ERR_INVAL;
 	while (cfg->name && cfg->name[name_len])
 		name_len++;
-	if (!cfg->name || !name_len || name_len > 8 || !cfg->blocks || !cfg->scratch || cfg->scratch_size < SCRATCH_SIZE)
+	if (!cfg->name || !name_len || name_len > 8 || !cfg->blocks || !cfg->scratch)
 		return SIEFFS_ERR_INVAL;
+	if (cfg->scratch_size < SCRATCH_SIZE)
+		return SIEFFS_ERR_OVERFLOW;
 	if (!cfg->index.keys || !cfg->index.vals || cfg->index.n < 2 || !power_of_two(cfg->index.n))
 		return SIEFFS_ERR_INVAL;
 	if (!power_of_two(cfg->chunk_size) || cfg->chunk_size < 256 || cfg->chunk_size > 4096)
@@ -66,6 +68,15 @@ static int check_config(const sieffs_config_t *cfg, const sieffs_flash_t *flash)
 	if (cfg->id_limit && (cfg->id_limit < FIRST_ID + 2 || cfg->id_limit > ID_MAX + 1))
 		return SIEFFS_ERR_INVAL;
 	return SIEFFS_OK;
+}
+
+/* Mounts and formats count here, so that a handle of an earlier one is told from the volume's. */
+static uint32_t generation;
+
+static void new_generation(sieffs_volume_t *vol) {
+	if (!++generation)
+		generation = 1;
+	vol->gen = generation;
 }
 
 int sieffs_mount(sieffs_volume_t *vol, const sieffs_flash_t *flash, const sieffs_config_t *cfg) {
@@ -95,6 +106,8 @@ int sieffs_mount(sieffs_volume_t *vol, const sieffs_flash_t *flash, const sieffs
 	vol->last_id = FIRST_ID;
 	vol->spare = 0xFFFF;
 	vol->by_name = 1;
+	vol->read_errors = 0;
+	new_generation(vol);
 	for (uint32_t i = 0; i < vol->nslots; i++)
 		vol->keys[i] = ID_NONE;
 
@@ -140,6 +153,9 @@ int sieffs_mount(sieffs_volume_t *vol, const sieffs_flash_t *flash, const sieffs
 		if (vol->keys[k] != ID_NONE && vol->keys[k] > vol->last_id && vol->keys[k] <= ID_MAX)
 			vol->last_id = vol->keys[k] & ~1u;
 	vol->readonly = (uint8_t)(damaged || cfg->readonly);
+	/* A read that failed may have hidden what a repair needs: nothing more is written. */
+	if (vol->read_errors)
+		vol->readonly = 1;
 	if (!vol->readonly) {
 		r = st_repair_blocks(vol);
 		if (r)
@@ -153,13 +169,28 @@ int sieffs_mount(sieffs_volume_t *vol, const sieffs_flash_t *flash, const sieffs
 			return r;
 		vol->mended = (uint32_t)r;
 	}
+	if (vol->read_errors)
+		vol->readonly = 1;
 	return SIEFFS_OK;
 }
 
+/* The files open for writing are flushed; every handle of the volume is closed from then on. */
 int sieffs_unmount(sieffs_volume_t *vol) {
-	if (vol)
-		vol->flash = NULL;
-	return SIEFFS_OK;
+	int r = SIEFFS_OK;
+	if (!vol)
+		return SIEFFS_OK;
+	for (int i = 0; i < SIEFFS_WRITERS; i++) {
+		if (!vol->writers[i])
+			continue;
+		if (vol->flash && !vol->readonly) {
+			int rf = obj_flush(vol->writers[i]);
+			r = r ? r : rf;
+		}
+		vol->writers[i] = NULL;
+	}
+	vol->gen = 0;
+	vol->flash = NULL;
+	return r;
 }
 
 int sieffs_formatted(const sieffs_volume_t *vol) {
@@ -177,9 +208,15 @@ int sieffs_format(sieffs_volume_t *vol) {
 	int r;
 	if (!vol || !vol->flash)
 		return SIEFFS_ERR_INVAL;
+	if (vol->cfg.readonly)
+		return SIEFFS_ERR_ROFS;
 	b = vol->scratch;
 	vol->readonly = 0;
 	vol->by_name = 0;
+	/* The handles open go with what they were open on. */
+	for (int i = 0; i < SIEFFS_WRITERS; i++)
+		vol->writers[i] = NULL;
+	new_generation(vol);
 	r = st_format_all(vol);
 	if (r)
 		return r;
@@ -217,12 +254,14 @@ int sieffs_format(sieffs_volume_t *vol) {
 	root.attr = ATTR_DIR | 0x8000u;  /* the firmware's root: a directory with bit 15 */
 	root.name.len = 1;
 	root.name.units[0] = '\\';
-	r = obj_hdr_write(vol, &root);
-	if (r)
-		return r;
+	/* Its record of entries, then its header: a mount takes a volume whose root header is there
+	 * for formatted, so a cut leaves a whole one or none. */
 	for (uint32_t i = 0; i < DIR_RECORD; i++)
 		b[i] = 0xFF;
-	return st_write_record(vol, ROOT_ID + 1, b, DIR_RECORD);
+	r = st_write_record(vol, ROOT_ID + 1, b, DIR_RECORD);
+	if (r)
+		return r;
+	return obj_hdr_write(vol, &root);
 }
 
 /* ---------------------------------------------------------------- files */
@@ -310,6 +349,7 @@ int sieffs_open(sieffs_volume_t *vol, const char *path, int flags, uint8_t *piec
 	file->writing = (uint8_t)writing;
 	file->piece = piece;
 	file->open = 1;
+	file->gen = vol->gen;
 	file->dirty = 0;
 	file->pend_len = 0;
 	file->walk_piece = 0;
@@ -331,8 +371,12 @@ int sieffs_open(sieffs_volume_t *vol, const char *path, int flags, uint8_t *piec
 
 int sieffs_close(sieffs_file_t *file) {
 	int r = SIEFFS_OK;
-	if (!file || !file->open)
+	if (!file || file->open != 1)
 		return SIEFFS_ERR_INVAL;
+	if (!handle_live(file->vol, file->gen)) {
+		file->open = 0;
+		return SIEFFS_ERR_INVAL;
+	}
 	if (file->writing) {
 		r = obj_flush(file);
 		writer_remove(file);
@@ -342,7 +386,7 @@ int sieffs_close(sieffs_file_t *file) {
 }
 
 int sieffs_flush(sieffs_file_t *file) {
-	if (!file || !file->open)
+	if (!file || file->open != 1 || !handle_live(file->vol, file->gen))
 		return SIEFFS_ERR_INVAL;
 	return file->writing ? obj_flush(file) : SIEFFS_OK;
 }
@@ -499,8 +543,10 @@ static int change_header(sieffs_volume_t *vol, const char *path, uint32_t time, 
 		return r;
 	if ((r = resolve(vol, path, &p)) || (r = lookup(vol, &p, &hdr, NULL, NULL)))
 		return r;
+	/* Whether it is a directory, and the root's mark, are what the header is, not attributes to set:
+	 * a directory made a file leaves its entries to the next mount to delete. */
 	if (what)
-		hdr.attr = attr;
+		hdr.attr = (uint16_t)((attr & ~(ATTR_DIR | 0x8000u)) | (hdr.attr & (ATTR_DIR | 0x8000u)));
 	else
 		hdr.time = time;
 	return obj_hdr_write(vol, &hdr);
@@ -540,6 +586,7 @@ int sieffs_opendir(sieffs_volume_t *vol, const char *path, sieffs_dir_t *dir) {
 	dir->next_part = it.next_part;
 	dir->entry = it.entry;
 	dir->open = 1;
+	dir->gen = vol->gen;
 	return SIEFFS_OK;
 }
 
@@ -548,7 +595,7 @@ int sieffs_readdir(sieffs_dir_t *dir, sieffs_dirent_t *entry) {
 	sieffs_hdr_t hdr;
 	rec_loc_t loc;
 	uint32_t located = ID_NONE;
-	if (!dir || !dir->open || !entry)
+	if (!dir || dir->open != 1 || !entry || !handle_live(dir->vol, dir->gen))
 		return SIEFFS_ERR_INVAL;
 	for (uint32_t records = 0;;) {
 		uint8_t e[ENTRY_SIZE];
@@ -586,7 +633,7 @@ int sieffs_readdir(sieffs_dir_t *dir, sieffs_dirent_t *entry) {
 }
 
 int sieffs_closedir(sieffs_dir_t *dir) {
-	if (!dir || !dir->open)
+	if (!dir || dir->open != 1)
 		return SIEFFS_ERR_INVAL;
 	dir->open = 0;
 	return SIEFFS_OK;
