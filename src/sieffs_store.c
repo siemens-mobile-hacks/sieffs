@@ -332,6 +332,7 @@ static uint32_t state_round(uint32_t v) {
 
 static int format_block_as(sieffs_volume_t *vol, uint32_t bi, uint32_t count);
 static int reclaim(sieffs_volume_t *vol, uint32_t src);
+static void level(sieffs_volume_t *vol);
 
 /* Reads a block's header: its name, its erase counter and its state. */
 static int header_read(const sieffs_volume_t *vol, uint32_t block, uint8_t name[8], uint32_t *count, uint32_t *state) {
@@ -761,7 +762,40 @@ int st_gc(sieffs_volume_t *vol) {
 	}
 	if (src == n || !vol->blocks[src].dead_bytes)
 		return SIEFFS_ERR_NOSPC;
-	return reclaim(vol, src);
+	{
+		int r = reclaim(vol, src);
+		if (!r)
+			level(vol);
+		return r;
+	}
+}
+
+/*
+ * Static wear levelling: when the least erased block holding records lags the most erased block
+ * by more than the spread, its records move to the empty block, worn by the reclaims, and it takes
+ * the writes from then on. Run after a reclaim, so a volume left alone is not erased. Counters
+ * further apart than half their range have wrapped, and are left so.
+ */
+static void level(sieffs_volume_t *vol) {
+	uint32_t n = vol->flash->nblocks, spread = vol->cfg.wear_spread ? vol->cfg.wear_spread : SIEFFS_WEAR_SPREAD;
+	uint32_t cold = n, hi = 0, empty = 0;
+	if (spread == 0xFFFF)
+		return;
+	WORK(n);
+	for (uint32_t bi = 0; bi < n; bi++) {
+		const sieffs_block_t *b = &vol->blocks[bi];
+		if (!(b->flags & SIEFFS_BF_FORMATTED) || (b->flags & SIEFFS_BF_GC))
+			continue;
+		hi = b->erase_count > hi ? b->erase_count : hi;
+		if (!b->nentries)
+			empty++;
+		else if (cold == n || b->erase_count < vol->blocks[cold].erase_count)
+			cold = bi;
+	}
+	if (cold == n || !empty || hi - vol->blocks[cold].erase_count <= spread || hi - vol->blocks[cold].erase_count > 0x8000)
+		return;
+	/* A failure leaves the block to the next reclaim, as any reclaim's does. */
+	(void)reclaim(vol, cold);
 }
 
 /* Moves a block's valid records to the others and erases it (B3). */
@@ -775,7 +809,8 @@ static int reclaim(sieffs_volume_t *vol, uint32_t src) {
 	vol->spare = 0xFFFF;
 	WORK(n);
 	for (uint32_t bi = 0; bi < n; bi++)
-		if (bi != src && (vol->blocks[bi].flags & SIEFFS_BF_FORMATTED) && !vol->blocks[bi].nentries)
+		if (bi != src && (vol->blocks[bi].flags & SIEFFS_BF_FORMATTED) && !vol->blocks[bi].nentries &&
+		    (vol->spare == 0xFFFF || vol->blocks[bi].erase_count > vol->blocks[vol->spare].erase_count))
 			vol->spare = (uint16_t)bi;
 
 	/* The block's header says it is being reclaimed: F0 becomes C0 (B3), unless a reclaim a cut
@@ -896,7 +931,7 @@ static int fw_room_kept(const sieffs_volume_t *vol, uint32_t bi, uint32_t size) 
 
 /*
  * The block a record of the size goes to: the fullest one that fits it, so that the emptier
- * ones stay empty (B1). The one empty block of a volume is not taken while another block has
+ * ones stay empty, the least erased of equals (B1). The one empty block of a volume is not taken while another block has
  * dead records to reclaim: it is where a reclaim puts what it moves (B2), and the records of a
  * reclaim go there. When no block fits, blocks are reclaimed until one does.
  */
@@ -944,7 +979,8 @@ static int place(sieffs_volume_t *vol, uint32_t size, uint32_t *block) {
 				if (checked && !fw_room_kept(vol, bi, size))
 					continue;
 				free = b->fit_next - b->data_end;
-				if (best == n || free < best_free) {
+				if (best == n || free < best_free ||
+				    (free == best_free && b->erase_count < vol->blocks[best].erase_count)) {
 					best = bi;
 					best_free = free;
 				}

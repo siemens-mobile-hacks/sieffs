@@ -41,7 +41,16 @@ the stock firmware and node-sie-ffs read a volume the driver wrote.
   takes out of its block into it. Without this, a volume that is full to the last slot
   everywhere, as a used disk of the stock firmware's is, took no more writes: nothing could be
   moved out of a block to reclaim it. The spare is whichever block is empty, not a block the
-  headers name.
+  headers name; of two, a reclaim moves records into the more erased, and a write takes the less
+  erased of equally free blocks (as the firmware's list sorts its empty blocks by the counter, B1).
+- **Static wear levelling.** The firmware levels only by choosing blocks: blocks of files that are
+  never rewritten are never erased, and the others take every erase. After a reclaim, the driver
+  moves the records of the least erased block holding any into the empty block when its erase
+  counter lags the highest by more than `cfg.wear_spread` (64 by default; 0xFFFF turns it off),
+  and that block takes writes from then on. It is a reclaim like any other (B3, B4), so a cut of
+  power in it is finished at the mount by either the driver or the firmware. In the tests (8
+  blocks, a third of the volume cold, a spread of 8) every counter ends within 4 of the highest,
+  for 4 % more erases; without it the cold blocks stay at 0 while the others reach 56.
 - **A block always has room for another's live records, more surely than the firmware asks**
   (W6). The firmware's mount stops (`0x97`, at every boot) unless its block with the most free
   room can take the live records of the block it would reclaim next. A write goes only to a block

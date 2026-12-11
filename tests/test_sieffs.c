@@ -2813,6 +2813,134 @@ static int t_foreign(void) {
 	return 0;
 }
 
+#define WEAR_COLD 40
+#define WEAR_REWRITES 4000
+
+/* A cut of power at every operation of a write that reclaims a block and then moves a cold one. */
+static int wear_cuts(nor_sim_t *sim, const sieffs_config_t *cfg) {
+	static nor_sim_t base;
+	char path[32];
+	long total = 0;
+	int i;
+	sim_init(&base, sim->block_size, sim->nblocks, sim->flags);
+	for (i = 0; i < 2000 && total == 0; i++) {
+		long erases = sim->erases;
+		sim_copy(&base, sim);
+		sim->ops = 0;
+		put("/hot", NULL, 1600 + (uint32_t)i % 7);
+		if (sim->erases - erases >= 2)
+			total = sim->ops;
+	}
+	checks++;
+	if (!total) {
+		failures++;
+		printf("FAIL %s: no write moved a cold block\n", group);
+		sim_free(&base);
+		return -1;
+	}
+	i--;
+	sim->silent = 1;
+	for (long j = 0; j < total; j++) {
+		uint32_t hot_new = 1600 + (uint32_t)i % 7, hot_old = i ? 1600 + (uint32_t)(i - 1) % 7 : 1500 + (WEAR_REWRITES - 1) % 7;
+		sim_copy(sim, &base);
+		OK(sieffs_mount(&vol, &sim->flash, cfg));
+		sim->ops = 0;
+		sim_cut(sim, j);
+		quiet = 1;
+		put("/hot", NULL, hot_new);
+		quiet = 0;
+		sim_cut(sim, -1);
+		FIRMWARE_TAKES(sim, cfg, 0);
+		OK(sieffs_mount(&vol, &sim->flash, cfg));
+		EQ(vol.readonly, 0);
+		for (int c = 0; c < WEAR_COLD; c++) {
+			snprintf(path, sizeof(path), "/cold%02d", c);
+			EQ(verify(path, 2000), 1);
+		}
+		{
+			/* Opened with O_TRUNC: a cut may leave it empty. */
+			sieffs_stat_t st;
+			OK(sieffs_stat(&vol, "/hot", &st));
+			EQ(st.size == 0 || st.size == hot_new || st.size == hot_old, 1);
+			EQ(!st.size || verify("/hot", st.size), 1);
+		}
+		FIRMWARE_TAKES(sim, cfg, 1);
+	}
+	sim->silent = 0;
+	sim_free(&base);
+	return 0;
+}
+
+/* One hot file rewritten over cold ones, with the spread given; the blocks' counters after. */
+static int wear_run(uint16_t spread, uint32_t *lo, uint32_t *hi, long *erases) {
+	sieffs_config_t cfg;
+	static nor_sim_t sim;
+	static sieffs_block_t small[8];
+	char path[32];
+	cfg_of(&cfg, (sieffs_layout_t)layout_under_test, CHUNK);
+	cfg.blocks = small;
+	cfg.wear_spread = spread;
+	sim_init(&sim, 0x8000, 8, RULES);
+	OK(sieffs_mount(&vol, &sim.flash, &cfg));
+	OK(sieffs_format(&vol));
+	for (int i = 0; i < WEAR_COLD; i++) {
+		snprintf(path, sizeof(path), "/cold%02d", i);
+		put(path, NULL, 2000);
+	}
+	for (int i = 0; i < WEAR_REWRITES; i++)
+		put("/hot", NULL, 1500 + (uint32_t)i % 7);
+	*lo = 0xFFFF;
+	*hi = 0;
+	for (uint32_t bi = 0; bi < 8; bi++) {
+		uint32_t c = vol.blocks[bi].erase_count;
+		*lo = c < *lo ? c : *lo;
+		*hi = c > *hi ? c : *hi;
+	}
+	*erases = sim.erases;
+	for (int i = 0; i < WEAR_COLD; i++) {
+		snprintf(path, sizeof(path), "/cold%02d", i);
+		EQ(verify(path, 2000), 1);
+	}
+	EQ(verify("/hot", 1500 + (WEAR_REWRITES - 1) % 7), 1);
+	OK(sieffs_mount(&vol, &sim.flash, &cfg));
+	EQ(vol.mended, 0);
+	FIRMWARE_TAKES(&sim, &cfg, 1);
+	if (spread != 0xFFFF && wear_cuts(&sim, &cfg))
+		return -1;
+	sim_free(&sim);
+	return 0;
+}
+
+/* Static wear levelling: blocks of cold files are erased as often as the others, give or take the
+ * spread, at a small cost in erases. */
+static int t_wear(void) {
+	uint32_t lo, hi, off_lo, off_hi;
+	long erases, off_erases;
+	group = "wear";
+	if (wear_run(0xFFFF, &off_lo, &off_hi, &off_erases))
+		return -1;
+	if (wear_run(8, &lo, &hi, &erases))
+		return -1;
+	printf("   off: counters %u..%u, %ld erases; spread 8: %u..%u, %ld erases\n", off_lo, off_hi, off_erases, lo, hi,
+	       erases);
+	checks++;
+	if (off_hi - off_lo <= 8 * 2) {
+		failures++;
+		printf("FAIL %s: the workload does not need levelling\n", group);
+	}
+	checks++;
+	if (hi - lo > 8 + 1) {
+		failures++;
+		printf("FAIL %s: counters %u..%u, spread 8\n", group, lo, hi);
+	}
+	checks++;
+	if (erases * 4 > off_erases * 5) {
+		failures++;
+		printf("FAIL %s: %ld erases, %ld without levelling\n", group, erases, off_erases);
+	}
+	return 0;
+}
+
 typedef int (*test_fn)(void);
 static const struct { const char *name; test_fn fn; } tests[] = {
 	{"empty", t_empty}, {"files", t_files}, {"dirs", t_dirs}, {"many", t_many},
@@ -2820,6 +2948,7 @@ static const struct { const char *name; test_fn fn; } tests[] = {
 	{"mount", t_mount}, {"order", t_order}, {"fill", t_fill}, {"index", t_index}, {"ids", t_ids}, {"shrink", t_shrink}, {"check", t_check},
 	{"trunc", t_trunc}, {"ixfull", t_ixfull}, {"checkio", t_checkio}, {"fold", t_fold}, {"odd", t_odd}, {"pfail", t_pfail},
 	{"gap", t_gap}, {"reuse", t_reuse}, {"writers", t_writers}, {"corrupt", t_corrupt}, {"foreign", t_foreign},
+	{"wear", t_wear},
 };
 
 

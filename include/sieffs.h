@@ -124,7 +124,15 @@ typedef struct sieffs_config {
 	 * 0 for the driver's own limit, 0xFFFF ids, on a volume no firmware reads.
 	 */
 	uint32_t id_limit;
+	/*
+	 * Static wear levelling: when a reclaim runs and the least erased block holding records lags
+	 * the most erased one by more than this, its records are moved to the empty block and it
+	 * joins the blocks being rewritten. 0: SIEFFS_WEAR_SPREAD; 0xFFFF: never.
+	 */
+	uint16_t wear_spread;
 } sieffs_config_t;
+
+#define SIEFFS_WEAR_SPREAD 64
 
 #define SIEFFS_BF_FORMATTED 1 /* the block's header names this volume (F1) */
 #define SIEFFS_BF_GC       2 /* the block is being reclaimed: nothing is placed in it */
