@@ -117,6 +117,10 @@ int env_fw(env_t *e, int *clean, char *why, size_t n) {
 	return fw_res.fatal ? -1 : 0;
 }
 
+const fw_result_t *env_fw_last(void) {
+	return &fw_res;
+}
+
 int env_check_image(env_t *e, const char *ctx, view_t *fsck_view) {
 	fsck_opts_t o = env_fsck_opts(e);
 	fsck_report_t rep;

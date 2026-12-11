@@ -72,6 +72,8 @@ int env_image_problem(env_t *e, char *why, size_t n, view_t *fsck_view);
 /* fw_model over the current image: 0 when the firmware would boot (no W5 stop); *clean says
  * whether its boot would change nothing. */
 int env_fw(env_t *e, int *clean, char *why, size_t n);
+/* The result of the last env_fw. */
+const fw_result_t *env_fw_last(void);
 
 /* Unmounts, mounts again: checks the second mount writes nothing and repairs nothing, the view
  * is the same; leaves the volume mounted. Returns 0 when all held. */
