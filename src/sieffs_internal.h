@@ -29,6 +29,15 @@
 #define EXPANDED  0x40000000u  /* and what it leads to marked */
 #define MAX_BLOCKS 1024u
 
+/* The tests' count of the driver's work that reads no flash: blocks looked at to place or reclaim
+ * a record, slots of the index probed (tests/test_sieffs.c, "perf"). Nothing in other builds. */
+#ifdef SIEFFS_COUNT_WORK
+extern unsigned long sieffs_work;
+#define WORK(n) (sieffs_work += (n))
+#else
+#define WORK(n) ((void)0)
+#endif
+
 #define ROOT_ID   10u
 #define CONFIG_ID 0u
 #define FIRST_ID  12u  /* the first id the driver gives out: 0 to 11 are the firmware's own */

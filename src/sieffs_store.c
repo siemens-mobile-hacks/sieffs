@@ -6,6 +6,10 @@
 #include <string.h>
 #include "sieffs_internal.h"
 
+#ifdef SIEFFS_COUNT_WORK
+unsigned long sieffs_work;
+#endif
+
 typedef struct entry {
 	uint32_t flags;
 	uint32_t id;
@@ -181,6 +185,7 @@ static int index_get(const sieffs_volume_t *vol, uint32_t id, rec_loc_t *loc) {
 	uint32_t nslots = vol->nslots, s = slot_of(id, nslots);
 	for (uint32_t i = 0; i < nslots; i++) {
 		uint32_t k = (s + i) & (nslots - 1);
+		WORK(1);
 		if (vol->keys[k] == id) {
 			decode(vol, vol->vals[k], loc);
 			return 1;
@@ -197,6 +202,7 @@ int st_mark(sieffs_volume_t *vol, uint32_t id) {
 	uint32_t nslots = vol->nslots, s = slot_of(id, nslots);
 	for (uint32_t i = 0; i < nslots; i++) {
 		uint32_t k = (s + i) & (nslots - 1);
+		WORK(1);
 		if (vol->keys[k] == id) {
 			if (vol->vals[k] & REACHED)
 				return 0;
@@ -213,6 +219,7 @@ int st_marked(const sieffs_volume_t *vol, uint32_t id) {
 	uint32_t nslots = vol->nslots, s = slot_of(id, nslots);
 	for (uint32_t i = 0; i < nslots; i++) {
 		uint32_t k = (s + i) & (nslots - 1);
+		WORK(1);
 		if (vol->keys[k] == id)
 			return (vol->vals[k] & REACHED) != 0;
 		if (vol->keys[k] == ID_NONE)
@@ -230,6 +237,7 @@ static int index_put(sieffs_volume_t *vol, uint32_t id, const rec_loc_t *loc) {
 	uint32_t nslots = vol->nslots, s = slot_of(id, nslots);
 	for (uint32_t i = 0; i < nslots; i++) {
 		uint32_t k = (s + i) & (nslots - 1);
+		WORK(1);
 		if (vol->keys[k] == id) {
 			vol->vals[k] = encode(vol, loc);
 			return SIEFFS_OK;
@@ -250,6 +258,7 @@ static void index_remove(sieffs_volume_t *vol, uint32_t id) {
 	uint32_t nslots = vol->nslots, s = slot_of(id, nslots), hole = 0, i;
 	for (i = 0; i < nslots; i++) {
 		uint32_t k = (s + i) & (nslots - 1);
+		WORK(1);
 		if (vol->keys[k] == id) {
 			hole = k;
 			break;
@@ -711,6 +720,7 @@ int st_gc(sieffs_volume_t *vol) {
 
 	if (vol->in_gc)
 		return SIEFFS_ERR_NOSPC;
+	WORK(n);
 	/* The block with the most to gain; one with nothing live needs nothing moved, so it is
 	 * taken before any other of equal gain. */
 	for (uint32_t bi = 0; bi < n; bi++) {
@@ -737,6 +747,7 @@ static int reclaim(sieffs_volume_t *vol, uint32_t src) {
 	vol->in_gc = 1;
 	b->flags |= SIEFFS_BF_GC;
 	vol->spare = 0xFFFF;
+	WORK(n);
 	for (uint32_t bi = 0; bi < n; bi++)
 		if (bi != src && (vol->blocks[bi].flags & SIEFFS_BF_FORMATTED) && !vol->blocks[bi].nentries)
 			vol->spare = (uint16_t)bi;
@@ -798,6 +809,7 @@ static void fw_counts(const sieffs_volume_t *vol, uint32_t x, uint32_t bi, uint3
                       uint32_t *live) {
 	const sieffs_block_t *b = &vol->blocks[x];
 	uint32_t next, end;
+	WORK(1);
 	if (!(b->flags & SIEFFS_BF_FORMATTED)) {
 		*free = fit_top(vol) - (is_elka(vol) ? 0 : 16);
 		*live = 0;
@@ -859,6 +871,7 @@ static int place(sieffs_volume_t *vol, uint32_t size, uint32_t *block) {
 	for (int pass = 0; pass < 3; pass++) {
 		uint32_t best = n, best_free = 0, empty = 0, dead = 0;
 		sieffs_block_t *spare = NULL;
+		WORK(n);
 		for (uint32_t bi = 0; bi < n; bi++) {
 			sieffs_block_t *b = &vol->blocks[bi];
 			if (!(b->flags & SIEFFS_BF_FORMATTED))
@@ -883,6 +896,7 @@ static int place(sieffs_volume_t *vol, uint32_t size, uint32_t *block) {
 		 * are the others checked. */
 		for (int checked = 0; checked < 2; checked++) {
 			best = n;
+			WORK(n);
 			for (uint32_t bi = 0; bi < n; bi++) {
 				sieffs_block_t *b = &vol->blocks[bi];
 				uint32_t free;

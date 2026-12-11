@@ -1959,10 +1959,142 @@ static int t_walk(void) {
 }
 
 
+/*
+ * What the driver's operations cost, at the size of the phones' volumes: flash reads, and the work
+ * that reads no flash (blocks looked at to place and reclaim records, index slots probed;
+ * SIEFFS_COUNT_WORK). Each cost is bounded per operation, so that one growing with the volume's
+ * blocks, its records, a directory's entries or a file's pieces faster than it must fails here,
+ * where a few blocks and files would not show it: the room rule checked on every block for every
+ * block (W6) cost the S75's 222 blocks 100,000 visits a record. SIEFFS_PERF_PRINT=1 prints them.
+ */
+#define PERF_SLOTS 65536u
+static uint32_t perf_keys[PERF_SLOTS], perf_vals[PERF_SLOTS];
+static sieffs_block_t perf_blocks[256];
+
+typedef struct { long reads, work, ops; } cost_t;
+static nor_sim_t perf_sim;
+
+static void cost_start(cost_t *c) {
+	c->reads = perf_sim.reads;
+	c->work = (long)sieffs_work;
+	c->ops = 0;
+}
+
+/* Whether the cost per operation since cost_start() is within the bounds. */
+static int cost_ok(const char *what, const cost_t *c, long reads_max, unsigned long work_max_) {
+	long work_max = (long)work_max_;
+	long reads = (perf_sim.reads - c->reads) / (c->ops ? c->ops : 1);
+	long work = ((long)sieffs_work - c->work) / (c->ops ? c->ops : 1);
+	checks++;
+	if (getenv("SIEFFS_PERF_PRINT"))
+		printf("  perf %s: %ld ops, %ld reads and %ld work an op (at most %ld, %ld)\n", what, c->ops, reads,
+		       work, reads_max, work_max);
+	if (reads > reads_max || work > work_max) {
+		failures++;
+		printf("FAIL perf: %s: %ld reads and %ld work an op, at most %ld and %ld\n", what, reads, work, reads_max,
+		       work_max);
+		return 0;
+	}
+	return 1;
+}
+
+static int perf_put(const char *path, uint32_t size, uint32_t seed) {
+	static uint8_t data[24 * 1024];
+	sieffs_file_t f;
+	int r;
+	for (uint32_t i = 0; i < size; i++)
+		data[i] = (uint8_t)(seed * 131u + i * 7u);
+	r = sieffs_open(&vol, path, SIEFFS_O_WRONLY | SIEFFS_O_CREAT | SIEFFS_O_TRUNC, piece, &f);
+	if (r)
+		return r;
+	r = sieffs_write(&f, data, size);
+	if (r >= 0)
+		r = sieffs_close(&f);
+	else
+		sieffs_close(&f);
+	return r < 0 ? r : 0;
+}
+
+static int t_perf(void) {
+	sieffs_config_t cfg;
+	cost_t c;
+	char path[64];
+	uint32_t total, freeb, seed = 1, nfiles = 0;
+	int elka = layout_under_test == SIEFFS_LAYOUT_ELKA;
+	uint32_t bs = elka ? 0x40000u : 0x20000u, nb = elka ? 71u : 222u;
+	group = "perf";
+	cfg_of(&cfg, (sieffs_layout_t)layout_under_test, CHUNK);
+	cfg.index.keys = perf_keys;
+	cfg.index.vals = perf_vals;
+	cfg.index.n = PERF_SLOTS;
+	cfg.blocks = perf_blocks;
+	sim_init(&perf_sim, bs, nb, 0);
+	OK(sieffs_mount(&vol, &perf_sim.flash, &cfg));
+	OK(sieffs_format(&vol));
+
+	/* Files into an empty volume: 30 directories of 50, a few hundred bytes to a few pieces. */
+	cost_start(&c);
+	for (uint32_t d = 0; d < 30; d++) {
+		snprintf(path, sizeof path, "/d%u", d);
+		OK(sieffs_mkdir(&vol, path));
+		c.ops++;
+		for (uint32_t i = 0; i < 50; i++, c.ops++, nfiles++) {
+			snprintf(path, sizeof path, "/d%u/f%u", d, i);
+			OK(perf_put(path, 300 + (i * 997u) % 6000u, seed++));
+		}
+	}
+	cost_ok("a file written to an empty volume", &c, 1000, 40 * nb);
+
+	/* Filled to a tenth free with files of 20 KiB, then rewritten, deleted and written anew. */
+	cost_start(&c);
+	for (uint32_t i = 0;; i++, c.ops++) {
+		sieffs_statvfs(&vol, &total, &freeb);
+		if (freeb < total / 10)
+			break;
+		snprintf(path, sizeof path, "/d%u/big%u", i % 30, i);
+		OK(perf_put(path, 20000, seed++));
+	}
+	cost_ok("a file of 20 KiB written to fill the volume", &c, 2000, 150 * nb);
+	cost_start(&c);
+	for (uint32_t i = 0; i < 600; i++, c.ops++) {
+		uint32_t d = (i * 7u) % 30, k = (i * 13u) % 50;
+		snprintf(path, sizeof path, "/d%u/f%u", d, k);
+		if (i % 3 == 2)
+			sieffs_unlink(&vol, path);
+		else
+			OK(perf_put(path, 300 + (i * 991u) % 6000u, seed++));
+	}
+	cost_ok("a file rewritten or deleted in a full volume", &c, 500, 40 * nb);
+
+	/* The mount of what is there now, per record. */
+	sieffs_unmount(&vol);
+	cost_start(&c);
+	OK(sieffs_mount(&vol, &perf_sim.flash, &cfg));
+	c.ops = vol.nrecords;
+	cost_ok("the mount, a record", &c, 16, 16);
+
+	/* A directory of 600 entries: a file found and written there. */
+	OK(sieffs_mkdir(&vol, "/many"));
+	for (uint32_t i = 0; i < 600; i++) {
+		snprintf(path, sizeof path, "/many/n%u", i);
+		OK(perf_put(path, 10, seed++));
+	}
+	cost_start(&c);
+	for (uint32_t i = 0; i < 100; i++, c.ops++) {
+		sieffs_stat_t st;
+		snprintf(path, sizeof path, "/many/n%u", (i * 37u) % 600);
+		OK(sieffs_stat(&vol, path, &st));
+	}
+	cost_ok("a file found in a directory of 600", &c, 600, 100);
+	sieffs_unmount(&vol);
+	sim_free(&perf_sim);
+	return 0;
+}
+
 typedef int (*test_fn)(void);
 static const struct { const char *name; test_fn fn; } tests[] = {
 	{"empty", t_empty}, {"files", t_files}, {"dirs", t_dirs}, {"many", t_many},
-	{"full", t_full}, {"used", t_used}, {"tiny", t_tiny}, {"small", t_small}, {"space", t_space}, {"cost", t_cost}, {"walk", t_walk}, {"power", t_power},
+	{"full", t_full}, {"used", t_used}, {"tiny", t_tiny}, {"small", t_small}, {"space", t_space}, {"cost", t_cost}, {"walk", t_walk}, {"perf", t_perf}, {"power", t_power},
 	{"mount", t_mount}, {"order", t_order}, {"fill", t_fill}, {"index", t_index}, {"ids", t_ids}, {"shrink", t_shrink}, {"check", t_check},
 };
 

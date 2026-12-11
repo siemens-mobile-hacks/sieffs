@@ -18,7 +18,7 @@ lib/libsieffs.a: $(SRC) include/sieffs.h src/sieffs_internal.h
 
 test: $(SRC) $(wildcard tests/*.c tests/*.h)
 	@mkdir -p build
-	$(CC) $(CFLAGS) -fsanitize=address,undefined -fno-omit-frame-pointer -Isrc -Itests $(SRC) tests/nor_sim.c tests/fw_model.c tests/test_sieffs.c -o build/test_sieffs
+	$(CC) $(CFLAGS) -DSIEFFS_COUNT_WORK -fsanitize=address,undefined -fno-omit-frame-pointer -Isrc -Itests $(SRC) tests/nor_sim.c tests/fw_model.c tests/test_sieffs.c -o build/test_sieffs
 	ASAN_OPTIONS=detect_leaks=0 build/test_sieffs
 
 build/sieffsimg: $(SRC) include/sieffs.h src/sieffs_internal.h tools/sieffsimg.c
