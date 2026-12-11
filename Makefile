@@ -21,6 +21,20 @@ test: $(SRC) $(wildcard tests/*.c tests/*.h)
 	$(CC) $(CFLAGS) -DSIEFFS_COUNT_WORK -fsanitize=address,undefined -fno-omit-frame-pointer -Isrc -Itests $(SRC) tests/nor_sim.c tests/fw_model.c tests/test_sieffs.c -o build/test_sieffs
 	ASAN_OPTIONS=detect_leaks=0 build/test_sieffs
 
+# The black-box tests (tests/bb): only the public API, the simulator and fw_model.
+#   make bbtest    BB_SCALE=n for longer runs, BB_SEED=n to rerun a seed, BB_ONLY/BB_SKIP=t1,t2
+#   make soak      T21's long run (BB_SCALE=20 unless given)
+BB_SRC := $(wildcard tests/bb/*.c) tests/nor_sim.c tests/fw_model.c
+build/test_bb: $(SRC) $(BB_SRC) $(wildcard tests/bb/*.h) tests/nor_sim.h tests/fw_model.h include/sieffs.h
+	@mkdir -p build
+	$(CC) $(CFLAGS) -DSIEFFS_COUNT_WORK -fsanitize=address,undefined -fno-omit-frame-pointer -Wno-format-truncation -Itests -Itests/bb $(SRC) $(BB_SRC) -o $@
+
+bbtest: build/test_bb
+	ASAN_OPTIONS=detect_leaks=0 UBSAN_OPTIONS=print_stacktrace=1 build/test_bb
+
+soak: build/test_bb
+	ASAN_OPTIONS=detect_leaks=0 BB_ONLY=$${BB_ONLY:-t21} BB_SCALE=$${BB_SCALE:-20} build/test_bb
+
 build/sieffsimg: $(SRC) include/sieffs.h src/sieffs_internal.h tools/sieffsimg.c
 	@mkdir -p build
 	$(CC) $(CFLAGS) -D_DEFAULT_SOURCE -Isrc tools/sieffsimg.c $(SRC) -o $@
@@ -29,4 +43,4 @@ img: build/sieffsimg
 
 clean:
 	rm -rf build lib
-.PHONY: test img clean
+.PHONY: test img clean bbtest soak
