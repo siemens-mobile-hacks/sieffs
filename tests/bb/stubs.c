@@ -6,7 +6,6 @@ void t5_idempotence(void) {}
 void t6_metamorphic(void) {}
 void t7_sizes(void) {}
 void t8_block_fill(void) {}
-void t9_full(void) {}
 void t10_names(void) {}
 void t11_limits(void) {}
 void t12_geometry(void) {}

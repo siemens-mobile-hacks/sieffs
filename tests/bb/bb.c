@@ -8,6 +8,7 @@ const char *bb_test = "?";
 uint64_t bb_cur_seed;
 long bb_checks, bb_fails;
 int bb_quiet;
+int bb_mute; /* failures counted, not printed */
 long bb_test_fails;
 
 void rng_seed(rng_t *r, uint64_t seed) {
@@ -65,16 +66,20 @@ uint64_t bb_seed(uint64_t dflt) {
 
 void bb_fail(const char *file, int line, const char *fmt, ...) {
 	va_list ap;
+	static long printed;
+	static const char *printed_for;
 	bb_fails++;
 	bb_test_fails++;
-	if (bb_test_fails > 20)
+	if (printed_for != bb_test)
+		printed = 0, printed_for = bb_test;
+	if (bb_mute || ++printed > 20)
 		return;
 	fprintf(stderr, "FAIL [%s seed=%llu] %s:%d: ", bb_test, (unsigned long long)bb_cur_seed, file, line);
 	va_start(ap, fmt);
 	vfprintf(stderr, fmt, ap);
 	va_end(ap);
 	fputc('\n', stderr);
-	if (bb_test_fails == 20)
+	if (printed == 20)
 		fprintf(stderr, "  (further failures of %s not printed)\n", bb_test);
 }
 

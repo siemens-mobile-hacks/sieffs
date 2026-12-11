@@ -33,8 +33,8 @@ int bb_env_int(const char *name, int dflt);
 /* Failure accounting. A check that fails prints the test, its seed and the message. */
 extern const char *bb_test;
 extern uint64_t bb_cur_seed;
-extern long bb_checks, bb_fails;
-extern int bb_quiet;
+extern long bb_checks, bb_fails, bb_test_fails;
+extern int bb_quiet, bb_mute;
 
 void bb_fail(const char *file, int line, const char *fmt, ...) __attribute__((format(printf, 3, 4)));
 void bb_note(const char *fmt, ...) __attribute__((format(printf, 1, 2)));

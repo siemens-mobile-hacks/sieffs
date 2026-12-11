@@ -310,11 +310,12 @@ static int adopt(runner_t *r, int node, const mhandle_t *w, int idx, const char 
 	return 0;
 }
 
-/* A writer's read or truncate writes the file's header (not documented: T14 pins it). */
+/* A writer's read or truncate, or a write away from the pending piece of a file opened empty,
+ * writes the file's header (not documented: T14 and T9 pin it). */
 static int sync_committed(runner_t *r, int node, int idx) {
 	mnode_t *n = &r->m.n[node];
 	const mhandle_t *w = n->writer >= 0 ? &r->m.h[n->writer] : NULL;
-	if (!w || w->tainted)
+	if (!w)
 		return 0;
 	return adopt(r, node, w, idx, "open for writing, seen through another handle");
 }
@@ -377,7 +378,7 @@ static int nospc_pos(runner_t *r, int s, int idx, uint32_t len) {
 	if ((uint32_t)p == h->pos)
 		r->st.nospc_stay++;
 	h->pos = (uint32_t)p;
-	return 0;
+	return sync_committed(r, h->node, idx);
 }
 
 static int close_all(runner_t *r, int idx) {
@@ -734,6 +735,8 @@ static int exec(runner_t *r, const op_t *op, int idx) {
 					memset(h->priv + h->psize, 0, size - h->psize);
 				h->psize = size;
 			}
+			if (rc == 0 && size <= MODEL_CAP)
+				return sync_committed(r, h->node, idx);
 			return 0;
 		}
 		x = expect(r, op, idx, rc, 0, 0, 1);
@@ -1235,8 +1238,12 @@ static int run_one(runner_t *r, const op_t *op_in, int idx) {
 	long p0 = r->e.ff.programs, e0 = r->e.ff.erases, rd0 = r->e.ff.reads, nospc0 = r->st.nospc;
 	r->drove = 0;
 	rc = exec(r, op, idx);
-	if (r->st.nospc != nospc0)
+	if (r->st.nospc != nospc0) {
 		r->e.fsck_orphans_ok = 1;
+		/* T9's bug (a refused call leaves the size behind the chain), let through on request. */
+		if (bb_env_int("BB_ALLOW_KNOWN", 0))
+			r->e.fsck_cut = 1;
+	}
 	if (rops_trace || bb_env_int("BB_TRACE", 0)) {
 		char rcs[24] = "";
 		if (rc < 0)

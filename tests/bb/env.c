@@ -236,6 +236,9 @@ int env_image_problem(env_t *e, char *why, size_t n, view_t *fsck_view) {
 	char fw[400];
 	if (fsck_image(e->ff.sim.data, &o, &rep, fsck_view)) {
 		snprintf(why, n, "fsck: %d errors, first: %s", rep.errors, rep.msg[0]);
+		if (bb_env_int("BB_VERBOSE", 0))
+			for (int i = 0; i < rep.errors && i < 8; i++)
+				fprintf(stderr, "    fsck: %s\n", rep.msg[i]);
 		return 1;
 	}
 	if (env_fw(e, &clean, fw, sizeof(fw)) || !clean) {
