@@ -138,15 +138,20 @@ static int size_ok(const sieffs_volume_t *vol, uint32_t size) {
 	return size >= 1 && size <= (is_elka(vol) ? 4 * ELKA_REGION : 0xFFFFu);
 }
 
-/* Whether a record lies in its block as it must be to be read. */
 /* Whether a record lies in its block as it must be to be read: its data in the data area, under
- * the slots its entry and inline bytes take (fit is the entry's offset). */
+ * the slots its entry and inline bytes take (fit is the entry's offset), in whole 1 KiB regions
+ * on ELKA. */
 static int entry_in_block(const sieffs_volume_t *vol, const entry_t *e, uint32_t fit) {
+	uint32_t below, need;
 	if (!size_ok(vol, e->size) || fit < st_fit_size(vol, e->size) || e->data > fit)
 		return 0;
 	if (!is_elka(vol))
 		return e->data >= 16 && e->size <= fit - e->data;
-	return data_size(vol, e->size) <= fit - st_fit_size(vol, e->size) + ELKA_UNIT - e->data;
+	below = fit - st_fit_size(vol, e->size) + ELKA_UNIT;
+	need = data_size(vol, e->size);
+	if (need && e->data % ELKA_REGION)
+		return 0;
+	return need <= below && e->data <= below - need;
 }
 
 /*
@@ -460,8 +465,10 @@ static int scan_block(sieffs_volume_t *vol, uint32_t bi, int fix) {
 		} else if (state == F_MID) {
 			/* A write a cut of power stopped in its data: the firmware deletes the entry, its top
 			 * bits first, and with it what it took of the block. */
-			if (!size_ok(vol, e.size))
+			if (!size_ok(vol, e.size)) {
+				damaged = 1;   /* no write leaves it: the firmware stops at it (0x86) */
 				break;
+			}
 			vol->repairs++;
 			if (fix && !r)
 				r = state_program(vol, base + off, 0xFFFFFF30u);
@@ -559,14 +566,16 @@ int st_scan(sieffs_volume_t *vol, int fix) {
 				ours = 0;
 		st = state_round(state);
 		if (st != F_MID && st != F_VALID) {
-			/* Erased, or a format a cut of power stopped: the firmware formats it. A block of
-			 * another name is left alone: the firmware's table says which blocks are the
-			 * volume's, the run given to the driver may be wrong. */
-			int erased = 1;
+			/* Erased, or a format or an erase a cut of power stopped: the firmware formats it.
+			 * The name may be part way to the volume's, or part way erased from it: every bit
+			 * the volume's name has is set. A block of another name is left alone: the
+			 * firmware's table says which blocks are the volume's, the run given to the driver
+			 * may be wrong. */
+			int on_the_way = 1;
 			for (uint32_t i = 0; i < 8; i++)
-				if (name[i] != 0xFF)
-					erased = 0;
-			if (ours || erased)
+				if ((name[i] & want[i]) != want[i])
+					on_the_way = 0;
+			if (on_the_way)
 				b->flags = SIEFFS_BF_FORMAT;
 			continue;
 		}
@@ -619,23 +628,20 @@ int st_scan(sieffs_volume_t *vol, int fix) {
  * reclaim a cut of power stopped is finished (B4).
  */
 int st_repair_blocks(sieffs_volume_t *vol) {
-	int r = SIEFFS_OK;
-	for (uint32_t bi = 0; bi < vol->flash->nblocks && !r; bi++) {
-		if (!(vol->blocks[bi].flags & SIEFFS_BF_FORMAT))
+	/* A block the flash does not format stays out of the volume (format_block_as()). */
+	for (uint32_t bi = 0; bi < vol->flash->nblocks; bi++) {
+		if (!(vol->blocks[bi].flags & SIEFFS_BF_FORMAT) || format_block_as(vol, bi, vol->fresh_count))
 			continue;
-		r = format_block_as(vol, bi, vol->fresh_count);
-		if (!r) {
-			vol->nformatted++;
-			vol->capacity += vol->flash->block_size - (is_elka(vol) ? 2 * ELKA_UNIT : 32u);
-		}
+		vol->nformatted++;
+		vol->capacity += vol->flash->block_size - (is_elka(vol) ? 2 * ELKA_UNIT : 32u);
 	}
 	vol->capacity_usable = vol->capacity > vol->flash->block_size ? vol->capacity - vol->flash->block_size : 0;
-	if (!r && vol->resume != 0xFFFF) {
+	if (vol->resume != 0xFFFF) {
 		uint32_t src = vol->resume;
 		vol->resume = 0xFFFF;
-		r = reclaim(vol, src);
+		return reclaim(vol, src);
 	}
-	return r;
+	return SIEFFS_OK;
 }
 
 /* ---------------------------------------------------------------- read */
@@ -727,6 +733,16 @@ static int format_block_as(sieffs_volume_t *vol, uint32_t bi, uint32_t count) {
 		r = block_erase(vol, bi);
 		if (!r)
 			r = header_write(vol, bi, count);
+	}
+	if (r) {
+		/* The block leaves the volume. Its header's state goes to 0, so that the next mount takes
+		 * none of what the erase may have left for records, and tries to format it again. */
+		(void)state_program(vol, block_off(vol, bi) + header_off(vol) + 12, 0);
+		if (b->flags & SIEFFS_BF_FORMATTED) {
+			vol->nformatted--;
+			vol->capacity -= vol->flash->block_size - (is_elka(vol) ? 2 * ELKA_UNIT : 32u);
+			vol->capacity_usable = vol->capacity > vol->flash->block_size ? vol->capacity - vol->flash->block_size : 0;
+		}
 	}
 	/* What the block held is gone, whatever the erase did: the index and the sums follow. A
 	 * block a reclaim emptied holds nothing the index has; else one walk of the index finds its
@@ -1064,6 +1080,8 @@ static int place(sieffs_volume_t *vol, uint32_t size, uint32_t *block) {
 /* ---------------------------------------------------------------- write */
 
 int st_writable(const sieffs_volume_t *vol) {
+	if (!vol || !vol->flash)
+		return SIEFFS_ERR_INVAL;   /* not mounted */
 	return vol->readonly || !vol->nformatted ? SIEFFS_ERR_ROFS : SIEFFS_OK;
 }
 
@@ -1369,9 +1387,12 @@ int st_patch_record(sieffs_volume_t *vol, const rec_loc_t *loc, uint32_t off, co
 		if ((image[i] & bytes[i]) != bytes[i])
 			return SIEFFS_ERR_IO;
 
-	if (!is_elka(vol) || off + len <= head) {
+	if (!is_elka(vol))
 		return program_words(vol, base + loc->data + off, data, len);
-	}
+	/* The EL71's data area takes one program a region until it is erased (F4): what lies there
+	 * is not patched. */
+	if (off < head)
+		return SIEFFS_ERR_INVAL;
 	while (len) {
 		run_t run;
 		uint32_t o = off - head, n;
@@ -1391,19 +1412,23 @@ int st_patch_record(sieffs_volume_t *vol, const rec_loc_t *loc, uint32_t off, co
 
 /* ---------------------------------------------------------------- format */
 
-/* Formats every block, counting the erasures of those that were formatted (F1). */
+/* Formats every block, counting the erasures of those that were formatted (F1). A block the flash
+ * does not format is left out, as long as two are left: one for records, one for reclaims. */
 int st_format_all(sieffs_volume_t *vol) {
 	int r = SIEFFS_OK;
+	uint32_t formatted = 0;
 	vol->readonly = 0;
 	vol->resume = 0xFFFF;
 	for (uint32_t i = 0; i < vol->nslots; i++)
 		vol->keys[i] = ID_NONE;
 	for (uint32_t bi = 0; bi < vol->flash->nblocks; bi++)
 		vol->blocks[bi].valid_bytes = 0;
-	for (uint32_t bi = 0; bi < vol->flash->nblocks && !r; bi++)
-		r = st_format_block(vol, bi, 1);
+	for (uint32_t bi = 0; bi < vol->flash->nblocks; bi++)
+		formatted += st_format_block(vol, bi, 1) ? 0 : 1;
+	if (formatted < 2)
+		r = SIEFFS_ERR_IO;
 	vol->nrecords = 0;
-	vol->nformatted = r ? 0 : (uint16_t)vol->flash->nblocks;
+	vol->nformatted = r ? 0 : (uint16_t)formatted;
 	vol->total_bytes = 0;
 	vol->capacity = (uint32_t)vol->nformatted * (vol->flash->block_size - (is_elka(vol) ? 2 * ELKA_UNIT : 32u));
 	vol->capacity_usable = vol->capacity > vol->flash->block_size ? vol->capacity - vol->flash->block_size : 0;

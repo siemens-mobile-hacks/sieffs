@@ -69,7 +69,8 @@ static void format_cuts(int layout) {
 		}
 	}
 	/* A fault once may be tried again (differences.md): the format then succeeds, and after()
-	 * checks what it left; a block that never erases fails it. */
+	 * checks what it left. A block that never erases is left out of the volume (differences.md):
+	 * the format succeeds with the other blocks. */
 	for (int sticky = 0; sticky < 2; sticky++) {
 		for (int kind = FF_ERASE_FAIL; kind <= FF_ERASE_PARTIAL; kind++) {
 			for (long k = 0; k < (long)c.nblocks; k++) {
@@ -80,8 +81,9 @@ static void format_cuts(int layout) {
 				ff_disarm(&e.ff);
 				snprintf(ctx, sizeof(ctx), "T23 %s format, erase %ld %s%s", bb_layout_name(layout), k, kind == FF_ERASE_FAIL ? "refused" : "partial",
 				         sticky ? " for good" : " once");
+				CHECK(rc == SIEFFS_OK, "%s: format returned %s", ctx, bb_err(rc));
 				if (sticky)
-					CHECK(rc < 0, "%s: format returned %s", ctx, bb_err(rc));
+					CHECK(e.ram->vol.nformatted == c.nblocks - 1, "%s: %u blocks formatted", ctx, e.ram->vol.nformatted);
 				env_unmount(&e);
 				after(&e, ctx);
 			}

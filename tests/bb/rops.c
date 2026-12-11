@@ -1131,9 +1131,8 @@ static int fault_trial(runner_t *r, const op_t *op, int idx, long dp, long de, l
 	if (rc < 0) {
 		r->st.fault_errors++;
 		/* Records a refused call had written, or had still to delete, stay until the next
-		 * mount, as after NOSPC (doc/differences.md). */
-		if (kinds[which] != FF_READ_FAIL)
-			r->e.fsck_orphans_ok = 1;
+		 * mount, as after NOSPC (doc/differences.md); a refused read may hide where they are. */
+		r->e.fsck_orphans_ok = 1;
 	}
 	if (r->e.ff.sim.failed)
 		return fail(r, "%s: flash rules broken: %s", ctx, r->e.ff.sim.why);

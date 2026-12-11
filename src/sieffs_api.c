@@ -30,6 +30,12 @@ uint32_t sieffs_fat_time(uint32_t year, uint8_t month, uint8_t day, uint8_t hour
 		return 0x00210000u;  /* 1980-01-01 00:00:00 */
 	if (year > 2107)
 		return 0xFF9F6600u;  /* 2107-12-31 23:59:58 */
+	/* A field out of its range would spill into the one above it: each is held to its range. */
+	month = month < 1 ? 1 : month > 12 ? 12 : month;
+	day = day < 1 ? 1 : day > 31 ? 31 : day;
+	hour = hour > 23 ? 23 : hour;
+	min = min > 59 ? 59 : min;
+	sec = sec > 59 ? 59 : sec;
 	return (year - 1980) << 25 | (uint32_t)month << 21 | (uint32_t)day << 16 | (uint32_t)hour << 11 |
 	       (uint32_t)min << 5 | (sec >> 1);
 }
@@ -130,13 +136,19 @@ int sieffs_mount(sieffs_volume_t *vol, const sieffs_flash_t *flash, const sieffs
 		return SIEFFS_OK;
 	}
 	vol->chunk_size = cfg->chunk_size;
-	/* The size of the pieces files are cut in is the configuration record's (W3). */
+	/* The size of the pieces files are cut in is the configuration record's (W3). The caller's
+	 * piece buffers are sized for cfg->chunk_size: a volume of larger pieces would overrun them. */
 	if (st_locate(vol, CONFIG_ID, &loc) == SIEFFS_OK && st_read_record(vol, &loc, 0, b, 8) == SIEFFS_OK) {
 		uint32_t chunk = get32(b + 4);
-		if (power_of_two(chunk) && chunk >= 256 && chunk <= 4096)
+		if (power_of_two(chunk) && chunk >= 256 && chunk <= 4096) {
+			if (chunk > cfg->chunk_size) {
+				vol->flash = NULL;
+				return SIEFFS_ERR_OVERFLOW;
+			}
 			vol->chunk_size = chunk;
-		else
+		} else {
 			damaged = 1;
+		}
 	} else {
 		damaged = 1;
 	}
@@ -158,18 +170,21 @@ int sieffs_mount(sieffs_volume_t *vol, const sieffs_flash_t *flash, const sieffs
 	/* A read that failed may have hidden what a repair needs: nothing more is written. */
 	if (vol->read_errors)
 		vol->readonly = 1;
+	/* A repair the flash or the space refuses is left for later and the volume mounts: failing
+	 * the mount would fail every boot, with nothing to delete to make room. A block that does not
+	 * format stays out of the volume (its erase failed: it leaves no block being reclaimed);
+	 * entries not mended are found by their headers' names (vol->by_name). A reclaim a cut left
+	 * that does not finish met what no write leaves: the volume is read only, as damaged. */
 	if (!vol->readonly) {
-		r = st_repair_blocks(vol);
-		if (r)
-			return r;
+		(void)st_repair_blocks(vol);
+		if (vol->resume != 0xFFFF)
+			vol->readonly = 1;
 	}
 	/* What a cut of power left of an operation of more records than one (obj_check): counted on
 	 * any volume, mended on one the mount may write to. */
 	if (!damaged) {
 		r = obj_check(vol, !vol->readonly);
-		if (r < 0)
-			return r;
-		vol->mended = (uint32_t)r;
+		vol->mended = r > 0 ? (uint32_t)r : 0;
 	}
 	if (vol->read_errors)
 		vol->readonly = 1;
@@ -182,11 +197,14 @@ int sieffs_unmount(sieffs_volume_t *vol) {
 	if (!vol)
 		return SIEFFS_OK;
 	for (int i = 0; i < SIEFFS_WRITERS; i++) {
-		if (!vol->writers[i])
+		sieffs_file_t *w = vol->writers[i];
+		if (!w)
 			continue;
 		if (vol->flash && !vol->readonly) {
-			int rf = obj_close(vol->writers[i]);
+			int rf = obj_close(w);
 			r = r ? r : rf;
+		} else if (vol->flash && (w->pend_len || w->dirty || w->trunc || w->unlisted)) {
+			r = r ? r : SIEFFS_ERR_ROFS;   /* what the writer has and the flash not is lost */
 		}
 		vol->writers[i] = NULL;
 	}
@@ -272,8 +290,6 @@ int sieffs_format(sieffs_volume_t *vol) {
 static int writer_add(sieffs_volume_t *vol, sieffs_file_t *file, uint32_t id) {
 	int free_at = -1;
 	for (int i = 0; i < SIEFFS_WRITERS; i++) {
-		if (vol->writers[i] == file)
-			vol->writers[i] = NULL;   /* the handle opened again without a close */
 		if (!vol->writers[i])
 			free_at = free_at < 0 ? i : free_at;
 		else if (vol->writers[i]->id == id)
@@ -300,6 +316,16 @@ int sieffs_open(sieffs_volume_t *vol, const char *path, int flags, uint8_t *piec
 		return SIEFFS_ERR_INVAL;
 	if (flags & ~(access | SIEFFS_O_CREAT | SIEFFS_O_TRUNC | SIEFFS_O_EXCL) || (flags & access) == access)
 		return SIEFFS_ERR_INVAL;
+	/* A handle open for writing, opened again without a close, is closed first: what it has goes
+	 * to the flash, and its file is free for another writer. */
+	for (int i = 0; i < SIEFFS_WRITERS; i++) {
+		if (vol->writers[i] == file) {
+			r = sieffs_close(file);
+			if (r)
+				return r;
+			break;
+		}
+	}
 	writing = (flags & (SIEFFS_O_WRONLY | SIEFFS_O_RDWR)) != 0;
 	if (writing && (r = st_writable(vol)))
 		return r;
@@ -444,8 +470,8 @@ int sieffs_rmdir(sieffs_volume_t *vol, const char *path) {
 
 int sieffs_rename(sieffs_volume_t *vol, const char *from, const char *to) {
 	path_t pf, pt;
-	sieffs_hdr_t hdr, target, dir;
-	uint32_t ancestor, data_id, slot;
+	sieffs_hdr_t hdr, old, target, dir;
+	uint32_t ancestor, data_id, slot, depth = 0;
 	int r = st_writable(vol);
 	if (r)
 		return r;
@@ -462,6 +488,9 @@ int sieffs_rename(sieffs_volume_t *vol, const char *from, const char *to) {
 			sieffs_hdr_t cur;
 			if (ancestor == hdr.id)
 				return SIEFFS_ERR_INVAL;
+			/* Deeper than a path goes: directories that are each other's parents. */
+			if (++depth > PATH_DEPTH)
+				return SIEFFS_ERR_IO;
 			if (obj_hdr_read(vol, ancestor, &cur) || !is_dir(&cur) || cur.parent == ancestor)
 				break;
 			ancestor = cur.parent;
@@ -490,18 +519,24 @@ int sieffs_rename(sieffs_volume_t *vol, const char *from, const char *to) {
 	/* 1: the header as a new record, with the new name and directory. The firmware clears the
 	 * source entry first (D1), which its journal makes safe; without one, a cut there would
 	 * leave the file with no entry at all. */
+	old = hdr;
 	hdr.parent = pt.dir;
 	hdr.name = pt.name;
 	if ((r = obj_hdr_write(vol, &hdr)))
 		return r;
 	/* 2: the entry in the destination; 3: the entry in the source, where it was: the header has
 	 * its new name by now. Stopped between them, the file is found by its header's name until
-	 * a mount mends its entries. */
+	 * a mount mends its entries. A destination entry that is refused puts the old header back:
+	 * the file is where it was, under its old name. */
 	r = obj_hdr_read(vol, pt.dir, &dir);
 	if (!r)
 		r = dir_add(vol, &dir, hdr.id, &pt.name);
-	if (!r)
-		r = remove_entry(vol, data_id, slot);
+	if (r) {
+		if (obj_hdr_write(vol, &old))
+			vol->by_name = 1;
+		return r;
+	}
+	r = remove_entry(vol, data_id, slot);
 	if (r)
 		vol->by_name = 1;
 	return r;
@@ -654,14 +689,26 @@ static uint32_t less_parts(uint32_t bytes, uint32_t piece, uint32_t part) {
  * pieces.
  */
 void sieffs_statvfs(const sieffs_volume_t *vol, uint32_t *total, uint32_t *free_bytes) {
-	const uint32_t piece = vol->chunk_size, part = 12, tail = 0x134, largest = 0x1FFFC;
-	const uint32_t block = vol->flash->block_size, blocks = vol->nformatted;
-	const uint32_t room = block - (vol->layout == SIEFFS_LAYOUT_ELKA ? 2 * ELKA_UNIT : 32u);   /* as vol->capacity counts it */
-	const uint32_t less_one = blocks > 1 ? blocks - 1 : 0;
-	const uint32_t usable = (block - 32u) * less_one;
-	const uint32_t share = usable / 25, pieces = piece * (blocks + 2);
-	uint32_t reserve = pieces > block || share < pieces ? pieces > share ? pieces : share : share > block ? block : share;
-	uint32_t left = room * less_one, rest;
+	uint32_t piece, part = 12, tail = 0x134, largest = 0x1FFFC, block, blocks, room, less_one, usable, share, pieces;
+	uint32_t reserve, left, rest;
+	if (!vol || !vol->flash) {
+		/* Not mounted: nothing. */
+		if (total)
+			*total = 0;
+		if (free_bytes)
+			*free_bytes = 0;
+		return;
+	}
+	piece = vol->chunk_size;
+	block = vol->flash->block_size;
+	blocks = vol->nformatted;
+	room = block - (vol->layout == SIEFFS_LAYOUT_ELKA ? 2 * ELKA_UNIT : 32u);   /* as vol->capacity counts it */
+	less_one = blocks > 1 ? blocks - 1 : 0;
+	usable = (block - 32u) * less_one;
+	share = usable / 25;
+	pieces = piece * (blocks + 2);
+	reserve = pieces > block || share < pieces ? pieces > share ? pieces : share : share > block ? block : share;
+	left = room * less_one;
 	reserve += (largest / piece + 2) * (piece + part) + tail;
 	if (total)
 		*total = usable > reserve ? less_parts(usable - reserve, piece, part) : 0;

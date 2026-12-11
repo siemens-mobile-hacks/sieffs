@@ -97,8 +97,11 @@ typedef struct sieffs_config {
 	/* The name in the blocks' headers, 8 bytes at most, zero padded: "FFS_0", "FFS_1", "FFS_2". */
 	const char *name;
 	/*
-	 * The size of the pieces a file's data is cut in, a power of two from 256 to 4096, as the
-	 * volume's record 0 tells (W3); a volume without record 0 takes this.
+	 * The size of the pieces a file's data is cut in, a power of two from 256 to 4096. A
+	 * formatted volume's is its record 0's (W3), which may be smaller: piece buffers of
+	 * sieffs_piece_size(chunk_size) hold either, and a volume of larger pieces does not mount
+	 * (SIEFFS_ERR_OVERFLOW). sieffs_format() of a volume never formatted writes this one. The
+	 * firmware's drives: 2048 for FFS_0 and FFS_1, 4096 for FFS_2.
 	 */
 	uint32_t chunk_size;
 	/* The record index: n entries of 8 bytes in two arrays, n a power of two. A volume with more
@@ -176,7 +179,8 @@ typedef struct sieffs_volume {
 	/* The handles open for writing: a file has one at most. */
 	struct sieffs_file *writers[SIEFFS_WRITERS];
 	/* Names are looked up by the headers' names too, not by their entries' hashes alone: the
-	 * mount did not mend what a cut rename leaves (obj_check), or a rename failed. */
+	 * mount did not mend what a cut rename leaves (obj_check), or a rename failed and could not
+	 * be undone. */
 	uint8_t by_name;
 } sieffs_volume_t;
 
@@ -201,6 +205,8 @@ typedef struct sieffs_dirent {
  * is truncated, flushed or closed (the writer's reads take it from the buffer); and the header
  * is written by sieffs_flush() and sieffs_truncate(), not after every write. Until then the
  * header on the flash is the file's as it was opened: another handle, and stat(), see that one.
+ * A handle open for reading takes the size and chain from the header at every read and at a
+ * seek from the end. A handle open for writing opened again without a close is closed first.
  * A file created by a writing open is written as the firmware writes one, its data, then its
  * header, then its entry, at its first flush, truncate or close: until then no path leads to
  * it, and its name is taken.
@@ -257,7 +263,8 @@ typedef struct sieffs_dir {
 size_t sieffs_scratch_size(void);
 size_t sieffs_piece_size(uint32_t chunk_size);
 
-/* FAT time of a calendar time. The firmware keeps UTC on these platforms: pass the UTC time. */
+/* FAT time of a calendar time. The firmware keeps UTC on these platforms: pass the UTC time. A
+ * field out of its range is held to it. */
 uint32_t sieffs_fat_time(uint32_t year, uint8_t month, uint8_t day, uint8_t hour, uint8_t min, uint8_t sec);
 /* The time new files and changes are stamped with (0 until it is set). */
 void sieffs_set_clock(sieffs_volume_t *vol, uint32_t fat_time);
@@ -270,13 +277,18 @@ void sieffs_set_clock(sieffs_volume_t *vol, uint32_t fat_time);
  * entry whose write was cut is deleted, of two valid records of one id the one found first in
  * the firmware's order is kept and the other deleted, a block whose format was cut is
  * formatted, and a reclaim that was cut is finished. Nothing is written when there is nothing
- * of the kind, or with cfg->readonly.
+ * of the kind, or with cfg->readonly. A repair the flash or the space refuses does not fail the
+ * mount: a block that does not format stays out of the volume, and a reclaim that does not
+ * finish leaves it read only.
  */
 int sieffs_mount(sieffs_volume_t *vol, const sieffs_flash_t *flash, const sieffs_config_t *cfg);
+/* Writes what the writers hold and closes every handle. SIEFFS_ERR_ROFS when a volume that went
+ * read only had a writer holding what the flash does not have: that is lost. */
 int sieffs_unmount(sieffs_volume_t *vol);
 /* Whether the volume's blocks are formatted. */
 int sieffs_formatted(const sieffs_volume_t *vol);
-/* Formats every block, as the firmware does (F1). Everything on the volume is lost. */
+/* Formats every block, as the firmware does (F1). Everything on the volume is lost. A block the
+ * flash does not erase is left out, as long as two blocks are left. */
 int sieffs_format(sieffs_volume_t *vol);
 
 /* Paths are UTF-8, '/' separates names, names are found as the firmware finds them (D2). */
@@ -292,13 +304,16 @@ int sieffs_close(sieffs_file_t *file);
 int sieffs_flush(sieffs_file_t *file);
 int sieffs_read(sieffs_file_t *file, void *buf, uint32_t len);
 /* Writes at the file's position; every piece it touches becomes a new record (W1), a piece
- * that is not complete yet once it is (W3). */
+ * that is not complete yet once it is (W3). Returns len, or an error: then the whole pieces
+ * written before it stay, the file may be longer, the position is where it was, and the same
+ * call made again writes the same bytes. */
 int sieffs_write(sieffs_file_t *file, const void *buf, uint32_t len);
 int sieffs_seek(sieffs_file_t *file, int32_t off, int whence);
 #define SIEFFS_SEEK_SET 0
 #define SIEFFS_SEEK_CUR 1
 #define SIEFFS_SEEK_END 2
-/* Sets the size, writing zeros to grow; the position stays where it is. */
+/* Sets the size, writing zeros to grow; the position stays where it is. Growing, an error may
+ * leave the file grown part of the way. */
 int sieffs_truncate(sieffs_file_t *file, uint32_t size);
 
 int sieffs_unlink(sieffs_volume_t *vol, const char *path);

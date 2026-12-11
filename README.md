@@ -36,7 +36,9 @@ sieffs_volume_t vol;
 
 cfg.layout      = SIEFFS_LAYOUT_ELKA;      /* or SIEFFS_LAYOUT_SGOLD2 */
 cfg.name        = "FFS_0";                 /* the name in the blocks' headers */
-cfg.chunk_size  = 2048;                    /* the volume's piece size, when there is no record 0 */
+cfg.chunk_size  = 2048;                    /* the largest piece size the piece buffers take: 2048 for
+                                              FFS_0 and FFS_1, 4096 for FFS_2; a volume of larger
+                                              pieces is SIEFFS_ERR_OVERFLOW */
 cfg.index.keys  = keys;                    /* two arrays of n uint32_t, n a power of two: */
 cfg.index.vals  = vals;                    /*   the record index, for 3n/4 records at most */
 cfg.index.n     = n;
@@ -80,7 +82,8 @@ them over an emulator's flash trace).
 mounts the volume at `OFFSET` of `IMAGE` (blocks one behind the other; a file named by
 `SIEFFSIMG_MAP` gives the image offset of each block otherwise) and runs one command: `ls`,
 `tree`, `hash` (each file's size and an FNV-1a of its bytes), `get`, `put`, `mkdir`, `rm`, `mv`,
-`stat`, `info`, `format [tree DIR]`, `gc`. `SIEFFSIMG_RO` keeps the image as it is.
+`stat`, `info`, `format [tree DIR]`, `gc`. `SIEFFSIMG_RO` keeps the image as it is. `CHUNK` is
+`cfg.chunk_size`: 4096 mounts any volume, and is what `format` of a never formatted one writes.
 
 What was checked this way, against node-sie-ffs over flash dumps (the host tests: 4965 checks,
 255 power cuts on each layout):

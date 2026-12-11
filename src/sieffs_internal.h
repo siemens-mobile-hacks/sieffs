@@ -24,6 +24,7 @@
 #define DIR_ENTRIES  32u
 #define ID_NONE      0xFFFFFFFFu
 #define ID_MAX       0xFFFEu
+#define PATH_DEPTH   64u    /* the directories a path goes through, at most */
 
 #define REACHED   0x80000000u  /* in an index value: reached from the root (obj_check) */
 #define EXPANDED  0x40000000u  /* and what it leads to marked */
