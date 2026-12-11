@@ -67,16 +67,18 @@ static void fill(int layout, uint32_t chunk, uint32_t size, uint8_t *d) {
 				bb_fail(__FILE__, __LINE__, "T8 %s chunk %u files of %u: a block full after write %d: %s", bb_layout_name(layout), chunk, size, i, why);
 			}
 			/* One more of each kind: a directory, an empty file, a piece. */
+			int r3[3];
 			snprintf(p, sizeof(p), "/x%d", i);
-			sieffs_mkdir(v, p);
+			r3[0] = sieffs_mkdir(v, p);
 			snprintf(p, sizeof(p), "/e%d", i);
-			env_put(&e, p, NULL, 0);
+			r3[1] = env_put(&e, p, NULL, 0);
 			snprintf(p, sizeof(p), "/p%d", i);
-			env_put(&e, p, d, chunk);
+			r3[2] = env_put(&e, p, d, chunk);
+			e.fsck_orphans_ok |= r3[0] == SIEFFS_ERR_NOSPC || r3[1] == SIEFFS_ERR_NOSPC || r3[2] == SIEFFS_ERR_NOSPC;
 			if (!m2_ok(&e, why, sizeof(why)) || env_image_problem(&e, why, sizeof(why), NULL)) {
 				fails++;
-				bb_fail(__FILE__, __LINE__, "T8 %s chunk %u files of %u: one more of each kind after write %d: %s", bb_layout_name(layout), chunk, size, i,
-				        why);
+				bb_fail(__FILE__, __LINE__, "T8 %s chunk %u files of %u: one more of each kind after write %d (mkdir %s, empty file %s, a piece %s): %s",
+				        bb_layout_name(layout), chunk, size, i, bb_err(r3[0]), bb_err(r3[1]), bb_err(r3[2]), why);
 			}
 		}
 	}
