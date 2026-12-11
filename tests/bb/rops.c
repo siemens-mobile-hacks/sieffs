@@ -1616,7 +1616,7 @@ int rops_seed(const rcfg_t *c, int nops, rstats_t *st) {
 		        c->ec.scan_first, c->mode, c->profile, why);
 		if (!bb_env_int("BB_NOSHRINK", 0)) {
 			failure_key(why, shrink_key, sizeof(shrink_key));
-			int n = rops_shrink(c, ops, at + 1 < nops ? at + 1 : nops, bb_env_int("BB_SHRINK_RUNS", 400));
+			int n = rops_shrink(c, ops, at + 1 < nops ? at + 1 : nops, bb_env_int("BB_SHRINK_RUNS", 60));
 			char why2[700];
 			int at2;
 			if (rops_run(c, ops, n, why2, sizeof(why2), &at2, NULL)) {

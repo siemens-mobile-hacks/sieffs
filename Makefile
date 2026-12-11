@@ -24,6 +24,10 @@ test: $(SRC) $(wildcard tests/*.c tests/*.h)
 # The black-box tests (tests/bb): only the public API, the simulator and fw_model.
 #   make bbtest    BB_SCALE=n for longer runs, BB_SEED=n to rerun a seed, BB_ONLY/BB_SKIP=t1,t2
 #   make soak      T21's long run (BB_SCALE=20 unless given)
+# Groups that fail on known library bugs can be left out with BB_SKIP (e.g. BB_SKIP=t1,t3f).
+# BB_SHRINK_RUNS=400 shrinks a failing random run further (default 60). Others: BB_ALLOW_KNOWN=1 lets the known NOSPC/torn-cut states through in t1/t2; BB_EXPECT_WL=1
+# asserts T21's erase spread (BB_WEAR_SPREAD=n sets wear_spread); BB_VERBOSE, BB_ALL_FAILS,
+# BB_TRACE, BB_NOSHRINK print more; BB_T3_ONE, BB_T20_OUT, BB_T12_BIG for single cases.
 BB_SRC := $(wildcard tests/bb/*.c) tests/nor_sim.c tests/fw_model.c
 build/test_bb: $(SRC) $(BB_SRC) $(wildcard tests/bb/*.h) tests/nor_sim.h tests/fw_model.h include/sieffs.h
 	@mkdir -p build
