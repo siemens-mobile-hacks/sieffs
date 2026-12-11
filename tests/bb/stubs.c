@@ -6,5 +6,4 @@ void t8_block_fill(void) {}
 void t10_names(void) {}
 void t12_geometry(void) {}
 void t15_misuse(void) {}
-void t21_aging(void) {}
 void t22_cost(void) {}
