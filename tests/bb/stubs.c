@@ -1,6 +1,5 @@
 /* SPDX-License-Identifier: MIT */
 #include "tests.h"
 
-void t6_metamorphic(void) {}
 void t8_block_fill(void) {}
 void t12_geometry(void) {}
