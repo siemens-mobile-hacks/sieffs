@@ -1,9 +1,6 @@
 /* SPDX-License-Identifier: MIT */
 #include "tests.h"
 
-void t1_random(void) {}
-void t2_cuts(void) {}
-void t3_faults(void) {}
 void t4_mount_reads(void) {}
 void t5_idempotence(void) {}
 void t6_metamorphic(void) {}

@@ -214,11 +214,11 @@ static void walk_file(ctx_t *c, uint32_t hid, const uint8_t *h, const char *path
 		if (!get(c, did, rec, &rs)) {
 			if (rs > chunk)
 				err(c, "%s: piece %u of %u bytes, larger than a piece", path, k, rs);
-			else if (k >= npieces && rs)
+			else if (k >= npieces && rs && !c->o->cut)
 				err(c, "%s: piece %u (%u bytes) past the size %u", path, k, rs, size);
 			else if (k + 1 < npieces && rs != chunk)
 				err(c, "%s: piece %u of %u bytes is not the last and not whole (rule 8)", path, k, rs);
-			else if (k + 1 == npieces && rs != size - k * chunk)
+			else if (k + 1 == npieces && rs != size - k * chunk && !(c->o->cut && rs > size - k * chunk))
 				err(c, "%s: last piece %u has %u bytes, the size says %u (rule 8)", path, k, rs, size - k * chunk);
 			if (k < npieces)
 				memcpy(data + k * chunk, rec, rs < size - k * chunk ? rs : size - k * chunk);
@@ -226,7 +226,7 @@ static void walk_file(ctx_t *c, uint32_t hid, const uint8_t *h, const char *path
 		if (next == 0xFFFFFFFFu)
 			break;
 		k++;
-		if (k >= npieces && !(npieces == 0 && k == 0)) {
+		if (k >= npieces && !c->o->cut) {
 			err(c, "%s: chain longer than its %u pieces", path, npieces);
 			break;
 		}
@@ -479,7 +479,7 @@ int fsck_image(const uint8_t *img, const fsck_opts_t *o, fsck_report_t *rep, vie
 	for (uint32_t id = 0; id < MAXID; id++)
 		if (c.recs[id].valid && !c.reached[id]) {
 			rep->orphans++;
-			if (!o->raw)
+			if (!o->raw && !o->orphans_ok)
 				err(&c, "record 0x%x (%u bytes) is not reachable from the root", id, c.recs[id].size);
 		}
 	if (view)

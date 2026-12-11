@@ -135,16 +135,15 @@ static int ff_read(sieffs_flash_t *f, uint32_t off, void *buf, uint32_t len) {
 	return 0;
 }
 
-static void d3_scan(ff_t *ff, uint32_t off, uint32_t len) {
+/* D3's hazard: a program that clears a live id word (neither erased nor 0) to 0 while the hash
+ * word beside it stays live. old holds the bytes of [off, off + len) before the program. */
+static void d3_scan(ff_t *ff, uint32_t off, uint32_t len, const uint8_t *old) {
 	const uint8_t *d = ff->sim.data;
-	uint32_t lo = off >= 3 ? off - 3 : 0;
-	lo &= ~1u;
-	for (uint32_t p = lo; p < off + len && p + 8 <= ff->sim.size; p += 2) {
-		uint32_t in_block = p % ff->block_size;
-		if (d[p] | d[p + 1] | d[p + 2] | d[p + 3])
+	for (uint32_t p = off & ~1u; p + 4 <= off + len && p + 8 <= ff->sim.size; p += 2) {
+		const uint8_t *o = old + (p - off);
+		if (p < off || (d[p] | d[p + 1] | d[p + 2] | d[p + 3]))
 			continue;
-		/* A block header's counter and zero bytes beside its state word (F1), either layout. */
-		if (in_block == 8 || in_block == ff->block_size - 24)
+		if ((o[0] & o[1] & o[2] & o[3]) == 0xFF || !(o[0] | o[1] | o[2] | o[3]))
 			continue;
 		uint16_t h = (uint16_t)(d[p + 4] | d[p + 5] << 8);
 		if (d[p + 6] == 0xFF && d[p + 7] == 0xFF && h != 0 && h != 0xFFFF) {
@@ -186,10 +185,15 @@ static int ff_program(sieffs_flash_t *f, uint32_t off, const void *buf, uint32_t
 			break;
 		}
 	}
+	uint8_t old[512];
+	int scan = len <= sizeof(old) && off <= ff->sim.size && len <= ff->sim.size - off;
+	if (scan)
+		memcpy(old, ff->sim.data + off, len);
 	if (ff->sim.flash.program(&ff->sim.flash, off, buf, len))
 		return SIEFFS_ERR_IO;
 	ff->bytes_programmed += len;
-	d3_scan(ff, off, len);
+	if (scan)
+		d3_scan(ff, off, len, old);
 	return 0;
 }
 

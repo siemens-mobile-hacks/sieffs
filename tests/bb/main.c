@@ -48,18 +48,17 @@ static int listed(const char *list, const char *name) {
 	return 0;
 }
 
+uint8_t tag_byte(uint32_t serial, uint32_t gen, uint32_t off) {
+	uint32_t v = serial * 0x9E3779B1u ^ gen * 0x85EBCA77u ^ off * 0xC2B2AE3Du;
+	v ^= v >> 15;
+	v *= 0x2C1B3C6Du;
+	v ^= v >> 13;
+	return (uint8_t)(v % 254 + 1);
+}
+
 void tag_fill(uint8_t *buf, uint32_t len, uint32_t serial, uint32_t gen, uint32_t off) {
-	for (uint32_t i = 0; i < len; i++) {
-		uint32_t o = off + i, k = o & 15, v;
-		switch (k) {
-		case 0: v = serial; break;
-		case 1: v = gen; break;
-		case 2: v = gen >> 7; break;
-		default: v = (o >> ((k - 3) * 2)) ^ (k * 37u) ^ serial;
-		}
-		v = v % 254 + 1;
-		buf[i] = (uint8_t)v;
-	}
+	for (uint32_t i = 0; i < len; i++)
+		buf[i] = tag_byte(serial, gen, off + i);
 }
 
 int main(int argc, char **argv) {

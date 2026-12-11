@@ -22,14 +22,17 @@ void env_init(env_t *e, const env_cfg_t *c) {
 	e->c = *c;
 	ff_init(&e->ff, c->block_size, c->nblocks, c->region_rules);
 	e->ram = calloc(1, sizeof(env_ram_t));
-	e->ram_snap = calloc(1, sizeof(env_ram_t));
+	e->ram_snap[0] = calloc(1, sizeof(env_ram_t));
+	e->ram_snap[1] = calloc(1, sizeof(env_ram_t));
 }
 
 void env_free(env_t *e) {
 	ff_free(&e->ff);
-	ff_snap_free(&e->flash_snap);
+	ff_snap_free(&e->flash_snap[0]);
+	ff_snap_free(&e->flash_snap[1]);
 	free(e->ram);
-	free(e->ram_snap);
+	free(e->ram_snap[0]);
+	free(e->ram_snap[1]);
 	memset(e, 0, sizeof(*e));
 }
 
@@ -77,14 +80,14 @@ int env_format_fresh(env_t *e) {
 	return sieffs_formatted(&e->ram->vol) ? 0 : -100;
 }
 
-void env_snap(env_t *e) {
-	memcpy(e->ram_snap, e->ram, sizeof(env_ram_t));
-	ff_snap_take(&e->ff, &e->flash_snap);
+void env_snap(env_t *e, int slot) {
+	memcpy(e->ram_snap[slot], e->ram, sizeof(env_ram_t));
+	ff_snap_take(&e->ff, &e->flash_snap[slot]);
 }
 
-void env_restore(env_t *e) {
-	memcpy(e->ram, e->ram_snap, sizeof(env_ram_t));
-	ff_snap_restore(&e->ff, &e->flash_snap);
+void env_restore(env_t *e, int slot) {
+	memcpy(e->ram, e->ram_snap[slot], sizeof(env_ram_t));
+	ff_snap_restore(&e->ff, &e->flash_snap[slot]);
 	ff_power_on(&e->ff);
 }
 
@@ -97,6 +100,8 @@ fsck_opts_t env_fsck_opts(const env_t *e) {
 	o.name = "FFS_0";
 	o.chunk_size = 0;
 	o.id_limit = e->c.id_limit;
+	o.cut = e->fsck_cut;
+	o.orphans_ok = e->fsck_orphans_ok;
 	return o;
 }
 
@@ -208,4 +213,38 @@ int env_put(env_t *e, const char *path, const uint8_t *data, uint32_t size) {
 		}
 	}
 	return sieffs_close(f);
+}
+
+int env_rules_ok_quiet(env_t *e, char *why, size_t n) {
+	if (e->ff.sim.failed) {
+		snprintf(why, n, "the flash's rules broken: %s", e->ff.sim.why);
+		e->ff.sim.failed = 0;
+		return 0;
+	}
+	if (e->ff.d3_hazards) {
+		snprintf(why, n, "D3 hazard: a directory entry of id 0 under a live hash at 0x%x", e->ff.d3_where);
+		e->ff.d3_hazards = 0;
+		return 0;
+	}
+	return 1;
+}
+
+int env_image_problem(env_t *e, char *why, size_t n, view_t *fsck_view) {
+	fsck_opts_t o = env_fsck_opts(e);
+	fsck_report_t rep;
+	int clean;
+	char fw[400];
+	if (fsck_image(e->ff.sim.data, &o, &rep, fsck_view)) {
+		snprintf(why, n, "fsck: %d errors, first: %s", rep.errors, rep.msg[0]);
+		return 1;
+	}
+	if (env_fw(e, &clean, fw, sizeof(fw)) || !clean) {
+		snprintf(why, n, "fw_model: %s", fw);
+		return 1;
+	}
+	if (e->ff.sim.failed) {
+		snprintf(why, n, "flash rules broken: %s", e->ff.sim.why);
+		return 1;
+	}
+	return 0;
 }

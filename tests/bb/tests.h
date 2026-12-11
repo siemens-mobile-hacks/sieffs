@@ -30,7 +30,8 @@ void t23_format(void);
 /* T5's hook: every image a group leaves goes through it (mount twice, readonly, scan_first). */
 void t5_hook(env_t *e, const char *ctx);
 
-/* Tagged data: every byte says file serial, generation and offset; never 0x00 or 0xFF. */
+/* Tagged data: every byte depends on file serial, generation and offset; never 0x00 or 0xFF. */
 void tag_fill(uint8_t *buf, uint32_t len, uint32_t serial, uint32_t gen, uint32_t off);
+uint8_t tag_byte(uint32_t serial, uint32_t gen, uint32_t off);
 
 #endif

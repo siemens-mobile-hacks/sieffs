@@ -34,9 +34,9 @@ vnode_t *view_add(view_t *v, const char *path, int is_dir, const uint8_t *data, 
 	n->size = size;
 	if (!is_dir) {
 		n->data = malloc(size ? size : 1);
-		if (data)
+		if (data && size)
 			memcpy(n->data, data, size);
-		else
+		else if (size)
 			memset(n->data, 0, size);
 	}
 	return n;
@@ -47,7 +47,8 @@ static int cmp(const void *a, const void *b) {
 }
 
 void view_sort(view_t *v) {
-	qsort(v->n, (size_t)v->count, sizeof(*v->n), cmp);
+	if (v->count > 1)
+		qsort(v->n, (size_t)v->count, sizeof(*v->n), cmp);
 }
 
 vnode_t *view_find(const view_t *v, const char *path) {

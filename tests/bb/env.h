@@ -41,8 +41,10 @@ typedef struct env {
 	env_cfg_t c;
 	ff_t ff;
 	env_ram_t *ram;          /* heap, fixed while the env lives */
-	env_ram_t *ram_snap;
-	ff_snap_t flash_snap;
+	env_ram_t *ram_snap[2];
+	ff_snap_t flash_snap[2];
+	int fsck_cut;            /* the image went through a cut: fsck_opts_t.cut */
+	int fsck_orphans_ok;     /* fsck_opts_t.orphans_ok */
 } env_t;
 
 void env_init(env_t *e, const env_cfg_t *c);
@@ -56,12 +58,15 @@ int env_unmount(env_t *e);
 /* mount + format + check it is formatted. */
 int env_format_fresh(env_t *e);
 
-void env_snap(env_t *e);
-void env_restore(env_t *e);
+/* Two slots of the whole state, RAM and flash. */
+void env_snap(env_t *e, int slot);
+void env_restore(env_t *e, int slot);
 
 fsck_opts_t env_fsck_opts(const env_t *e);
 /* fsck (not raw) and fw_model over the current image; returns 0 when clean, reports with ctx. */
 int env_check_image(env_t *e, const char *ctx, view_t *fsck_view);
+/* The same, quiet: 0 when clean, else 1 and the first problem in why. */
+int env_image_problem(env_t *e, char *why, size_t n, view_t *fsck_view);
 /* fw_model over the current image: 0 when the firmware would boot (no W5 stop); *clean says
  * whether its boot would change nothing. */
 int env_fw(env_t *e, int *clean, char *why, size_t n);
@@ -79,6 +84,7 @@ long env_writes_since(const env_t *e, env_mark_t m);
 
 /* Sim rule breaks (NOR, regions) and D3 hazards since the env was made: checked and reset. */
 int env_rules_ok(env_t *e, const char *ctx);
+int env_rules_ok_quiet(env_t *e, char *why, size_t n);
 
 /* A file written whole through the API. */
 int env_put(env_t *e, const char *path, const uint8_t *data, uint32_t size);

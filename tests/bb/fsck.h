@@ -18,6 +18,11 @@ typedef struct fsck_opts {
 	/* Allow what a cut of power leaves before a mount repaired it (FC/F0 entries, duplicates,
 	 * rounded states, half-cleared entries, orphans). */
 	int raw;
+	/* After a cut and the driver's mount: a file's header may be behind its data
+	 * (differences.md, "No operation journal"), so its last record may run past its size. */
+	int cut;
+	/* Records nothing leads to are counted, not errors (after a refused close: T9 asserts it). */
+	int orphans_ok;
 } fsck_opts_t;
 
 typedef struct fsck_report {
