@@ -574,7 +574,8 @@ int sieffs_readdir(sieffs_dir_t *dir, sieffs_dirent_t *entry) {
 			return SIEFFS_ERR_IO;
 		dir->entry++;
 		id = get32(e);
-		if (id > ID_MAX || id < FIRST_ID || obj_hdr_read(dir->vol, id, &hdr))
+		/* A hash cleared to 0 is a free slot to the firmware (D3): a clear that stopped half way. */
+		if (id > ID_MAX || id < FIRST_ID || get32(e + 4) == 0xFFFF0000u || obj_hdr_read(dir->vol, id, &hdr))
 			continue;
 		nm_to_utf8(hdr.name.units, hdr.name.len, entry->name, sizeof(entry->name));
 		entry->size = hdr.size;

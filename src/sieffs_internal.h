@@ -70,6 +70,7 @@ typedef struct rec_loc {
 	uint32_t fit;    /* the offset of its FIT entry in the block */
 	uint32_t size;
 	uint32_t data;   /* the offset of its data area part in the block */
+	uint32_t id;     /* set by st_locate() */
 } rec_loc_t;
 
 /* A name as the firmware keeps it: UTF-16, without a terminator (F5). */

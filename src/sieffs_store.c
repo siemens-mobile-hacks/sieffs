@@ -44,10 +44,20 @@ static void put32(uint8_t *b, uint32_t v) {
 	b[3] = (uint8_t)(v >> 24);
 }
 
-static uint32_t rd32(const sieffs_volume_t *vol, uint32_t off) {
+static uint32_t state_round(uint32_t v);
+
+/* A word of the flash; a read that fails gives *v as all ones, an erased word, and an error. */
+static int rd32(const sieffs_volume_t *vol, uint32_t off, uint32_t *v) {
 	uint8_t b[4];
-	(void)st_read(vol, off, b, 4);
-	return get32(b);
+	int r = st_read(vol, off, b, 4);
+	*v = r ? 0xFFFFFFFFu : get32(b);
+	return r;
+}
+
+/* Whether the state word at off reads as deleted (W2); a read that fails says no. */
+static int reads_deleted(const sieffs_volume_t *vol, uint32_t off) {
+	uint32_t v;
+	return !rd32(vol, off, &v) && state_round(v) == F_DELETED;
 }
 
 static int block_erase(sieffs_volume_t *vol, uint32_t block) {
@@ -307,10 +317,14 @@ void st_index_remove(sieffs_volume_t *vol, uint32_t id) {
 
 /* Where the record of an id is. */
 int st_locate(const sieffs_volume_t *vol, uint32_t id, rec_loc_t *loc) {
+	uint8_t b[8];
 	if (!index_get(vol, id, loc))
 		return SIEFFS_ERR_NOENT;
-	loc->size = rd32(vol, block_off(vol, loc->block) + loc->fit + 8);
-	loc->data = rd32(vol, block_off(vol, loc->block) + loc->fit + 12);
+	if (st_read(vol, block_off(vol, loc->block) + loc->fit + 8, b, 8))
+		return SIEFFS_ERR_IO;
+	loc->size = get32(b);
+	loc->data = get32(b + 4);
+	loc->id = id;
 	return SIEFFS_OK;
 }
 
@@ -454,7 +468,7 @@ static int scan_block(sieffs_volume_t *vol, uint32_t bi, int fix) {
 		b->nentries++;
 		b->first_fit = off;
 		if (e.flags == F_VALID) {
-			rec_loc_t loc = {bi, off, e.size, e.data}, first;
+			rec_loc_t loc = {bi, off, e.size, e.data, e.id}, first;
 			if (index_get(vol, e.id, &first)) {
 				/* Two records of one id, as a cut of power leaves between a record's C0 and its
 				 * old entry's deletion: the one found first is kept, and this one deleted (W4). */
@@ -678,9 +692,14 @@ static int format_block_as(sieffs_volume_t *vol, uint32_t bi, uint32_t count) {
 	uint32_t lost = b->valid_bytes;
 	int r;
 
-	r = block_erase(vol, bi);
-	if (!r)
-		r = header_write(vol, bi, count);
+	/* An erase or a header the flash refused, or stopped half way, is tried again: the block's
+	 * header would name no volume, and the next mount would leave the block alone. */
+	r = SIEFFS_ERR_IO;
+	for (int tries = 0; r && tries < 2; tries++) {
+		r = block_erase(vol, bi);
+		if (!r)
+			r = header_write(vol, bi, count);
+	}
 	/* What the block held is gone, whatever the erase did: the index and the sums follow. A
 	 * block a reclaim emptied holds nothing the index has; else one walk of the index finds its
 	 * records, a removal moving the next ones back into the slot looked at. */
@@ -815,8 +834,12 @@ static int reclaim(sieffs_volume_t *vol, uint32_t src) {
 
 	/* The block's header says it is being reclaimed: F0 becomes C0 (B3), unless a reclaim a cut
 	 * of power stopped wrote it already. */
-	if (rd32(vol, hdr) != F_VALID)
-		r = state_program(vol, hdr, F_VALID);
+	{
+		uint32_t state;
+		r = rd32(vol, hdr, &state);
+		if (!r && state != F_VALID)
+			r = state_program(vol, hdr, F_VALID);
+	}
 
 	/* Its valid records go to the other blocks, the oldest first; writing each one marks its
 	 * old entry deleted (W1, step 6). Moving a record changes no size in this block's FIT, so
@@ -824,7 +847,14 @@ static int reclaim(sieffs_volume_t *vol, uint32_t src) {
 	{
 		uint32_t base = block_off(vol, src), off = fit_top(vol);
 		while (!r && off >= b->data_end) {
-			uint32_t state = state_round(rd32(vol, base + off)), id = rd32(vol, base + off + 4), size = rd32(vol, base + off + 8), step;
+			uint8_t e[16];
+			uint32_t state, id, size, step;
+			r = st_read(vol, base + off, e, 16);
+			if (r)
+				break;
+			state = state_round(get32(e));
+			id = get32(e + 4);
+			size = get32(e + 8);
 			if (state == F_FREE)
 				break;
 			if (state == F_WRITING || (!size && state == F_DELETED)) {
@@ -839,7 +869,7 @@ static int reclaim(sieffs_volume_t *vol, uint32_t src) {
 			} else {
 				step = st_fit_size(vol, size);
 				if (state == F_VALID) {
-					rec_loc_t loc = {src, off, size, rd32(vol, base + off + 12)};
+					rec_loc_t loc = {src, off, size, get32(e + 12), id};
 					if (size > REC_MAX) {
 						r = SIEFFS_ERR_TOOBIG;
 						break;
@@ -1064,6 +1094,22 @@ static int program_data(sieffs_volume_t *vol, uint32_t bi, uint32_t fit, uint32_
  * and the old record's entry deleted. A record that exists is replaced: the new one is complete
  * before the old one goes, so a cut of power leaves the old or the new.
  */
+/* Deletes an entry a refused program left at FC or F0, with the firmware's mount's writes (W2). */
+static int retire_slot(sieffs_volume_t *vol, uint32_t off, uint32_t state) {
+	static const uint8_t zeros[12] = {0};
+	int r = SIEFFS_OK;
+	if (state == F_WRITING) {
+		r = st_program(vol, off + 4, zeros, 12);
+		if (!r)
+			r = st_program(vol, off, (const uint8_t[]){0x3C, 0xFF, 0xFF, 0xFF}, 4);
+	} else {
+		r = st_program(vol, off, (const uint8_t[]){0x30, 0xFF, 0xFF, 0xFF}, 4);
+	}
+	if (!r)
+		r = st_program(vol, off, (const uint8_t[]){0x00, 0xFF, 0xFF, 0xFF}, 4);
+	return r;
+}
+
 int st_write_record(sieffs_volume_t *vol, uint32_t id, const void *data, uint32_t len) {
 	rec_loc_t loc, old;
 	int have_old, r;
@@ -1092,7 +1138,12 @@ int st_write_record(sieffs_volume_t *vol, uint32_t id, const void *data, uint32_
 	/* A block's worth of room stays in hand for the reclaims (B2); a record replaced by a larger
 	 * one takes the difference. */
 	if (!vol->in_gc) {
-		uint32_t before = have_old ? st_cost(vol, rd32(vol, block_off(vol, old.block) + old.fit + 8)) : 0;
+		uint32_t before = 0;
+		if (have_old) {
+			if (st_locate(vol, id, &old))
+				return SIEFFS_ERR_IO;
+			before = st_cost(vol, old.size);
+		}
 		if (storage > before && vol->total_bytes + (storage - before) > vol->capacity_usable)
 			return SIEFFS_ERR_NOSPC;
 	}
@@ -1101,8 +1152,8 @@ int st_write_record(sieffs_volume_t *vol, uint32_t id, const void *data, uint32_
 		return r;
 	/* The reclaim the placing may have run moved the old record. */
 	have_old = index_get(vol, id, &old);
-	if (have_old)
-		old.size = rd32(vol, block_off(vol, old.block) + old.fit + 8);
+	if (have_old && st_locate(vol, id, &old))
+		return SIEFFS_ERR_IO;
 
 	b = &vol->blocks[bi];
 	base = block_off(vol, bi);
@@ -1143,6 +1194,10 @@ int st_write_record(sieffs_volume_t *vol, uint32_t id, const void *data, uint32_
 		state = state_round(get32(raw));
 		if (state == F_WRITING || state == F_MID) {
 			uint32_t size = state == F_MID ? len : 0;
+			/* An entry left at FC or F0 with another written under it stops the firmware (0xb1):
+			 * it is deleted as the firmware's mount deletes it (W2), or nothing more is written. */
+			if (retire_slot(vol, base + fit, state))
+				vol->readonly = 1;
 			if (!b->nentries)
 				b->first_fit = fit;
 			b->fit_next = fit - st_fit_size(vol, size) + unit(vol);
@@ -1176,12 +1231,26 @@ int st_write_record(sieffs_volume_t *vol, uint32_t id, const void *data, uint32_
 	if (have_old) {
 		sieffs_block_t *ob = &vol->blocks[old.block];
 		uint32_t cost = st_cost(vol, old.size);
-		r = st_program(vol, block_off(vol, old.block) + old.fit, (const uint8_t[]){0x00, 0xFF, 0xFF, 0xFF}, 4);
+		uint32_t old_off = block_off(vol, old.block) + old.fit;
+		r = st_program(vol, old_off, (const uint8_t[]){0x00, 0xFF, 0xFF, 0xFF}, 4);
+		/* A program stopped half way reads as the state it was going to (W2). */
+		if (r && reads_deleted(vol, old_off))
+			r = SIEFFS_OK;
 		if (r) {
-			/* Two valid records of the id: the next mount keeps one (W4), and until then nothing
-			 * is written, as a reclaim would move the old one back over the new. */
-			vol->readonly = 1;
-			(void)index_put(vol, id, &loc);
+			/* The old record stays, and the new one goes: it is deleted in turn, so that one
+			 * valid record of the id is left. */
+			int r2 = st_program(vol, base + fit, (const uint8_t[]){0x00, 0xFF, 0xFF, 0xFF}, 4);
+			if (r2 && !reads_deleted(vol, base + fit)) {
+				/* Two valid records of the id: the next mount keeps one (W4), and until then
+				 * nothing is written, as a reclaim would move the old one back over the new. */
+				vol->readonly = 1;
+				(void)index_put(vol, id, &loc);
+				return r;
+			}
+			b->valid--;
+			b->valid_bytes -= storage;
+			b->dead_bytes += storage;
+			vol->total_bytes -= storage;
 			return r;
 		}
 		ob->valid--;
@@ -1200,9 +1269,10 @@ int st_delete_record(sieffs_volume_t *vol, const rec_loc_t *loc) {
 	if (r)
 		return r;
 	r = st_program(vol, block_off(vol, loc->block) + loc->fit, (const uint8_t[]){0x00, 0xFF, 0xFF, 0xFF}, 4);
-	if (r)
+	/* A program stopped half way reads as the state it was going to (W2). */
+	if (r && !reads_deleted(vol, block_off(vol, loc->block) + loc->fit))
 		return r;
-	index_remove(vol, rd32(vol, block_off(vol, loc->block) + loc->fit + 4));
+	index_remove(vol, loc->id);
 	b->valid--;
 	b->valid_bytes -= cost;
 	b->dead_bytes += cost;
@@ -1216,15 +1286,19 @@ static int program_words(sieffs_volume_t *vol, uint32_t off, const uint8_t *byte
 	uint8_t w[34];
 	while (len) {
 		uint32_t start = off & ~1u, n = len < 32 ? len : 32, span = (off + n + 1 - start) & ~1u;
-		int r;
-		if (start == off && !(n & 1)) {
-			r = st_program(vol, off, bytes, n);
-		} else {
-			r = st_read(vol, start, w, span);
-			for (uint32_t i = 0; !r && i < n; i++)
-				w[off - start + i] = bytes[i];
-			if (!r)
-				r = st_program(vol, start, w, span);
+		int r = SIEFFS_ERR_IO;
+		/* Bits a program may only clear: one the flash refused, or stopped half way, is tried
+		 * again, as it leaves what the next mount cannot tell from a cut of power. */
+		for (int tries = 0; r && tries < 2; tries++) {
+			if (start == off && !(n & 1)) {
+				r = st_program(vol, off, bytes, n);
+			} else {
+				r = st_read(vol, start, w, span);
+				for (uint32_t i = 0; !r && i < n; i++)
+					w[off - start + i] = bytes[i];
+				if (!r)
+					r = st_program(vol, start, w, span);
+			}
 		}
 		if (r)
 			return r;

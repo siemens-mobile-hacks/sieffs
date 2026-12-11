@@ -272,7 +272,7 @@ static int dir_find_in(const sieffs_volume_t *vol, const sieffs_hdr_t *dir, cons
 	while (dir_next(&it, &d, &s)) {
 		uint32_t id = get32(it.rec + s * ENTRY_SIZE);
 		sieffs_hdr_t hdr;
-		if (!entry_taken(&it, s))
+		if (!entry_taken(&it, s) || get32(it.rec + s * ENTRY_SIZE + 4) == 0xFFFF0000u)
 			continue;
 		if (by_hash && ((get32(it.rec + s * ENTRY_SIZE + 4) >> 16) != 0xFFFF ||
 		    (uint16_t)get32(it.rec + s * ENTRY_SIZE + 4) != hash))
@@ -325,7 +325,8 @@ int dir_empty(const sieffs_volume_t *vol, const sieffs_hdr_t *dir) {
 	if (dir_start(vol, dir, &it))
 		return 0;
 	while (dir_next(&it, &d, &s))
-		if (entry_taken(&it, s) && is_header(vol, get32(it.rec + s * ENTRY_SIZE)))
+		if (entry_taken(&it, s) && get32(it.rec + s * ENTRY_SIZE + 4) != 0xFFFF0000u &&
+		    is_header(vol, get32(it.rec + s * ENTRY_SIZE)))
 			return 0;
 	return 1;
 }
@@ -610,86 +611,104 @@ static int file_hdr(sieffs_file_t *file, sieffs_hdr_t *hdr, int writing) {
 	return is_dir(hdr) ? SIEFFS_ERR_ISDIR : SIEFFS_OK;
 }
 
+/* The part of a file's last piece of SIZE, P_(pieces-1), found from the header's next: none for a
+ * file of a piece or none. */
+static int last_part(sieffs_volume_t *vol, uint32_t next, uint32_t size, part_t *last) {
+	uint32_t pieces = (size + vol->chunk_size - 1) / vol->chunk_size, part = next;
+	last->id = last->prev = last->next = ID_NONE;
+	if (pieces < 2)
+		return SIEFFS_OK;
+	for (uint32_t k = 1; k < pieces - 1 && part <= ID_MAX; k++) {
+		if (part_read(vol, part, last))
+			return SIEFFS_ERR_IO;
+		part = last->next;
+	}
+	if (part > ID_MAX || part_read(vol, part, last))
+		return SIEFFS_ERR_IO;
+	return SIEFFS_OK;
+}
+
+/*
+ * Ends a file's chain at SIZE, its header written with that size and the chain as it will be: the
+ * last kept part, LAST (last_part()), ends the chain; the parts after it and their data go, from
+ * OLD_NEXT, the header's next before; the last piece's record is cut to where the file ends.
+ */
+static int chain_end(sieffs_volume_t *vol, uint32_t hdr_id, uint32_t old_next, uint32_t size, const part_t *last) {
+	uint32_t pieces = (size + vol->chunk_size - 1) / vol->chunk_size, drop = old_next, last_data = hdr_id + 1;
+	rec_loc_t loc;
+	part_t p;
+	int r = SIEFFS_OK;
+	if (pieces >= 2) {
+		drop = last->next;
+		last_data = last->id + 1;
+		if (last->next != ID_NONE) {
+			uint8_t *b = vol->scratch;
+			put32(b, last->id);
+			put32(b + 4, last->prev);
+			put32(b + 8, ID_NONE);
+			r = st_write_record(vol, last->id, b, PART_SIZE);
+			if (r)
+				return r;
+		}
+	}
+	/* What nothing leads to any more is the next mount's to delete when this stops. */
+	for (uint32_t k = 0; k < 0x10000 && drop <= ID_MAX && !r; k++) {
+		if (part_read(vol, drop, &p))
+			break;
+		if (st_locate(vol, p.id + 1, &loc) == SIEFFS_OK)
+			r = st_delete_record(vol, &loc);
+		if (!r && st_locate(vol, p.id, &loc) == SIEFFS_OK)
+			r = st_delete_record(vol, &loc);
+		drop = p.next;
+	}
+	if (r)
+		return r;
+	r = st_locate(vol, last_data, &loc);
+	if (r == SIEFFS_ERR_NOENT)
+		return SIEFFS_OK;
+	if (r)
+		return r;
+	if (!pieces)
+		return st_delete_record(vol, &loc);
+	/* The last piece kept ends where the file now does: its record is cut to that length, as the
+	 * firmware's shrink cuts it. Left longer, the firmware's later growth of the file refuses it
+	 * (the record must be shorter than the size it grows to). */
+	{
+		uint32_t keep = size - (pieces - 1) * vol->chunk_size;
+		if (loc.size <= keep)
+			return SIEFFS_OK;
+		r = st_read_record(vol, &loc, 0, vol->scratch, keep);
+		return r ? r : st_write_record(vol, last_data, vol->scratch, keep);
+	}
+}
+
 /*
  * Cuts a file down on the flash, to a shorter size: the header first, with the chain as it will
  * be, then the end of that chain, then the records nothing leads to any more. A cut of power
- * leaves the short file, or a short file with records to reclaim. The header on the flash is then
- * the file's (HDR gives and takes the chain); what the handle shows of the file, its size and
- * position, is left to the caller: a truncation sets them, a write that goes on keeps them.
+ * leaves the short file, or a short file with records to reclaim, which the next mount ends as
+ * this would (obj_check). The header on the flash is then the file's (HDR gives and takes the
+ * chain); what the handle shows of the file, its size and position, is left to the caller: a
+ * truncation sets them, a write that goes on keeps them.
  */
 static int shrink(sieffs_file_t *file, sieffs_hdr_t *hdr, uint32_t size) {
 	sieffs_volume_t *vol = file->vol;
-	uint32_t pieces, old_next, drop, last_data;
-	part_t p;
+	uint32_t old_next = hdr->next;
+	part_t last;
 	int r;
-	part_t last = {ID_NONE, ID_NONE, ID_NONE};
 	file->walk_piece = 0;
-	/* The pieces kept: piece k has the part P_k, from P_1 = the header's next. The chain is
-	 * cut after P_(pieces-1), found before anything is written: the header, with the new size,
-	 * keeps next = P_1, or none when one piece is left. */
-	pieces = (size + vol->chunk_size - 1) / vol->chunk_size;
-	old_next = hdr->next;
-	if (pieces >= 2) {
-		uint32_t part = old_next;
-		for (uint32_t k = 1; k < pieces - 1 && part <= ID_MAX; k++) {
-			if (part_read(vol, part, &last))
-				return SIEFFS_ERR_IO;
-			part = last.next;
-		}
-		if (part > ID_MAX || part_read(vol, part, &last))
-			return SIEFFS_ERR_IO;
-	}
+	/* The chain is cut after the last kept part, found before anything is written. */
+	r = last_part(vol, old_next, size, &last);
+	if (r)
+		return r;
 	hdr->size = size;
 	hdr->time = vol->time;
-	hdr->next = pieces >= 2 ? old_next : ID_NONE;
+	hdr->next = size > vol->chunk_size ? old_next : ID_NONE;
 	r = obj_hdr_write(vol, hdr);
 	if (r)
 		return r;
 	file->next = hdr->next;
 	file->dirty = 0;
-	/* The last kept part, P_(pieces-1), ends the chain; the parts after it, and their data, go. */
-	drop = old_next;
-	last_data = hdr->id + 1;
-	if (pieces >= 2) {
-		drop = last.next;
-		last_data = last.id + 1;
-		if (last.next != ID_NONE) {
-			uint8_t *b = vol->scratch;
-			put32(b, last.id);
-			put32(b + 4, last.prev);
-			put32(b + 8, ID_NONE);
-			r = st_write_record(vol, last.id, b, PART_SIZE);
-			if (r)
-				return r;
-		}
-	}
-	for (uint32_t k = 0; k < 0x10000 && drop <= ID_MAX; k++) {
-		rec_loc_t loc;
-		if (part_read(vol, drop, &p))
-			break;
-		if (st_locate(vol, p.id + 1, &loc) == SIEFFS_OK)
-			st_delete_record(vol, &loc);
-		if (st_locate(vol, p.id, &loc) == SIEFFS_OK)
-			r = st_delete_record(vol, &loc);
-		drop = p.next;
-	}
-	if (!pieces) {
-		rec_loc_t loc;
-		if (st_locate(vol, hdr->id + 1, &loc) == SIEFFS_OK)
-			r = st_delete_record(vol, &loc);
-	} else if (!r) {
-		/* The last piece kept ends where the file now does: its record is cut to that length, as
-		 * the firmware's shrink cuts it. Left longer, the firmware's later growth of the file
-		 * refuses it (the record must be shorter than the size it grows to). */
-		rec_loc_t loc;
-		uint32_t keep = size - (pieces - 1) * vol->chunk_size;
-		if (st_locate(vol, last_data, &loc) == SIEFFS_OK && loc.size > keep) {
-			r = st_read_record(vol, &loc, 0, vol->scratch, keep);
-			if (!r)
-				r = st_write_record(vol, last_data, vol->scratch, keep);
-		}
-	}
-	return r;
+	return chain_end(vol, hdr->id, old_next, size, &last);
 }
 
 /*
@@ -1192,20 +1211,50 @@ static int journal_busy(const sieffs_volume_t *vol) {
 }
 
 /* Marks a header's chain reached and looked at: its data or entries, its parts and theirs. A chain
- * that does not read to its end makes the check unsure. */
-static void mark_chain(sieffs_volume_t *vol, const sieffs_hdr_t *hdr, int *unsure) {
-	uint32_t next = hdr->next;
+ * that does not read to its end makes the check unsure. Returns 1 for a file whose chain goes past
+ * its size, or whose last piece's record is longer than the size leaves it: a write or a truncation
+ * that stopped, which end_chain() ends. */
+static int mark_chain(sieffs_volume_t *vol, const sieffs_hdr_t *hdr, int *unsure) {
+	uint32_t next = hdr->next, parts = 0, last_data = hdr->id + 1, pieces;
+	rec_loc_t loc;
 	part_t p;
 	st_mark(vol, hdr->id + 1, EXPANDED);
-	for (uint32_t k = 0; next != ID_NONE; k++) {
-		if (k >= 0x10000 || next < FIRST_ID || next > ID_MAX || part_read(vol, next, &p)) {
+	for (; next != ID_NONE; parts++) {
+		if (parts >= 0x10000 || next < FIRST_ID || next > ID_MAX || part_read(vol, next, &p)) {
 			*unsure = 1;
-			return;
+			return 0;
 		}
 		st_mark(vol, p.id, EXPANDED);
 		st_mark(vol, p.id + 1, EXPANDED);
+		last_data = p.id + 1;
 		next = p.next;
 	}
+	if (is_dir(hdr))
+		return 0;
+	pieces = (hdr->size + vol->chunk_size - 1) / vol->chunk_size;
+	if (parts + 1 > (pieces ? pieces : 1))
+		return 1;
+	if (parts + 1 < pieces)
+		return 0;
+	if (st_locate(vol, last_data, &loc))
+		return 0;
+	return loc.size > hdr->size - (pieces ? pieces - 1 : 0) * vol->chunk_size;
+}
+
+/* Ends a file's chain at its size (mark_chain()): its header's next, then chain_end(). */
+static int end_chain(sieffs_volume_t *vol, sieffs_hdr_t *hdr) {
+	uint32_t old_next = hdr->next;
+	part_t last;
+	int r = last_part(vol, old_next, hdr->size, &last);
+	if (r)
+		return r;
+	if (hdr->size <= vol->chunk_size && hdr->next != ID_NONE) {
+		hdr->next = ID_NONE;
+		r = obj_hdr_write(vol, hdr);
+		if (r)
+			return r;
+	}
+	return chain_end(vol, hdr->id, old_next, hdr->size, &last);
 }
 
 /* Whether a directory has an entry of the child under the hash its name has now. */
@@ -1327,7 +1376,7 @@ static int mark_reached(sieffs_volume_t *vol, int *unsure) {
 				if (is_dir(&child))
 					st_mark(vol, cid, 0);
 				else if (st_mark(vol, cid, EXPANDED))
-					mark_chain(vol, &child, unsure);
+					n += mark_chain(vol, &child, unsure);
 			}
 			if (it.err)
 				*unsure = 1;
@@ -1356,12 +1405,17 @@ int obj_check(sieffs_volume_t *vol, int fix) {
 		/* Mended id by id, as writes move the index's slots; then marked again. */
 		st_unmark_all(vol);
 		for (uint32_t id = ROOT_ID; id <= ID_MAX; id += 2) {
-			if (st_locate(vol, id, &loc) || obj_hdr_read(vol, id, &hdr) || !is_dir(&hdr))
+			int ignored = 0;
+			if (st_locate(vol, id, &loc) || obj_hdr_read(vol, id, &hdr))
 				continue;
-			r = check_entries(vol, &hdr, 1);
+			if (is_dir(&hdr))
+				r = check_entries(vol, &hdr, 1);
+			else
+				r = mark_chain(vol, &hdr, &ignored) ? end_chain(vol, &hdr) : SIEFFS_OK;
 			if (r < 0)
 				return r;
 		}
+		st_unmark_all(vol);
 		unsure = 0;
 		(void)mark_reached(vol, &unsure);
 	}

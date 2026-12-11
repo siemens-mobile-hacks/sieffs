@@ -68,9 +68,12 @@ static void s_append_flush(fctx_t *t) {
 	if (op_open(t, 0, "/a", SIEFFS_O_WRONLY))
 		return;
 	sieffs_seek(F(t, 0), 0, SIEFFS_SEEK_END);
+	/* After a refused call the position is the caller's to decide on: the scenario stops. */
 	note(t, "write", sieffs_write(F(t, 0), t->data + 2, 1500));
-	note(t, "flush", sieffs_flush(F(t, 0)));
-	note(t, "write", sieffs_write(F(t, 0), t->data + 3, 100));
+	if (!t->neg)
+		note(t, "flush", sieffs_flush(F(t, 0)));
+	if (!t->neg)
+		note(t, "write", sieffs_write(F(t, 0), t->data + 3, 100));
 	op_close(t, 0);
 }
 
