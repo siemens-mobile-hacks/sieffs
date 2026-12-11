@@ -141,12 +141,14 @@ typedef struct sieffs_config {
 #define SIEFFS_BF_GC       2 /* the block is being reclaimed: nothing is placed in it */
 #define SIEFFS_BF_SPARE    4 /* the block has no valid record: left empty for a reclaim */
 #define SIEFFS_BF_FORMAT   8 /* the block is erased or its format was cut: formatted at the mount */
+#define SIEFFS_BF_OTHER   16 /* the block is formatted under another volume's name */
 
 struct sieffs_file;
 
 typedef struct sieffs_volume {
 	const sieffs_flash_t *flash;
-	sieffs_config_t cfg;
+	sieffs_config_t cfg;  /* the caller's, but for the name: cfg.name points to name below */
+	char name[9];
 	sieffs_block_t *blocks;
 	/* The record index: open addressing in two arrays; key 0xFFFFFFFF is a free slot. */
 	uint32_t *keys;
@@ -169,8 +171,10 @@ typedef struct sieffs_volume {
 	uint32_t repairs;   /* what the mount found to repair of what a cut of power left (W2, W4) */
 	uint32_t mended;    /* entries and records a cut left in an operation, found by the mount */
 	uint32_t read_errors; /* reads the flash failed; one in a mount leaves the volume read only */
-	uint32_t gen;         /* the mount's: a handle opened before a format or unmount is closed */
+	uint32_t gen;         /* counts the mounts and formats: a handle opened before one is closed */
 	uint32_t cuts;        /* ids freed and chains cut: a walk found before the last one may be wrong */
+	uint32_t changes;     /* records written, deleted or patched: what a handle read before stands
+	                       * while this does not change */
 	struct sieffs_walk_hint {
 		uint32_t id, piece, part, cuts;   /* a file's header id, and a piece's part a walk found */
 	} hints[4];           /* so that a file opened again does not walk its chain again */
@@ -245,6 +249,10 @@ typedef struct sieffs_file {
 	uint16_t name_len;     /* and its name, UTF-16 */
 	uint16_t name[SIEFFS_NAME_MAX];
 	uint32_t gen;          /* the volume's when it was opened */
+	uint8_t seen_ok;       /* the header was read while the volume's changes were seen: */
+	uint32_t seen;
+	uint32_t seen_piece;   /* a piece read then, ID_NONE for none, and where its data record is */
+	uint32_t seen_data, seen_block, seen_fit, seen_size, seen_off;
 } sieffs_file_t;
 
 /* A directory being read: the caller allocates it. */
@@ -270,16 +278,20 @@ uint32_t sieffs_fat_time(uint32_t year, uint8_t month, uint8_t day, uint8_t hour
 void sieffs_set_clock(sieffs_volume_t *vol, uint32_t fat_time);
 
 /*
- * Mounts the volume. A volume whose blocks were never formatted mounts empty and read only
- * (SIEFFS_OK, sieffs_formatted() false) until sieffs_format() is called; one with a record
- * outside its block, or a state the firmware does not know, mounts read only. Otherwise the
- * mount writes what the stock firmware's boot writes after a cut of power (W2, W4, B4): an
- * entry whose write was cut is deleted, of two valid records of one id the one found first in
- * the firmware's order is kept and the other deleted, a block whose format was cut is
- * formatted, and a reclaim that was cut is finished. Nothing is written when there is nothing
- * of the kind, or with cfg->readonly. A repair the flash or the space refuses does not fail the
- * mount: a block that does not format stays out of the volume, and a reclaim that does not
- * finish leaves it read only.
+ * Mounts the volume. A volume whose blocks were never formatted, or whose format a cut of power
+ * stopped before its root (no record of a file on it), mounts empty and read only (SIEFFS_OK,
+ * sieffs_formatted() false) until sieffs_format() is called. One with a record outside its
+ * block, a state the firmware does not know, a read the flash refused, or files but no root it
+ * can read, mounts read only and formatted: what it holds can be read, and it is not to be
+ * formatted over. Otherwise the mount writes what the stock firmware's boot writes after a cut
+ * of power (W2, W4, B4): an entry whose write was cut is deleted, of two valid records of one id
+ * the one found first in the firmware's order is kept and the other deleted, a block whose
+ * format was cut is formatted, and a reclaim that was cut is finished. Nothing is written when
+ * there is nothing of the kind, or with cfg->readonly. A repair the flash or the space refuses
+ * does not fail the mount: a block that does not format stays out of the volume, and a repair
+ * of the scan or a reclaim that does not finish leaves it read only. A mount that fails leaves
+ * the volume unmounted. The volume structure counts its mounts, so that a handle of an earlier
+ * one is closed: clear it only when no handle of it is left.
  */
 int sieffs_mount(sieffs_volume_t *vol, const sieffs_flash_t *flash, const sieffs_config_t *cfg);
 /* Writes what the writers hold and closes every handle. SIEFFS_ERR_ROFS when a volume that went
@@ -288,7 +300,10 @@ int sieffs_unmount(sieffs_volume_t *vol);
 /* Whether the volume's blocks are formatted. */
 int sieffs_formatted(const sieffs_volume_t *vol);
 /* Formats every block, as the firmware does (F1). Everything on the volume is lost. A block the
- * flash does not erase is left out, as long as two blocks are left. */
+ * flash does not erase is left out, as long as two blocks are left. A run with no block of the
+ * volume is not formatted over the blocks of another volume's name in it, as the mount leaves
+ * them alone (the name or the run given may be wrong): SIEFFS_ERR_EXIST when fewer than two
+ * blocks are left so. */
 int sieffs_format(sieffs_volume_t *vol);
 
 /* Paths are UTF-8, '/' separates names, names are found as the firmware finds them (D2). */

@@ -31,14 +31,21 @@ the stock firmware and node-sie-ffs read a volume the driver wrote.
   writes nothing; `cfg.readonly` mounts without repairing. The order of the scan is the phone's
   block table's: `cfg.scan_first` is the block it lists first (32 for the S75's `FFS_0` mapped
   from `0xA1C00000`). A block of another name in the run is left alone, where the firmware would
-  format it: the run given to the driver may be wrong, the firmware's table is not. A block whose
+  format it: the run given to the driver may be wrong, the firmware's table is not. A run with no
+  block of the volume's name mounts as not formatted, and `sieffs_format()` does not format over
+  the other volume's blocks (`SIEFFS_ERR_EXIST` when fewer than two are left). A volume whose
+  root cannot be read is not taken for unformatted unless every block read cleanly and no
+  file or directory was found. Otherwise it mounts read only, so a port that formats an
+  unformatted volume does not wipe a damaged one. A block whose
   header is not at `F0` or `C0` and whose name is part way to the volume's, as a cut in the
   header's program or in an erase leaves it, is the volume's format in progress and is
   formatted; before, it was taken for another volume's and lost to the volume for good. A
   repair the flash or the space refuses does not fail the mount, which would then fail at every
   boot with nothing to delete to make room: a block that does not format stays out of the volume,
   and entries the check could not mend are found by their headers' names until a mount mends
-  them. Only a reclaim a cut left that does not finish leaves the volume read only.
+  them. A repair the flash refuses leaves the volume read only, as it was before the repair;
+  the next mount tries again. A reclaim a cut left that does not finish also leaves the
+  volume read only.
 - **A reclaim is run only when a write needs room.** The firmware reclaims at boot too (the ELKA
   firmware every block with deleted records, by node-sie-ffs's notes; the EL71 erased 7 blocks of
   a volume the driver had written), which costs erases at every boot; the driver does not, and
@@ -48,8 +55,12 @@ the stock firmware and node-sie-ffs read a volume the driver wrote.
   comes to the same, as a block's free space is its dead records and its unused room).
 - **One block is kept empty** (B2), as the firmware keeps its spare. The driver writes at most
   the volume's capacity less one block (`vol->capacity_usable`), and the empty block of a volume
-  is not written to while another block has dead records to reclaim; a reclaim moves what it
-  takes out of its block into it. Without this, a volume that is full to the last slot
+  is not written to while another block has dead records to reclaim. A reclaim moves what it
+  takes out of its block into the fullest blocks that have room, and into the empty block last.
+  The room it frees then collects in one block rather than being spread a little over each. A
+  write that no reclaim could make room for is refused before anything is erased. A block whose
+  next free FIT slot reads written (a fault's leftover) takes no more records until it is
+  reclaimed, because the firmware's scan of the block would stop there. Without this, a volume that is full to the last slot
   everywhere, as a used disk of the stock firmware's is, took no more writes: nothing could be
   moved out of a block to reclaim it. The spare is whichever block is empty, not a block the
   headers name; of two, a reclaim moves records into the more erased, and a write takes the less
@@ -167,8 +178,9 @@ the stock firmware and node-sie-ffs read a volume the driver wrote.
   mended every entry, names are found by their hash alone, as the firmware finds them. The stock firmware lists it under
   the new name but cannot open it, as it finds a file by its name's hash (the emulator, a cut after
   the rename's sixth operation): the flash is the same, the driver reads more of it. A cut
-  between the last two leaves the old entry in place beside the new one; it is not listed and
-  stays until the block is reclaimed. A new entry the space or the flash refuses has the old
+  between the last two leaves the old entry in place beside the new one; it is not listed, does
+  not open, and stays until the block is reclaimed. Across directories, a cut before the new
+  entry lists the file in its old directory under its new name, and it opens there. A new entry the space or the flash refuses has the old
   header written back, so that the file stays where it was under its old name; only when that is
   refused too is it left as a cut leaves it.
 - **A file cut short ends its last record where the file ends**, as the firmware's shrink

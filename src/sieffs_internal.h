@@ -102,11 +102,20 @@ typedef struct dir_it {
 	const sieffs_volume_t *vol;
 	uint8_t rec[DIR_RECORD];
 	uint32_t data_id;   /* the record whose entries are in rec */
+	uint32_t part;      /* the record whose next leads to the record after it: the header or a part */
 	uint32_t next_part; /* the part after it, ID_NONE at the chain's end */
 	uint32_t entry;     /* the next entry of rec */
 	uint32_t records;   /* read so far: a chain that loops ends */
 	int err;            /* the chain ended in a record that could not be read */
 } dir_it_t;
+
+/* Where a new entry can go in a directory, as a walk of its entries finds it (dir_add_at()). */
+typedef struct dir_spot {
+	uint32_t free_data, free_slot; /* the first entry never written; free_data ID_NONE for none */
+	uint32_t reuse_data;           /* else the first record with cleared entries to free (D3) */
+	uint32_t last;                 /* else the chain's last record, which a new part hangs from */
+	int whole;                     /* the walk read the chain to its end */
+} dir_spot_t;
 
 /* The last name of a path, and the directory it is in. */
 typedef struct path {
@@ -160,18 +169,19 @@ int dir_load(dir_it_t *it, uint32_t data_id);
 int dir_start(const sieffs_volume_t *vol, const sieffs_hdr_t *dir, dir_it_t *it);
 int dir_next(dir_it_t *it, uint32_t *data_id, uint32_t *slot);
 int entry_taken(const dir_it_t *it, uint32_t slot);
-int dir_free(const sieffs_volume_t *vol, const sieffs_hdr_t *dir, uint32_t *data_id, uint32_t *slot);
-int dir_find(const sieffs_volume_t *vol, const sieffs_hdr_t *dir, const sieffs_name_t *name, uint32_t *data_id, uint32_t *slot, uint32_t *child);
+int entry_stale(const sieffs_volume_t *vol, uint32_t dir_id, uint32_t word, const sieffs_hdr_t *hdr);
+int dir_find(const sieffs_volume_t *vol, const sieffs_hdr_t *dir, const sieffs_name_t *name, uint32_t *data_id,
+             uint32_t *slot, uint32_t *child, dir_spot_t *spot);
 int dir_empty(const sieffs_volume_t *vol, const sieffs_hdr_t *dir);
 int dir_add(sieffs_volume_t *vol, sieffs_hdr_t *dir, uint32_t child, const sieffs_name_t *name);
+int dir_add_at(sieffs_volume_t *vol, sieffs_hdr_t *dir, const dir_spot_t *spot, uint32_t child, const sieffs_name_t *name);
 int entry_write(sieffs_volume_t *vol, uint32_t data_id, uint32_t slot, uint32_t id, const sieffs_name_t *name);
 int remove_entry(sieffs_volume_t *vol, uint32_t data_id, uint32_t slot);
 int resolve(sieffs_volume_t *vol, const char *path, path_t *p);
-int lookup(sieffs_volume_t *vol, const path_t *p, sieffs_hdr_t *hdr, uint32_t *data_id, uint32_t *slot);
+int lookup(sieffs_volume_t *vol, const path_t *p, sieffs_hdr_t *hdr, uint32_t *data_id, uint32_t *slot, dir_spot_t *spot);
 int create(sieffs_volume_t *vol, const path_t *p, uint16_t attr, sieffs_hdr_t *hdr);
-int name_free(sieffs_volume_t *vol, const path_t *p);
 int pending_name(const sieffs_volume_t *vol, uint32_t dir, const sieffs_name_t *name);
-int remove_object(sieffs_volume_t *vol, const path_t *p, const sieffs_hdr_t *hdr);
+int remove_object(sieffs_volume_t *vol, uint32_t data_id, uint32_t slot, const sieffs_hdr_t *hdr);
 /* sieffs_flush() */
 int obj_flush(sieffs_file_t *file);
 int obj_close(sieffs_file_t *file);

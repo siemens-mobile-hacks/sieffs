@@ -249,7 +249,7 @@ int main(int argc, char **argv) {
 	int r, ro = getenv("SIEFFSIMG_RO") != NULL;
 	uint8_t *buf;
 
-	if (argc < 7) {
+	if (argc < 9) {
 		fprintf(stderr, "usage: sieffsimg IMAGE OFFSET BLOCK_SIZE NBLOCKS ELKA|SGOLD2 NAME CHUNK COMMAND [ARGS]\n");
 		return 2;
 	}
@@ -306,8 +306,6 @@ int main(int argc, char **argv) {
 	r = sieffs_mount(&vol, &flash, &cfg);
 	if (r)
 		return fail("mount", r);
-	if (argc < 8)
-		return 2;
 	if (!strcmp(argv[8], "ls")) {
 		list(argc > 9 ? argv[9] : "/");
 		return 0;
@@ -324,7 +322,7 @@ int main(int argc, char **argv) {
 		return 0;
 	}
 	if (ro) {
-		fprintf(stderr, "sieffsimg: SIEFFSIMG_RO is set\\n");
+		fprintf(stderr, "sieffsimg: SIEFFSIMG_RO is set\n");
 		return 1;
 	}
 	if (!strcmp(argv[8], "format") && (argc == 9 || (argc == 11 && !strcmp(argv[9], "tree")))) {
@@ -344,7 +342,11 @@ int main(int argc, char **argv) {
 		if (r)
 			return fail("open", r);
 		other = fopen(argv[10], "wb");
+		if (!other)
+			return fail("create the output file", -1);
 		buf = malloc(65536);
+		if (!buf)
+			return fail("allocate", -1);
 		while ((n = sieffs_read(&f, buf, 65536)) > 0)
 			fwrite(buf, 1, (size_t)n, other);
 		sieffs_close(&f);

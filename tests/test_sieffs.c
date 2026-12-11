@@ -1786,7 +1786,7 @@ static int entry_of(const char *dirpath, uint32_t child, uint32_t *data_id, uint
 	uint32_t d, s, id = ROOT_ID;
 	path_t p;
 	if (dirpath) {
-		if (resolve(&vol, dirpath, &p) || lookup(&vol, &p, &dir, NULL, NULL))
+		if (resolve(&vol, dirpath, &p) || lookup(&vol, &p, &dir, NULL, NULL, NULL))
 			return 0;
 		id = dir.id;
 	}
@@ -2164,17 +2164,20 @@ static int t_perf(void) {
  * range of the flash. Nothing is changed by what it refuses. */
 static int (*real_program)(sieffs_flash_t *, uint32_t, const void *, uint32_t);
 static int (*real_read)(sieffs_flash_t *, uint32_t, void *, uint32_t);
-static long fail_program_at = -1, programs_seen;
+static long fail_program_at = -1, programs_seen, fail_program_from = -1;
 static uint32_t fail_read_lo, fail_read_hi;
+static long fail_read_nth = -1, reads_seen;   /* the read refused, counted from reads_seen 0 */
 
 static int refusing_program(sieffs_flash_t *f, uint32_t off, const void *buf, uint32_t len) {
-	if (programs_seen++ == fail_program_at)
+	long at = programs_seen++;
+	if (at == fail_program_at || (fail_program_from >= 0 && at >= fail_program_from))
 		return SIEFFS_ERR_IO;
 	return real_program(f, off, buf, len);
 }
 
 static int refusing_read(sieffs_flash_t *f, uint32_t off, void *buf, uint32_t len) {
-	if (off < fail_read_hi && off + len > fail_read_lo)
+	long at = reads_seen++;
+	if ((off < fail_read_hi && off + len > fail_read_lo) || at == fail_read_nth)
 		return SIEFFS_ERR_IO;
 	return real_read(f, off, buf, len);
 }
@@ -2199,7 +2202,9 @@ static void refusing(nor_sim_t *sim) {
 	sim->flash.read = refusing_read;
 	sim->flash.erase = refusing_erase;
 	fail_program_at = -1;
+	fail_program_from = -1;
 	fail_read_lo = fail_read_hi = 0;
+	fail_read_nth = -1;
 	fail_erase_block = -1;
 }
 
@@ -2224,7 +2229,7 @@ static void record_range(uint32_t id, uint32_t *lo, uint32_t *hi) {
 static uint32_t obj_id_of(const char *path) {
 	path_t p;
 	sieffs_hdr_t h;
-	if (resolve(&vol, path, &p) || lookup(&vol, &p, &h, NULL, NULL))
+	if (resolve(&vol, path, &p) || lookup(&vol, &p, &h, NULL, NULL, NULL))
 		return ID_NONE;
 	return h.id;
 }
@@ -3405,6 +3410,468 @@ static int t_wear(void) {
 	return 0;
 }
 
+/* ---------------------------------------------------------------- the third review's findings */
+
+/* A directory of 8 files of 3000 bytes on the small flash, behind the refusing flash. */
+static int r3_volume(nor_sim_t *sim, sieffs_config_t *cfg) {
+	char path[32];
+	cfg_of(cfg, (sieffs_layout_t)layout_under_test, CHUNK);
+	sim_init(sim, 0x8000, 8, RULES);
+	refusing(sim);
+	OK(sieffs_mount(&vol, &sim->flash, cfg));
+	OK(sieffs_format(&vol));
+	OK(sieffs_mkdir(&vol, "/d"));
+	for (int i = 0; i < 8; i++) {
+		snprintf(path, sizeof(path), "/d/f%d", i);
+		put(path, NULL, 3000);
+	}
+	return 0;
+}
+
+/* R1, R3, R4, and the volume's own name and generation: what the mount says of a volume it
+ * cannot read whole, or cannot repair. */
+static int t_review3_mount(void) {
+	sieffs_config_t cfg;
+	nor_sim_t sim;
+	sieffs_file_t f;
+	sieffs_stat_t st;
+	rec_loc_t rec3, root;
+	char name[9], got[4];
+	long reads;
+	int unformatted = 0;
+	group = "review3_mount";
+
+	/* R1: an entry above the root's header, in its block, that the scan stops at. */
+	if (r3_volume(&sim, &cfg))
+		return -1;
+	OK(st_locate(&vol, 3, &rec3));
+	OK(st_locate(&vol, ROOT_ID, &root));
+	EQ(rec3.block == root.block && rec3.fit > root.fit, 1);
+	memset(sim.data + rec3.block * 0x8000 + rec3.fit + 8, 0, 4);
+	OK(sieffs_mount(&vol, &sim.flash, &cfg));
+	EQ(sieffs_formatted(&vol), 1);
+	EQ(vol.readonly, 1);
+	EQ(sieffs_mkdir(&vol, "/x"), SIEFFS_ERR_ROFS);
+	sim_free(&sim);
+
+	/* R1: each of the mount's reads refused in turn: never a volume taken for not formatted. */
+	if (r3_volume(&sim, &cfg))
+		return -1;
+	reads_seen = 0;
+	OK(sieffs_mount(&vol, &sim.flash, &cfg));
+	reads = reads_seen;
+	for (long at = 0; at < reads; at++) {
+		reads_seen = 0;
+		fail_read_nth = at;
+		if (sieffs_mount(&vol, &sim.flash, &cfg) == SIEFFS_OK && !sieffs_formatted(&vol))
+			unformatted++;
+		fail_read_nth = -1;
+	}
+	EQ(unformatted, 0);
+	OK(sieffs_mount(&vol, &sim.flash, &cfg));
+	EQ(verify("/d/f7", 3000), 1);
+
+	/* R1: blocks of another volume's name, with none of this one's: not formatted, and not
+	 * formatted over. */
+	cfg.name = "FFS_1";
+	OK(sieffs_mount(&vol, &sim.flash, &cfg));
+	EQ(sieffs_formatted(&vol), 0);
+	EQ(sieffs_format(&vol), SIEFFS_ERR_EXIST);
+	cfg.name = "FFS_0";
+	OK(sieffs_mount(&vol, &sim.flash, &cfg));
+	EQ(verify("/d/f7", 3000), 1);
+
+	/* R3: a mount that fails leaves nothing mounted. */
+	cfg.index.n = 32;
+	EQ(sieffs_mount(&vol, &sim.flash, &cfg), SIEFFS_ERR_OVERFLOW);
+	EQ(sieffs_unlink(&vol, "/d/f0"), SIEFFS_ERR_INVAL);
+	EQ(sieffs_mkdir(&vol, "/x"), SIEFFS_ERR_INVAL);
+	EQ(sieffs_formatted(&vol), 0);
+	cfg.index.n = NSLOTS;
+	OK(sieffs_mount(&vol, &sim.flash, &cfg));
+	EQ(verify("/d/f0", 3000), 1);
+
+	/* A handle of an earlier mount stays closed when the volume is mounted again. */
+	OK(sieffs_open(&vol, "/d/f1", SIEFFS_O_RDONLY, NULL, &f));
+	OK(sieffs_unmount(&vol));
+	OK(sieffs_mount(&vol, &sim.flash, &cfg));
+	EQ(sieffs_read(&f, got, sizeof(got)), SIEFFS_ERR_INVAL);
+
+	/* The volume keeps its own copy of the name: the caller's buffer changes after the mount, and
+	 * the blocks the reclaims format are still the volume's. */
+	strcpy(name, "FFS_0");
+	cfg.name = name;
+	OK(sieffs_mount(&vol, &sim.flash, &cfg));
+	strcpy(name, "XYZ");
+	for (int i = 0; i < 8; i++) {
+		char path[32];
+		snprintf(path, sizeof(path), "/d/f%d", i);
+		put(path, NULL, 3000);
+	}
+	EQ(sieffs_gc(&vol, 0) > 0, 1);
+	cfg.name = "FFS_0";
+	OK(sieffs_mount(&vol, &sim.flash, &cfg));
+	EQ(vol.nformatted, 8);
+	EQ(verify("/d/f5", 3000), 1);
+	sim_free(&sim);
+
+	/* R1: a format a cut of power stopped, on erased flash, is not a volume: the caller formats
+	 * again. Formatted, it has a root. */
+	for (long cut = 0;; cut++) {
+		int r;
+		cfg_of(&cfg, (sieffs_layout_t)layout_under_test, CHUNK);
+		sim_init(&sim, 0x8000, 8, RULES);
+		OK(sieffs_mount(&vol, &sim.flash, &cfg));
+		sim.ops = 0;
+		sim_cut(&sim, cut);
+		r = sieffs_format(&vol);
+		sim_cut(&sim, -1);
+		if (!r && sim.ops <= cut) {
+			sim_free(&sim);
+			break;
+		}
+		OK(sieffs_mount(&vol, &sim.flash, &cfg));
+		EQ(!sieffs_formatted(&vol) || sieffs_stat(&vol, "/", &st) == SIEFFS_OK, 1);
+		EQ(sieffs_formatted(&vol) || vol.readonly, 1);
+		sim_free(&sim);
+	}
+
+	/* R4: a write cut early, then a mount whose repairs the flash refuses: read only, and what is
+	 * there reads; the next mount repairs it. */
+	for (long cut = 1; cut <= 4; cut++) {
+		if (r3_volume(&sim, &cfg))
+			return -1;
+		sim.ops = 0;
+		sim_cut(&sim, cut);
+		quiet = 1;
+		put("/b", NULL, 5000);
+		quiet = 0;
+		sim_cut(&sim, -1);
+		fail_program_from = programs_seen;
+		OK(sieffs_mount(&vol, &sim.flash, &cfg));
+		EQ(vol.repairs > 0, 1);
+		EQ(vol.readonly, 1);
+		EQ(verify("/d/f2", 3000), 1);
+		fail_program_from = -1;
+		OK(sieffs_mount(&vol, &sim.flash, &cfg));
+		EQ(vol.readonly, 0);
+		EQ(verify("/d/f2", 3000), 1);
+		FIRMWARE_TAKES(&sim, &cfg, 1);
+		sim_free(&sim);
+	}
+	return 0;
+}
+
+/* How many entries of a directory have the name; -1 when the listing fails. */
+static int listed_as(const char *dir, const char *name) {
+	sieffs_dir_t d;
+	sieffs_dirent_t e;
+	int n = 0, r;
+	if (sieffs_opendir(&vol, dir, &d))
+		return -1;
+	while ((r = sieffs_readdir(&d, &e)) > 0)
+		n += !strcmp(e.name, name);
+	sieffs_closedir(&d);
+	return r < 0 ? -1 : n;
+}
+
+static int r3_rename_setup(nor_sim_t *sim, sieffs_config_t *cfg) {
+	cfg_of(cfg, (sieffs_layout_t)layout_under_test, CHUNK);
+	sim_init(sim, 0x8000, 8, RULES);
+	refusing(sim);
+	OK(sieffs_mount(&vol, &sim->flash, cfg));
+	OK(sieffs_format(&vol));
+	OK(sieffs_mkdir(&vol, "/a"));
+	OK(sieffs_mkdir(&vol, "/b"));
+	put("/a/old", NULL, 300);
+	return 0;
+}
+
+/* R5, R6: a rename's old entry beside its new one is not listed; a read the flash refuses does
+ * not hide a file from a listing, nor make a directory with files in it empty. */
+static int t_review3_dirs(void) {
+	sieffs_config_t cfg;
+	nor_sim_t sim;
+	static char want[300];
+	char path[32];
+	long reads;
+	group = "review3_dirs";
+	fill(want, "/a/old", sizeof(want));
+	for (int same = 0; same < 2; same++) {
+		const char *to = same ? "/a/new" : "/b/new";
+		long total;
+		if (r3_rename_setup(&sim, &cfg))
+			return -1;
+		sim.ops = 0;
+		OK(sieffs_rename(&vol, "/a/old", to));
+		total = sim.ops;
+		sim_free(&sim);
+		/* Cut at each operation and mounted read only, nothing mended: the file is listed once,
+		 * and opens where it is listed. */
+		for (long cut = 0; cut < total; cut++) {
+			int a_old, a_new, b_new;
+			if (r3_rename_setup(&sim, &cfg))
+				return -1;
+			sim.ops = 0;
+			sim_cut(&sim, cut);
+			(void)sieffs_rename(&vol, "/a/old", to);
+			sim_cut(&sim, -1);
+			cfg.readonly = 1;
+			OK(sieffs_mount(&vol, &sim.flash, &cfg));
+			a_old = listed_as("/a", "old");
+			a_new = listed_as("/a", "new");
+			b_new = same ? 0 : listed_as("/b", "new");
+			EQ(a_old + a_new + b_new, 1);
+			EQ(exists("/a/old"), a_old);
+			EQ(exists("/a/new"), a_new);
+			EQ(exists("/b/new"), b_new);
+			EQ(verify_prefix(a_old ? "/a/old" : a_new ? "/a/new" : "/b/new", want, sizeof(want)), 1);
+			sim_free(&sim);
+		}
+	}
+	/* The old entry's clear refused (its last two programs): listed once, under the new name. */
+	{
+		long programs;
+		if (r3_rename_setup(&sim, &cfg))
+			return -1;
+		programs = programs_seen;
+		OK(sieffs_rename(&vol, "/a/old", "/a/new"));
+		programs = programs_seen - programs;
+		sim_free(&sim);
+		if (r3_rename_setup(&sim, &cfg))
+			return -1;
+		fail_program_from = programs_seen + programs - 2;
+		EQ(sieffs_rename(&vol, "/a/old", "/a/new"), SIEFFS_ERR_IO);
+		fail_program_from = -1;
+		EQ(listed_as("/a", "new"), 1);
+		EQ(listed_as("/a", "old"), 0);
+		OK(sieffs_unlink(&vol, "/a/new"));
+		EQ(count("/a"), 0);
+		OK(sieffs_mount(&vol, &sim.flash, &cfg));
+		EQ(count("/a"), 0);
+		FIRMWARE_TAKES(&sim, &cfg, 1);
+		sim_free(&sim);
+	}
+
+	/* R6: a listing of 5 files, each of its reads refused in turn: all 5, or an error. */
+	cfg_of(&cfg, (sieffs_layout_t)layout_under_test, CHUNK);
+	sim_init(&sim, 0x8000, 8, RULES);
+	refusing(&sim);
+	OK(sieffs_mount(&vol, &sim.flash, &cfg));
+	OK(sieffs_format(&vol));
+	OK(sieffs_mkdir(&vol, "/l"));
+	for (int i = 0; i < 5; i++) {
+		snprintf(path, sizeof(path), "/l/f%d", i);
+		put(path, NULL, 10);
+	}
+	reads_seen = 0;
+	EQ(count("/l"), 5);
+	reads = reads_seen;
+	for (long at = 0; at < reads; at++) {
+		int n;
+		reads_seen = 0;
+		fail_read_nth = at;
+		n = count("/l");
+		fail_read_nth = -1;
+		EQ(n == 5 || n == -1, 1);
+	}
+
+	/* R6: a directory whose files are all in its second record of entries, removed with each of
+	 * its reads refused in turn: never removed. */
+	OK(sieffs_mkdir(&vol, "/r"));
+	for (int i = 0; i < 40; i++) {
+		snprintf(path, sizeof(path), "/r/f%d", i);
+		put(path, NULL, 10);
+	}
+	for (int i = 0; i < 32; i++) {
+		snprintf(path, sizeof(path), "/r/f%d", i);
+		OK(sieffs_unlink(&vol, path));
+	}
+	reads_seen = 0;
+	EQ(sieffs_rmdir(&vol, "/r"), SIEFFS_ERR_NOTEMPTY);
+	reads = reads_seen;
+	for (long at = 0; at < reads; at++) {
+		int r;
+		reads_seen = 0;
+		fail_read_nth = at;
+		r = sieffs_rmdir(&vol, "/r");
+		fail_read_nth = -1;
+		EQ(r < 0, 1);
+	}
+	OK(sieffs_mount(&vol, &sim.flash, &cfg));
+	EQ(count("/r"), 8);
+	EQ(vol.mended, 0);
+	sim_free(&sim);
+	return 0;
+}
+
+/* The small flash filled with files of 200 bytes until one is refused, then every 40th deleted. */
+static int r3_thinned(nor_sim_t *sim, sieffs_config_t *cfg) {
+	char path[32];
+	int n;
+	cfg_of(cfg, (sieffs_layout_t)layout_under_test, CHUNK);
+	sim_init(sim, 0x8000, 8, RULES);
+	OK(sieffs_mount(&vol, &sim->flash, cfg));
+	OK(sieffs_format(&vol));
+	quiet = 1;
+	for (n = 0; n < 4000; n++) {
+		sieffs_stat_t st;
+		snprintf(path, sizeof(path), "/f%04d", n);
+		put(path, NULL, 200);
+		if (sieffs_stat(&vol, path, &st) || st.size != 200) {
+			(void)sieffs_unlink(&vol, path);
+			break;
+		}
+	}
+	quiet = 0;
+	for (int i = 3; i < n; i += 40) {
+		snprintf(path, sizeof(path), "/f%04d", i);
+		OK(sieffs_unlink(&vol, path));
+	}
+	return 0;
+}
+
+/* R2: room deleted in every block of a full volume, no block's enough for a file: a reclaim's
+ * records go to the gaps of the others, and the room collects in one block. A write a reclaim
+ * cannot make room for costs no erase. And a block whose free FIT holds what a fault left takes
+ * no record above it, where the firmware's scan would reach it. */
+static int t_review3_full(void) {
+	sieffs_config_t cfg;
+	nor_sim_t sim;
+	uint32_t room = 0;
+	long erases;
+	int r;
+	group = "review3_full";
+	if (r3_thinned(&sim, &cfg))
+		return -1;
+	erases = sim.erases;
+	put("/x", NULL, 1500);
+	EQ(verify("/x", 1500), 1);
+	EQ(sim.erases - erases <= 1, 1);
+	OK(sieffs_mount(&vol, &sim.flash, &cfg));
+	EQ(verify("/x", 1500), 1);
+	FIRMWARE_TAKES(&sim, &cfg, 1);
+	/* Reclaimed, the room left is in one block. */
+	OKP(sieffs_gc(&vol, 0));
+	for (uint32_t bi = 0; bi < 8; bi++) {
+		const sieffs_block_t *b = &vol.blocks[bi];
+		if (b->nentries && b->fit_next - b->data_end > room)
+			room = b->fit_next - b->data_end;
+	}
+	EQ(room + 1024 >= vol.capacity_usable - vol.total_bytes, 1);
+	FIRMWARE_TAKES(&sim, &cfg, 1);
+	sim_free(&sim);
+	/* A file of one piece refused costs no erase. */
+	for (uint32_t size = 1500; size <= CHUNK; size += 250) {
+		if (r3_thinned(&sim, &cfg))
+			return -1;
+		erases = sim.erases;
+		quiet = 1;
+		put("/y", NULL, size);
+		quiet = 0;
+		{
+			sieffs_stat_t st;
+			r = sieffs_stat(&vol, "/y", &st) || st.size != size;
+		}
+		if (r)
+			EQ(sim.erases - erases, 0);
+		else
+			EQ(verify("/y", size), 1);
+		FIRMWARE_TAKES(&sim, &cfg, 1);
+		sim_free(&sim);
+	}
+	/* A slot under the next record that a fault left written, which the firmware's scan does not
+	 * reach while the slot above it is erased. */
+	{
+		uint32_t u = layout_under_test == SIEFFS_LAYOUT_ELKA ? 32u : 16u, at;
+		cfg_of(&cfg, (sieffs_layout_t)layout_under_test, CHUNK);
+		sim_init(&sim, 0x8000, 8, RULES);
+		OK(sieffs_mount(&vol, &sim.flash, &cfg));
+		OK(sieffs_format(&vol));
+		put("/a", NULL, 2000);
+		at = vol.blocks[0].fit_next - 2 * u;
+		memcpy(sim.data + at, "\xFF\xFF\xFF\x7F", 4);
+		FIRMWARE_TAKES(&sim, &cfg, 0);
+		OK(sieffs_mount(&vol, &sim.flash, &cfg));
+		put("/b", NULL, 2000);
+		EQ(verify("/b", 2000), 1);
+		FIRMWARE_TAKES(&sim, &cfg, 0);
+		sim_free(&sim);
+	}
+	return 0;
+}
+
+/* E1, E2, E3: flash reads of reading a file in small calls, of reading back through it, and of
+ * creating and removing a file in a directory of 100. */
+static int t_review3_cost(void) {
+	sieffs_config_t cfg;
+	nor_sim_t sim;
+	sieffs_file_t f;
+	static char want[64 * 1024], got[64 * 1024];
+	char path[32];
+	long reads;
+	group = "review3_cost";
+	cfg_of(&cfg, (sieffs_layout_t)layout_under_test, CHUNK);
+	OK(format_sim(&sim, &cfg, RULES));
+	put("/big", NULL, sizeof(want));
+	fill(want, "/big", sizeof(want));
+	/* E1: read in calls of 16 bytes: about one flash read a call, not nine. */
+	OK(sieffs_open(&vol, "/big", SIEFFS_O_RDONLY, NULL, &f));
+	reads = sim.reads;
+	for (uint32_t at = 0; at < sizeof(got); at += 16)
+		EQ(sieffs_read(&f, got + at, 16), 16);
+	reads = sim.reads - reads;
+	EQ(memcmp(got, want, sizeof(got)), 0);
+	EQ(reads <= (long)(sizeof(got) / 16) * 3 / 2, 1);
+	/* E2: bytes read from the end back to the start, a piece at a time. */
+	reads = sim.reads;
+	for (uint32_t piece = sizeof(got) / CHUNK; piece-- > 0;) {
+		char c;
+		EQ(sieffs_seek(&f, (int32_t)(piece * CHUNK + 7), SIEFFS_SEEK_SET), (int)(piece * CHUNK + 7));
+		EQ(sieffs_read(&f, &c, 1), 1);
+		EQ(c, want[piece * CHUNK + 7]);
+	}
+	reads = sim.reads - reads;
+	EQ(reads <= 10L * (long)(sizeof(got) / CHUNK), 1);
+	/* A reader sees what a writer changed since. */
+	{
+		sieffs_file_t w;
+		char c;
+		OK(sieffs_open(&vol, "/big", SIEFFS_O_RDWR, piece, &w));
+		EQ(sieffs_seek(&w, 7, SIEFFS_SEEK_SET), 7);
+		OK(wr(&w, "Z", 1));
+		OK(sieffs_close(&w));
+		EQ(sieffs_seek(&f, 7, SIEFFS_SEEK_SET), 7);
+		EQ(sieffs_read(&f, &c, 1), 1);
+		EQ(c, 'Z');
+	}
+	OK(sieffs_close(&f));
+	/* E3: a create and an unlink in a directory of 100 files. */
+	OK(sieffs_mkdir(&vol, "/d"));
+	for (int i = 0; i < 100; i++) {
+		snprintf(path, sizeof(path), "/d/f%03d", i);
+		put(path, NULL, 100);
+	}
+	reads = sim.reads;
+	put("/d/new", NULL, 100);
+	EQ(sim.reads - reads <= 150, 1);
+	reads = sim.reads;
+	OK(sieffs_unlink(&vol, "/d/f050"));
+	EQ(sim.reads - reads <= 100, 1);
+	reads = sim.reads;
+	OK(sieffs_mkdir(&vol, "/d/sub"));
+	EQ(sim.reads - reads <= 150, 1);
+	EQ(verify("/d/new", 100), 1);
+	EQ(exists("/d/f050"), 0);
+	EQ(count("/d"), 101);
+	OK(sieffs_mount(&vol, &sim.flash, &cfg));
+	EQ(vol.mended, 0);
+	EQ(count("/d"), 101);
+	FIRMWARE_TAKES(&sim, &cfg, 1);
+	sim_free(&sim);
+	return 0;
+}
+
 typedef int (*test_fn)(void);
 static const struct { const char *name; test_fn fn; } tests[] = {
 	{"empty", t_empty}, {"files", t_files}, {"dirs", t_dirs}, {"many", t_many},
@@ -3414,7 +3881,8 @@ static const struct { const char *name; test_fn fn; } tests[] = {
 	{"gap", t_gap}, {"reuse", t_reuse}, {"writers", t_writers}, {"corrupt", t_corrupt}, {"foreign", t_foreign},
 	{"wear", t_wear}, {"hint", t_hint}, {"rename_full", t_rename_full}, {"bad_block", t_bad_block},
 	{"torn_header", t_torn_header}, {"rec4", t_rec4}, {"handles2", t_handles2}, {"edges", t_edges},
-	{"review2_cost", t_review2_cost},
+	{"review2_cost", t_review2_cost}, {"review3_mount", t_review3_mount}, {"review3_dirs", t_review3_dirs},
+	{"review3_full", t_review3_full}, {"review3_cost", t_review3_cost},
 };
 
 
