@@ -1,8 +1,6 @@
 /* SPDX-License-Identifier: MIT */
 #include "tests.h"
 
-void t4_mount_reads(void) {}
-void t5_idempotence(void) {}
 void t6_metamorphic(void) {}
 void t7_sizes(void) {}
 void t8_block_fill(void) {}
@@ -17,7 +15,3 @@ void t20_fuzz(void) {}
 void t21_aging(void) {}
 void t22_cost(void) {}
 void t23_format(void) {}
-void t5_hook(env_t *e, const char *ctx) {
-	(void)e;
-	(void)ctx;
-}
