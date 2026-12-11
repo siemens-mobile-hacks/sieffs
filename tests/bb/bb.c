@@ -1,5 +1,8 @@
 /* SPDX-License-Identifier: MIT */
+#define _POSIX_C_SOURCE 200809L
 #include <stdarg.h>
+#include <sys/wait.h>
+#include <unistd.h>
 #include <stdlib.h>
 #include <string.h>
 #include "bb.h"
@@ -178,4 +181,41 @@ int utf16_to_utf8(const uint16_t *u, int n, char *out, int max) {
 	}
 	out[o] = 0;
 	return o;
+}
+
+void bb_isolated(const char *what, void (*fn)(void *), void *arg) {
+	int pipefd[2];
+	fflush(stdout);
+	fflush(stderr);
+	if (pipe(pipefd)) {
+		fn(arg);
+		return;
+	}
+	pid_t pid = fork();
+	if (pid == 0) {
+		close(pipefd[0]);
+		long f0 = bb_test_fails, c0 = bb_checks;
+		fn(arg);
+		long d[2] = {bb_test_fails - f0, bb_checks - c0};
+		if (write(pipefd[1], d, sizeof(d)) != sizeof(d))
+			_exit(3);
+		fflush(stdout);
+		fflush(stderr);
+		_exit(0);
+	}
+	close(pipefd[1]);
+	long d[2] = {0, 0};
+	ssize_t got = pid > 0 ? read(pipefd[0], d, sizeof(d)) : -1;
+	close(pipefd[0]);
+	int status = 0;
+	if (pid > 0)
+		waitpid(pid, &status, 0);
+	if (got == (ssize_t)sizeof(d)) {
+		bb_fails += d[0];
+		bb_test_fails += d[0];
+		bb_checks += d[1];
+	}
+	if (pid < 0 || got != (ssize_t)sizeof(d) || !WIFEXITED(status) || WEXITSTATUS(status))
+		bb_fail(__FILE__, __LINE__, "%s: crashed (%s %d)", what, WIFSIGNALED(status) ? "signal" : "exit status",
+		        WIFSIGNALED(status) ? WTERMSIG(status) : WEXITSTATUS(status));
 }

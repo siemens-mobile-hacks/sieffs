@@ -56,6 +56,10 @@ void bb_note(const char *fmt, ...) __attribute__((format(printf, 1, 2)));
 
 const char *bb_err(int code);
 
+/* Runs fn(arg) in a child process: a crash there is one failure here, not the end of the run.
+ * The child's failures are counted here too. */
+void bb_isolated(const char *what, void (*fn)(void *), void *arg);
+
 /* Layout names for messages. */
 static inline const char *bb_layout_name(int layout) {
 	return layout == SIEFFS_LAYOUT_ELKA ? "ELKA" : "SGOLD2";
