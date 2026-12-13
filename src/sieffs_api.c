@@ -45,7 +45,9 @@ void sieffs_set_clock(sieffs_volume_t *vol, uint32_t fat_time) {
 }
 
 static int check_flash(const sieffs_flash_t *flash, sieffs_layout_t layout) {
-	if (!flash || !flash->read || !flash->program || !flash->erase || !flash->nblocks || flash->nblocks > MAX_BLOCKS)
+	if (!flash || !flash->read || !flash->nblocks || flash->nblocks > MAX_BLOCKS)
+		return SIEFFS_ERR_INVAL;
+	if (layout != SIEFFS_LAYOUT_SGOLD && (!flash->program || !flash->erase))
 		return SIEFFS_ERR_INVAL;
 	if (flash->block_size < 1024 || flash->block_size > (layout == SIEFFS_LAYOUT_ELKA ? 0x200000u : 0x100000u))
 		return SIEFFS_ERR_INVAL;
@@ -59,7 +61,7 @@ static int check_config(const sieffs_config_t *cfg, const sieffs_flash_t *flash)
 	int r = cfg ? check_flash(flash, cfg->layout) : SIEFFS_ERR_INVAL;
 	if (r)
 		return r;
-	if (cfg->layout != SIEFFS_LAYOUT_ELKA && cfg->layout != SIEFFS_LAYOUT_SGOLD2)
+	if (cfg->layout != SIEFFS_LAYOUT_ELKA && cfg->layout != SIEFFS_LAYOUT_SGOLD2 && cfg->layout != SIEFFS_LAYOUT_SGOLD)
 		return SIEFFS_ERR_INVAL;
 	while (cfg->name && cfg->name[name_len])
 		name_len++;
@@ -124,6 +126,10 @@ int sieffs_mount(sieffs_volume_t *vol, const sieffs_flash_t *flash, const sieffs
 	vol->gen = gen;
 	vol->flash = flash;
 	vol->cfg = *cfg;
+	if (cfg->layout == SIEFFS_LAYOUT_SGOLD) {
+		vol->cfg.readonly = 1;
+		cfg = &vol->cfg;
+	}
 	/* The name is read again at every block's format: the volume keeps its own copy. */
 	for (uint32_t i = 0; i < 8 && cfg->name[i]; i++)
 		vol->name[i] = cfg->name[i];
@@ -159,6 +165,26 @@ int sieffs_mount(sieffs_volume_t *vol, const sieffs_flash_t *flash, const sieffs
 	}
 	if (r == SIEFFS_ERR_OVERFLOW || r == SIEFFS_ERR_IO)
 		return mount_failed(vol, r);
+	if (vol->layout == SIEFFS_LAYOUT_SGOLD) {
+		uint32_t data;
+		sieffs_dir_t dir;
+		vol->readonly = 1;
+		if (r || vol->repairs || !vol->nformatted)
+			return mount_failed(vol, r ? r : SIEFFS_ERR_INVAL);
+		if ((r = st_locate(vol, 0, &loc)) || loc.size < 4 ||
+		    (r = st_read_record(vol, &loc, 0, b, 4)))
+			return mount_failed(vol, r ? r : SIEFFS_ERR_INVAL);
+		uint32_t chunk = get32(b) >> 16;
+		if (!power_of_two(chunk) || chunk < 256 || chunk > REC_MAX)
+			return mount_failed(vol, SIEFFS_ERR_INVAL);
+		if (chunk > cfg->chunk_size)
+			return mount_failed(vol, SIEFFS_ERR_OVERFLOW);
+		vol->chunk_size = chunk;
+		vol->chunk_shift = st_top_bit(chunk);
+		if ((r = sg_lookup(vol, "/", &root, &data)) || (r = sg_dir(vol, &root, data, &dir)))
+			return mount_failed(vol, r);
+		return SIEFFS_OK;
+	}
 	scan_damaged = r != SIEFFS_OK;
 	damaged = scan_damaged;
 	if (!vol->nformatted) {
@@ -345,6 +371,8 @@ int sieffs_open(sieffs_volume_t *vol, const char *path, int flags, uint8_t *piec
 		return SIEFFS_ERR_INVAL;
 	if (flags & ~(access | SIEFFS_O_CREAT | SIEFFS_O_TRUNC | SIEFFS_O_EXCL) || (flags & access) == access)
 		return SIEFFS_ERR_INVAL;
+	if (vol->layout == SIEFFS_LAYOUT_SGOLD)
+		return sg_open(vol, path, flags, file);
 	/* A handle open for writing, opened again without a close, is closed first: what it has goes
 	 * to the flash, and its file is free for another writer. */
 	for (int i = 0; i < SIEFFS_WRITERS; i++) {
@@ -599,6 +627,17 @@ int sieffs_stat(sieffs_volume_t *vol, const char *path, sieffs_stat_t *st) {
 	int r;
 	if (!vol || !vol->flash || !st)
 		return SIEFFS_ERR_INVAL;
+	if (vol->layout == SIEFFS_LAYOUT_SGOLD) {
+		uint32_t data;
+		r = sg_lookup(vol, path, &hdr, &data);
+		if (r)
+			return r;
+		st->size = hdr.size;
+		st->time = hdr.time;
+		st->attributes = hdr.attr;
+		nm_to_utf8(hdr.name.units, hdr.name.len, st->name, sizeof(st->name));
+		return SIEFFS_OK;
+	}
 	r = resolve(vol, path, &p);
 	if (r == SIEFFS_ERR_ISDIR) {
 		/* The root. */
@@ -655,6 +694,11 @@ int sieffs_opendir(sieffs_volume_t *vol, const char *path, sieffs_dir_t *dir) {
 	int r;
 	if (!vol || !vol->flash || !dir)
 		return SIEFFS_ERR_INVAL;
+	if (vol->layout == SIEFFS_LAYOUT_SGOLD) {
+		uint32_t data;
+		r = sg_lookup(vol, path, &hdr, &data);
+		return r ? r : sg_dir(vol, &hdr, data, dir);
+	}
 	r = resolve(vol, path, &p);
 	if (r == SIEFFS_ERR_ISDIR) {
 		hdr.id = ROOT_ID;
@@ -693,6 +737,8 @@ int sieffs_readdir(sieffs_dir_t *dir, sieffs_dirent_t *entry) {
 	int r;
 	if (!dir || dir->open != 1 || !entry || !handle_live(dir->vol, dir->gen))
 		return SIEFFS_ERR_INVAL;
+	if (dir->vol->layout == SIEFFS_LAYOUT_SGOLD)
+		return sg_readdir(dir, entry);
 	if (dir->incarnation != st_reader_tag(dir->vol, dir->id, 0))
 		return SIEFFS_ERR_NOENT;
 	for (;;) {
@@ -770,6 +816,10 @@ static uint32_t payload_bytes(const sieffs_volume_t *vol, uint32_t room) {
 }
 
 void sieffs_statvfs(const sieffs_volume_t *vol, uint32_t *total, uint32_t *free_bytes) {
+	if (vol && vol->layout == SIEFFS_LAYOUT_SGOLD) {
+		sieffs_obex_space(vol, total, free_bytes);
+		return;
+	}
 	uint32_t limit = vol && vol->flash ? st_data_limit(vol) : 0;
 	if (total)
 		*total = limit ? payload_bytes(vol, limit) : 0;
@@ -805,6 +855,11 @@ void sieffs_obex_space(const sieffs_volume_t *vol, uint32_t *total, uint32_t *fr
 		if (free_bytes)
 			*free_bytes = 0;
 		return;
+	}
+	if (vol->layout == SIEFFS_LAYOUT_SGOLD) {
+		part = 16;
+		tail = 0;
+		largest = 0xFFFE;
 	}
 	piece = vol->chunk_size;
 	block = vol->flash->block_size;

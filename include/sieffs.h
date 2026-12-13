@@ -1,6 +1,6 @@
 /* SPDX-License-Identifier: MIT */
 /*
- * sieffs: a driver for the Siemens file system of SGOLD2 and SGOLD2 ELKA phones, written to do
+ * sieffs: a driver for the Siemens file system of SGOLD, SGOLD2 and SGOLD2 ELKA phones, written to do
  * what the phones' firmware does to the flash (doc/stock-ffs.md; the numbers in comments are that
  * document's).
  *
@@ -53,9 +53,11 @@ extern "C" {
 typedef enum {
 	SIEFFS_LAYOUT_ELKA  = 0, /* EL71: records of up to 512 bytes inline under their FIT entry (F3) */
 	SIEFFS_LAYOUT_SGOLD2 = 1, /* S75: the data packed after the block header */
+	SIEFFS_LAYOUT_SGOLD = 2, /* S66: 16-bit object IDs, always mounted read-only */
 } sieffs_layout_t;
 
-/* The flash of one volume: nblocks erase blocks of block_size bytes from offset base. */
+/* The flash of one volume: nblocks erase blocks of block_size bytes from offset base.
+ * The read-only SGOLD layout permits NULL program and erase callbacks. */
 typedef struct sieffs_flash {
 	void *ctx;
 	/* Reads len bytes at off. Returns 0 or SIEFFS_ERR_IO. */
@@ -318,6 +320,8 @@ void sieffs_set_clock(sieffs_volume_t *vol, uint32_t fat_time);
  * the volume unmounted. Zero-initialize the volume before its first mount. Preserve it across
  * mounts so old handles stay invalid. Every mount attempt discards pending writes and invalidates
  * existing handles. Call sieffs_unmount first to flush writers.
+ * SGOLD requires an intact formatted volume. It never repairs or writes, even
+ * when cfg->readonly is zero. See doc/sgold.md for the supported object format.
  */
 int sieffs_mount(sieffs_volume_t *vol, const sieffs_flash_t *flash, const sieffs_config_t *cfg);
 /* Writes what the writers hold and closes every handle. SIEFFS_ERR_ROFS when a volume that went

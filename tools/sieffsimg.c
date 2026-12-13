@@ -2,7 +2,7 @@
 /*
  * sieffsimg: the driver on an image of one volume, for checks against other implementations.
  *
- *   sieffsimg IMAGE OFFSET BLOCK_SIZE NBLOCKS ELKA|SGOLD2 NAME CHUNK ls [PATH]
+ *   sieffsimg IMAGE OFFSET BLOCK_SIZE NBLOCKS ELKA|SGOLD2|SGOLD NAME CHUNK ls [PATH]
  *   sieffsimg ... get PATH OUT          writes a file of the volume to OUT
  *   sieffsimg ... put PATH IN           writes IN to the volume as PATH
  *   sieffsimg ... mkdir PATH | rm PATH | mv FROM TO | stat PATH
@@ -261,9 +261,13 @@ int main(int argc, char **argv) {
 	uint8_t *buf;
 
 	if (argc < 9) {
-		fprintf(stderr, "usage: sieffsimg IMAGE OFFSET BLOCK_SIZE NBLOCKS ELKA|SGOLD2 NAME CHUNK COMMAND [ARGS]\n");
+		fprintf(stderr, "usage: sieffsimg IMAGE OFFSET BLOCK_SIZE NBLOCKS ELKA|SGOLD2|SGOLD NAME CHUNK COMMAND [ARGS]\n");
 		return 2;
 	}
+	if (!strcmp(argv[5], "SGOLD"))
+		ro = 1;
+	else if (strcmp(argv[5], "ELKA") && strcmp(argv[5], "SGOLD2"))
+		return fail("unknown layout", -1);
 	memset(&im, 0, sizeof(im));
 	memset(&flash, 0, sizeof(flash));
 	memset(&cfg, 0, sizeof(cfg));
@@ -299,7 +303,8 @@ int main(int argc, char **argv) {
 			fclose(mf);
 		}
 	}
-	cfg.layout = !strcmp(argv[5], "ELKA") ? SIEFFS_LAYOUT_ELKA : SIEFFS_LAYOUT_SGOLD2;
+	cfg.layout = !strcmp(argv[5], "ELKA") ? SIEFFS_LAYOUT_ELKA :
+	             !strcmp(argv[5], "SGOLD") ? SIEFFS_LAYOUT_SGOLD : SIEFFS_LAYOUT_SGOLD2;
 	cfg.name = argv[6];
 	cfg.chunk_size = (uint32_t)strtoul(argv[7], NULL, 0);
 	cfg.index.keys = keys;
@@ -336,7 +341,7 @@ int main(int argc, char **argv) {
 		return 0;
 	}
 	if (ro) {
-		fprintf(stderr, "sieffsimg: SIEFFSIMG_RO is set\n");
+		fprintf(stderr, "sieffsimg: image opened read-only\n");
 		return 1;
 	}
 	if (!strcmp(argv[8], "format") && (argc == 9 || (argc == 11 && !strcmp(argv[9], "tree")))) {

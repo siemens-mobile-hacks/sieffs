@@ -14,9 +14,10 @@ lib/libsieffs.a: $(SRC) include/sieffs.h src/sieffs_internal.h
 	$(CC) $(CFLAGS) -c src/sieffs_name.c -o build/sieffs_name.o
 	$(CC) $(CFLAGS) -c src/sieffs_api.c -o build/sieffs_api.o
 	$(CC) $(CFLAGS) -c src/name_tables.c -o build/name_tables.o
+	$(CC) $(CFLAGS) -c src/sieffs_sgold.c -o build/sieffs_sgold.o
 	ar rcs $@ build/*.o
 
-test: $(SRC) $(wildcard tests/*.c tests/*.h)
+test: test-sgold $(SRC) $(wildcard tests/*.c tests/*.h)
 	@mkdir -p build
 	$(CC) $(CFLAGS) -DSIEFFS_COUNT_WORK -fsanitize=address,undefined -fno-omit-frame-pointer -Isrc -Itests $(SRC) tests/nor_sim.c tests/fw_model.c tests/test_sieffs.c -o build/test_sieffs
 	ASAN_OPTIONS=detect_leaks=0 build/test_sieffs
@@ -69,3 +70,9 @@ bench-phone-csv: build/bench
 .PHONY: bench-arm
 bench-arm:
 	@sh tests/arm-size.sh
+
+.PHONY: test-sgold
+test-sgold:
+	@mkdir -p build
+	$(CC) $(CFLAGS) -fsanitize=address,undefined -fno-omit-frame-pointer -Itests $(SRC) tests/nor_sim.c tests/test_sgold.c -o build/test_sgold
+	ASAN_OPTIONS=detect_leaks=0 build/test_sgold

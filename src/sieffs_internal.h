@@ -122,6 +122,13 @@ typedef struct path {
 	sieffs_name_t name;
 } path_t;
 
+/* sieffs_sgold.c */
+int sg_dir(sieffs_volume_t *, const sieffs_hdr_t *, uint32_t, sieffs_dir_t *);
+int sg_lookup(sieffs_volume_t *, const char *, sieffs_hdr_t *, uint32_t *);
+int sg_readdir(sieffs_dir_t *, sieffs_dirent_t *);
+int sg_open(sieffs_volume_t *, const char *, int, sieffs_file_t *);
+int sg_read(sieffs_file_t *, uint8_t *, uint32_t);
+
 /* sieffs_store.c */
 int st_read(const sieffs_volume_t *vol, uint32_t off, void *buf, uint32_t len);
 int st_program(sieffs_volume_t *vol, uint32_t off, const void *buf, uint32_t len);

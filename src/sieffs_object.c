@@ -1128,6 +1128,8 @@ int sieffs_read(sieffs_file_t *file, void *buf, uint32_t len) {
 	if (r)
 		return r;
 	vol = file->vol;
+	if (vol->layout == SIEFFS_LAYOUT_SGOLD)
+		return sg_read(file, out, len);
 	/* A writer's chain is the handle's, which its header on the flash is behind while it is dirty.
 	 * A reader's is the header's: another handle may have cut the file, and the ids it freed may
 	 * be another file's by now. What a reader read stands while nothing on the volume changes. */

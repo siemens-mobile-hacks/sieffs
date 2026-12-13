@@ -1,9 +1,11 @@
 # sieffs
 
-A file system driver for the Siemens FFS of the SGOLD2 phones (ELKA: EL71; SGOLD2: S75), written
+A file system driver for Siemens FFS on SGOLD and SGOLD2 phones, written
 from what the stock firmware does, to replace littlefs where the phone's own file system is
 wanted.
 
+- [SGOLD](doc/sgold.md) supports read-only access on S66 and related models.
+  The write and repair behavior below applies to ELKA (EL71) and SGOLD2 (S75).
 - One C library, no operating system dependencies: `src/`, the API in `include/sieffs.h`.
   C17, MIT.
 - Everything the driver writes is laid out, and written in the order, the stock firmware uses
@@ -54,7 +56,7 @@ sieffs_flash_t flash = { my_ctx, my_read, my_program, my_erase, base, block_size
 sieffs_config_t cfg = { 0 };
 sieffs_volume_t vol = {0};
 
-cfg.layout      = SIEFFS_LAYOUT_ELKA;      /* or SIEFFS_LAYOUT_SGOLD2 */
+cfg.layout      = SIEFFS_LAYOUT_ELKA;      /* or SIEFFS_LAYOUT_SGOLD2, SIEFFS_LAYOUT_SGOLD (read-only) */
 cfg.name        = "FFS_0";                 /* the name in the blocks' headers */
 cfg.chunk_size  = 2048;                    /* the largest piece size the piece buffers take: 2048 for
                                               FFS_0 and FFS_1, 4096 for FFS_2; a volume of larger
@@ -101,7 +103,7 @@ them over an emulator's flash trace).
 
 ## Checking against the other implementations
 
-    sieffsimg IMAGE OFFSET BLOCK_SIZE NBLOCKS ELKA|SGOLD2 NAME CHUNK COMMAND
+    sieffsimg IMAGE OFFSET BLOCK_SIZE NBLOCKS ELKA|SGOLD2|SGOLD NAME CHUNK COMMAND
 
 mounts the volume at `OFFSET` of `IMAGE` (blocks one behind the other; a file named by
 `SIEFFSIMG_MAP` gives the image offset of each block otherwise) and runs one command: `ls`,
