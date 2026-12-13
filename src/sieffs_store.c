@@ -19,9 +19,30 @@ typedef struct entry {
 
 /* ---------------------------------------------------------------- flash */
 
+/* Confirm against the flash callback, without using cached locations as data.
+ * A bounded buffer also covers directory records and GC during recovery. */
+static int verify_read(sieffs_flash_t *f, uint32_t off, const uint8_t *buf, uint32_t len) {
+	uint8_t check[32];
+	while (len) {
+		uint32_t n = len < sizeof(check) ? len : sizeof(check);
+		/* A callback may report success without filling the buffer. Avoid
+		 * matching bytes left by a preceding, identical chunk. */
+		for (uint32_t i = 0; i < n; i++)
+			check[i] = (uint8_t)~buf[i];
+		if (f->read(f, off, check, n) || memcmp(check, buf, n))
+			return SIEFFS_ERR_IO;
+		off += n;
+		buf += n;
+		len -= n;
+	}
+	return SIEFFS_OK;
+}
+
 int st_read(const sieffs_volume_t *vol, uint32_t off, void *buf, uint32_t len) {
 	sieffs_flash_t *f = (sieffs_flash_t *)vol->flash;
-	if (!f->read(f, off, buf, len))
+	if (vol->verify_reads && len)
+		memset(buf, 0, len);
+	if (!f->read(f, off, buf, len) && (!vol->verify_reads || !verify_read(f, off, buf, len)))
 		return SIEFFS_OK;
 	((sieffs_volume_t *)vol)->read_errors++;
 	return SIEFFS_ERR_IO;
@@ -29,6 +50,8 @@ int st_read(const sieffs_volume_t *vol, uint32_t off, void *buf, uint32_t len) {
 
 int st_program(sieffs_volume_t *vol, uint32_t off, const void *buf, uint32_t len) {
 	sieffs_flash_t *f = (sieffs_flash_t *)vol->flash;
+	if (vol->verify_reads && (vol->read_errors || vol->readonly))
+		return SIEFFS_ERR_IO;
 	return f->program(f, off, buf, len) ? SIEFFS_ERR_IO : SIEFFS_OK;
 }
 
@@ -71,6 +94,8 @@ static int reads_deleted(sieffs_volume_t *vol, uint32_t off) {
 
 static int block_erase(sieffs_volume_t *vol, uint32_t block) {
 	sieffs_flash_t *f = (sieffs_flash_t *)vol->flash;
+	if (vol->verify_reads && (vol->read_errors || vol->readonly))
+		return SIEFFS_ERR_IO;
 	return f->erase(f, block) ? SIEFFS_ERR_IO : SIEFFS_OK;
 }
 

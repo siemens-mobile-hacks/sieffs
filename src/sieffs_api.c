@@ -106,6 +106,36 @@ static int holds_objects(const sieffs_volume_t *vol) {
 	return 0;
 }
 
+/* A false end of chain makes a whole file tail appear unreachable. Only repeat
+ * the scan when object work is pending. Rebuild the index so a silently missed
+ * FIT entry cannot give the same false answer twice through a cached lookup. */
+static int check_objects(sieffs_volume_t *vol) {
+	int n = obj_check(vol, 0);
+	if (n > 0 && !vol->readonly && !vol->read_errors) {
+		uint32_t records = vol->nrecords, formatted = vol->nformatted, repairs = vol->repairs;
+		uint8_t config[8];
+		rec_loc_t loc;
+		vol->verify_reads = 1;
+		int r = st_scan(vol, 0);
+		if (r || vol->repairs || vol->nrecords != records || vol->nformatted != formatted ||
+		    st_locate(vol, CONFIG_ID, &loc) || st_read_record(vol, &loc, 0, config, sizeof(config)) ||
+		    get32(config + 4) != vol->chunk_size || obj_check(vol, 0) != n || vol->readonly || vol->read_errors) {
+			vol->readonly = 1;
+			/* A failed scan may have discarded the index. Recover it read only.
+			 * Never present a previously formatted volume as empty. */
+			vol->verify_reads = 0;
+			if ((r || !vol->nformatted) && (st_scan(vol, 0) || !vol->nformatted))
+				return SIEFFS_ERR_IO;
+		} else {
+			n = obj_check(vol, 1);
+		}
+		vol->repairs = repairs;
+		vol->verify_reads = 0;
+	}
+	vol->mended = n > 0 ? (uint32_t)n : 0;
+	return SIEFFS_OK;
+}
+
 int sieffs_mount(sieffs_volume_t *vol, const sieffs_flash_t *flash, const sieffs_config_t *cfg) {
 	sieffs_hdr_t root;
 	uint8_t b[8];
@@ -233,10 +263,8 @@ int sieffs_mount(sieffs_volume_t *vol, const sieffs_flash_t *flash, const sieffs
 	}
 	/* What a cut of power left of an operation of more records than one (obj_check): counted on
 	 * any volume, mended on one the mount may write to. */
-	if (!damaged) {
-		r = obj_check(vol, !vol->readonly);
-		vol->mended = r > 0 ? (uint32_t)r : 0;
-	}
+	if (!damaged && check_objects(vol))
+		return mount_failed(vol, SIEFFS_ERR_IO);
 	if (vol->read_errors)
 		vol->readonly = 1;
 	return SIEFFS_OK;

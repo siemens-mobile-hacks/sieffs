@@ -168,6 +168,7 @@ typedef struct sieffs_volume {
 	uint8_t layout;
 	uint8_t readonly;
 	uint8_t in_gc;
+	uint8_t verify_reads; /* compare fresh reads during object recovery */
 	uint32_t place_block, place_gap; /* last best fit and largest gap it skipped, or zero for no hint */
 	uint16_t spare;     /* the block a reclaim moves to, 0xFFFF for none (B2) */
 	uint16_t resume;    /* a block a cut of power left being reclaimed, 0xFFFF for none (B4) */
@@ -320,6 +321,10 @@ void sieffs_set_clock(sieffs_volume_t *vol, uint32_t fat_time);
  * the volume unmounted. Zero-initialize the volume before its first mount. Preserve it across
  * mounts so old handles stay invalid. Every mount attempt discards pending writes and invalidates
  * existing handles. Call sieffs_unmount first to flush writers.
+ * Object cleanup requires a fresh index scan and a second object check. Disagreement
+ * or a file chain ending before its declared length leaves the volume read only,
+ * as do multiple disconnected file headers. Stable corruption which resembles a
+ * single interrupted operation cannot always be distinguished.
  * SGOLD requires an intact formatted volume. It never repairs or writes, even
  * when cfg->readonly is zero. See doc/sgold.md for the supported object format.
  */

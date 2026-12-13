@@ -120,6 +120,12 @@ static int part_read(const sieffs_volume_t *vol, uint32_t id, part_t *p) {
 	p->id = get32(b);
 	p->prev = get32(b + 4);
 	p->next = get32(b + 8);
+	/* A valid part-sized entry that contradicts its own id is not evidence
+	 * of a torn link. Do not discard a chain based on that payload. */
+	if (p->id != id && vol->verify_reads) {
+		((sieffs_volume_t *)vol)->read_errors++;
+		return SIEFFS_ERR_IO;
+	}
 	return p->id == id ? SIEFFS_OK : SIEFFS_ERR_INVAL;
 }
 
@@ -1680,12 +1686,36 @@ static int sync_size(sieffs_volume_t *vol, uint32_t id, int fix) {
 	return 1;
 }
 
+/* A torn patch can be completed only when the programmed bits and the
+ * successor's back-link identify one part. Never choose between two tails. */
+static int link_target(const sieffs_volume_t *vol, uint32_t holder, uint32_t next, part_t *target) {
+	int found = 0;
+	for (uint32_t i = 0; i < vol->nslots; i++) {
+		uint32_t id = index_id(vol->keys[i]);
+		part_t p;
+		if (id == ID_NONE || (id & 1) || id < FIRST_ID || (next & id) != id)
+			continue;
+		int r = part_read(vol, id, &p);
+		if (r && r != SIEFFS_ERR_NOENT && r != SIEFFS_ERR_INVAL)
+			return r;
+		if (r || p.prev != holder)
+			continue;
+		if (found)
+			return SIEFFS_ERR_INVAL;
+		*target = p;
+		found = 1;
+	}
+	return found ? SIEFFS_OK : SIEFFS_ERR_NOENT;
+}
+
 /* Marks a header's chain reached and looked at: its data or entries, its parts and theirs. A chain
  * that does not read to its end makes the check unsure. Returns 1 for a file whose chain goes past
  * its size, or whose last piece's record is longer than the size leaves it: a write or a truncation
  * that stopped, which end_chain() ends. */
 static int mark_chain(sieffs_volume_t *vol, const sieffs_hdr_t *hdr, int *unsure) {
-	uint32_t next = hdr->next, parts = 0, last_data = hdr->id + 1, pieces;
+	uint32_t next = hdr->next, parts = 0, last_data = hdr->id + 1;
+	uint32_t pieces = hdr->size ? 1 + ((hdr->size - 1) >> vol->chunk_shift) : 0;
+	int patch = 0;
 	rec_loc_t loc;
 	part_t p;
 	st_mark(vol, hdr->id + 1);
@@ -1697,8 +1727,16 @@ static int mark_chain(sieffs_volume_t *vol, const sieffs_hdr_t *hdr, int *unsure
 		}
 		/* A link no part answers to: a patch of it a cut of power tore (fix_link()). */
 		r = next < FIRST_ID || next > ID_MAX ? SIEFFS_ERR_NOENT : part_read(vol, next, &p);
-		if (r == SIEFFS_ERR_NOENT || r == SIEFFS_ERR_INVAL)
-			return 1;
+		if (r == SIEFFS_ERR_NOENT || r == SIEFFS_ERR_INVAL) {
+			if (is_dir(hdr) || parts + 1 >= pieces)
+				return 1;
+			/* Ending here would strand data covered by the committed size.
+			 * Follow a provable torn link without writing, or stop cleanup. */
+			r = link_target(vol, last_data - 1, next, &p);
+			if (r || patch)
+				goto short_chain;
+			patch = 1;
+		}
 		if (r) {
 			*unsure = 1;
 			return 0;
@@ -1710,14 +1748,20 @@ static int mark_chain(sieffs_volume_t *vol, const sieffs_hdr_t *hdr, int *unsure
 	}
 	if (is_dir(hdr))
 		return 0;
-	pieces = (hdr->size + vol->chunk_size - 1) >> vol->chunk_shift;
-	if (parts + 1 > (pieces ? pieces : 1))
-		return 1;
 	if (parts + 1 < pieces)
-		return 0;
+		goto short_chain;
+	if (patch || parts + 1 > (pieces ? pieces : 1))
+		return 1;
 	if (st_locate(vol, last_data, &loc))
 		return 0;
 	return loc.size > hdr->size - (pieces ? pieces - 1 : 0) * vol->chunk_size;
+
+short_chain:
+	/* A stable missing part survives any number of re-reads. The detached
+	 * records may be the file's only copy, not debris from a truncation. */
+	*unsure = 1;
+	vol->readonly = 1;
+	return 0;
 }
 
 /*
@@ -1726,6 +1770,7 @@ static int mark_chain(sieffs_volume_t *vol, const sieffs_hdr_t *hdr, int *unsure
  * is completed; with none, the record is written again ending the chain there.
  */
 static int fix_link(sieffs_volume_t *vol, sieffs_hdr_t *hdr) {
+	rec_loc_t loc;
 	uint32_t holder = hdr->id, holder_prev = ID_NONE, next = hdr->next;
 	part_t p;
 	for (uint32_t k = 0; k < 0x10000 && next != ID_NONE; k++) {
@@ -1738,19 +1783,13 @@ static int fix_link(sieffs_volume_t *vol, sieffs_hdr_t *hdr) {
 		}
 		if (r != SIEFFS_ERR_NOENT && r != SIEFFS_ERR_INVAL)
 			return r;
-		for (uint32_t i = 0; i < vol->nslots; i++) {
-			uint32_t id = index_id(vol->keys[i]);
-			rec_loc_t loc;
-			if (id == ID_NONE || (id & 1) || id < FIRST_ID || (next & id) != id)
-				continue;
-			r = part_read(vol, id, &p);
-			if (r && r != SIEFFS_ERR_NOENT && r != SIEFFS_ERR_INVAL)
-				return r;
-			if (r || p.prev != holder)
-				continue;
+		r = link_target(vol, holder, next, &p);
+		if (!r) {
 			r = st_locate(vol, holder, &loc);
-			return r ? r : patch_link(vol, &loc, id);
+			return r ? r : patch_link(vol, &loc, p.id);
 		}
+		if (r != SIEFFS_ERR_NOENT)
+			return r;
 		if (holder == hdr->id) {
 			hdr->next = ID_NONE;
 			return obj_hdr_write(vol, hdr);
@@ -2009,11 +2048,21 @@ int obj_check(sieffs_volume_t *vol, int fix) {
 	}
 	r = SIEFFS_OK;
 	more = 0;
+	unsigned detached = 0;
 	const uint32_t *slots = mount_slots(vol);
 	uint32_t count = slots ? vol->nrecords : vol->nslots;
-	for (uint32_t i = 0; !unsure && i < count; i++) {
+	/* Even an incomplete directory walk must check for detached objects
+	 * before fix_link() can make the early end permanent. */
+	for (uint32_t i = 0; (!fix || !unsure) && i < count; i++) {
 		uint32_t k = slots ? slots[i] : i;
-		if (vol->keys[k] != ID_NONE && index_id(vol->keys[k]) >= FIRST_ID && !(vol->vals[k] & REACHED))
+		uint32_t id = index_id(vol->keys[k]);
+		if (id == ID_NONE || id < FIRST_ID || (vol->vals[k] & REACHED))
+			continue;
+		/* An interrupted unlink can strand one object. Multiple independent
+		 * headers suggest an incomplete directory or index. Preserve them. */
+		if (!fix && !(id & 1) && !obj_hdr_read(vol, id, &hdr) && ++detached > 1)
+			vol->readonly = 1;
+		if (!unsure)
 			more++;
 	}
 	n += more;

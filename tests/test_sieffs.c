@@ -4126,6 +4126,135 @@ static int t_review4_files(void) {
 	return 0;
 }
 
+/* Successful read, wrong bytes. A missing part or a false final link must not
+ * turn the rest of an intact file into orphan records at a writable mount. */
+static uint32_t bad_off;
+static int bad_kind, bad_reads, flipped_scan;
+static int silent_read(sieffs_flash_t *f, uint32_t off, void *buf, uint32_t len) {
+	if (bad_kind == 5 && vol.verify_reads) {
+		memset(buf, 0xFF, len); /* the whole repeat scan looks erased */
+		return 0;
+	}
+	if (bad_kind == 6) {
+		/* Identical chunks. Silently omit the final byte of the second
+		 * verification read, where the previous chunk left the same byte. */
+		memset(buf, 0xA5, off == 32 && len == 32 ? len - 1 : len);
+		return 0;
+	}
+	int r = real_read(f, off, buf, len);
+	if (!r && bad_kind == 4 && vol.verify_reads && !flipped_scan && len) {
+		((uint8_t *)buf)[0] ^= 1;
+		flipped_scan = 1;
+	}
+	if (!r && bad_off >= off && bad_off + 4 <= off + len && (bad_reads++ == 0 || bad_kind == 3)) {
+		uint8_t *p = (uint8_t *)buf + (bad_off - off);
+		if (bad_kind == 0 || bad_kind >= 3)
+			p[0] ^= 2;
+		else if (bad_kind == 1)
+			memset(p, 0xFF, 4);
+		else
+			p[0] = 0;  /* FIT state: deleted */
+	}
+	return r;
+}
+
+static int t_transient(void) {
+	sieffs_config_t cfg;
+	nor_sim_t sim;
+	sieffs_hdr_t h;
+	rec_loc_t loc;
+	uint32_t lo, hi;
+	for (bad_kind = 0; bad_kind < 6; bad_kind++) {
+		cfg_of(&cfg, (sieffs_layout_t)layout_under_test, CHUNK);
+		OK(format_sim(&sim, &cfg, RULES));
+		put("/f", NULL, 5 * CHUNK);
+		OK(obj_hdr_read(&vol, obj_id_of("/f"), &h));
+		OK(st_locate(&vol, h.next, &loc));
+		record_range(h.next, &lo, &hi);
+		bad_off = lo + (layout_under_test == SIEFFS_LAYOUT_ELKA ? 4 : 0);
+		if (bad_kind == 1)
+			bad_off += 8;
+		if (bad_kind == 2)
+			bad_off = loc.block * sim.flash.block_size + loc.fit;
+		bad_reads = flipped_scan = 0;
+		real_read = sim.flash.read;
+		sim.flash.read = silent_read;
+		long ops = sim.ops;
+		OK(sieffs_mount(&vol, &sim.flash, &cfg));
+		EQ(bad_reads > 0, 1);
+		EQ(flipped_scan, bad_kind == 4);
+		EQ(sieffs_formatted(&vol), 1);
+		EQ(vol.readonly, 1);
+		EQ(sim.ops, ops);
+		EQ(sieffs_mkdir(&vol, "/no"), SIEFFS_ERR_ROFS);
+		sim.flash.read = real_read;
+		OK(sieffs_mount(&vol, &sim.flash, &cfg));
+		EQ(vol.readonly, 0);
+		EQ(verify("/f", 5 * CHUNK), 1);
+		sim_free(&sim);
+	}
+	bad_kind = 6;
+	OK(format_sim(&sim, &cfg, RULES));
+	vol.verify_reads = 1;
+	sim.flash.read = silent_read;
+	uint8_t payload[64];
+	EQ(st_read(&vol, 0, payload, sizeof(payload)), SIEFFS_ERR_IO);
+	vol.verify_reads = 0;
+	sim_free(&sim);
+	return 0;
+}
+
+/* A committed file is longer than its chain, or several complete files
+ * disappeared from a directory. Repeating the scan cannot explain either. */
+static int t_detached(void) {
+	sieffs_config_t cfg;
+	nor_sim_t sim;
+	sieffs_hdr_t h;
+	rec_loc_t part;
+	uint32_t d, slot, word;
+	cfg_of(&cfg, (sieffs_layout_t)layout_under_test, CHUNK);
+	for (int kind = 0; kind < 4; kind++) {
+		OK(format_sim(&sim, &cfg, RULES));
+		put("/first", NULL, 5 * CHUNK);
+		put("/second", NULL, 3 * CHUNK);
+		uint32_t a = id_of("/first"), b = id_of("/second");
+		OK(obj_hdr_read(&vol, a, &h));
+		if (kind == 0) {
+			h.next = ID_NONE;
+			OK(obj_hdr_write(&vol, &h));
+		} else if (kind == 1) {
+			OK(st_locate(&vol, h.next, &part));
+			OK(st_delete_record(&vol, &part));
+		} else if (kind == 2) {
+			EQ(entry_of(NULL, a, &d, &slot, &word), 1);
+			OK(entry_write(&vol, d, slot, 0, NULL));
+			EQ(entry_of(NULL, b, &d, &slot, &word), 1);
+			OK(entry_write(&vol, d, slot, 0, NULL));
+		} else {
+			/* Losing one directory part can hide many intact headers. */
+			for (int i = 0; i < 40; i++) {
+				char name[16];
+				snprintf(name, sizeof(name), "/x%d", i);
+				put(name, "x", 1);
+			}
+			OK(obj_hdr_read(&vol, ROOT_ID, &h));
+			OK(st_locate(&vol, h.next, &part));
+			OK(st_delete_record(&vol, &part));
+		}
+		long ops = sim.ops;
+		uint32_t records = vol.nrecords;
+		OK(sieffs_mount(&vol, &sim.flash, &cfg));
+		EQ(vol.readonly, 1);
+		EQ(vol.nrecords, records);
+		EQ(sim.ops, ops);
+		EQ(has_record(a), 1);
+		EQ(has_record(b), 1);
+		EQ(sieffs_mkdir(&vol, "/no"), SIEFFS_ERR_ROFS);
+		sim_free(&sim);
+	}
+	return 0;
+}
+
 static int t_review4_repair(void) {
 	sieffs_config_t cfg;
 	nor_sim_t sim;
@@ -4329,6 +4458,7 @@ static int t_rewrite(void) {
 
 typedef int (*test_fn)(void);
 static const struct { const char *name; test_fn fn; } tests[] = {
+	{"transient", t_transient}, {"detached", t_detached},
 	{"review4_mount", t_review4_mount}, {"review4_files", t_review4_files}, {"review4_repair", t_review4_repair},
 	{"scratch", t_scratch}, {"rewrite", t_rewrite}, {"io_cost", t_io_cost}, {"empty", t_empty}, {"files", t_files}, {"dirs", t_dirs}, {"many", t_many},
 	{"writable_space", t_writable_space},
