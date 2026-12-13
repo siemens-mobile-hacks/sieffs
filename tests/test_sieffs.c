@@ -2013,6 +2013,16 @@ static int t_walk(void) {
 
 	OK(sieffs_open(&vol, "/grow", SIEFFS_O_RDONLY, NULL, &f));
 	EQ(sieffs_read(&f, got, sizeof(got)), (int)sizeof(got));
+	/* Revisit the cached prefix in reverse. Each seek should need only
+	 * the data record's location and one byte of payload. */
+	before = sim.reads;
+	for (int i = 64; i > 0; i--) {
+		uint8_t byte;
+		EQ(sieffs_seek(&f, i * CHUNK, SIEFFS_SEEK_SET), i * CHUNK);
+		EQ(sieffs_read(&f, &byte, 1), 1);
+		EQ(byte, want[i * CHUNK]);
+	}
+	EQ(sim.reads - before <= 2 * 64, 1);
 	OK(sieffs_close(&f));
 	EQ(memcmp(got, want, sizeof(want)), 0);
 	sim_free(&sim);

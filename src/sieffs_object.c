@@ -1036,6 +1036,20 @@ static uint32_t file_piece_record(sieffs_file_t *file, uint32_t piece, rec_loc_t
 	part_t p;
 	if (!piece)
 		return st_locate(vol, file->id + 1, loc) == SIEFFS_OK ? file->id + 1 : ID_NONE;
+	/* Cache only links decoded by a forward walk. chain[0] is the
+	 * header link and chain[count] the first unverified part. Keep
+	 * the full link width so a malformed next id stays out of range. */
+	if (!file->writing) {
+		if (!vol->chain_count || vol->chain_id != file->id || vol->chain_changes != vol->changes) {
+			vol->chain_id = file->id;
+			vol->chain_changes = vol->changes;
+			vol->chain_count = 0;
+			vol->chain[0] = next;
+		} else if (piece <= vol->chain_count) {
+			uint32_t data = vol->chain[piece - 1] + 1;
+			return st_locate(vol, data, loc) == SIEFFS_OK ? data : ID_NONE;
+		}
+	}
 	/* The previous read already decoded this link. A write invalidates
 	 * seen_piece before we get here, even when it only grew the chain. */
 	if (!file->writing && file->seen_piece == file->walk_piece && file->walk_piece && file->walk_piece < piece) {
@@ -1062,11 +1076,20 @@ static uint32_t file_piece_record(sieffs_file_t *file, uint32_t piece, rec_loc_t
 			}
 		}
 	}
-	for (; k < piece; k++) {
+	if (!file->writing && k < vol->chain_count) {
+		k = vol->chain_count;
+		next = vol->chain[k];
+	}
+	while (k < piece) {
 		if (next > ID_MAX || part_read(vol, next, &p))
 			return ID_NONE;
 		part = next;
 		next = p.next;
+		k++;
+		if (!file->writing && k == vol->chain_count + 1 && k < sizeof(vol->chain) / sizeof(vol->chain[0])) {
+			vol->chain[k] = next;
+			vol->chain_count = k;
+		}
 	}
 	if (!file->writing)
 		file->hint.next_part = next;
