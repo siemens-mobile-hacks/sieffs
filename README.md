@@ -21,16 +21,18 @@ wanted.
 
 ## Build
 
-    make            lib/libsieffs.a
-    make test       the host tests (tests/, with the NOR simulator tests/nor_sim.c), ASan/UBSan
-    make bench      readable tables of CPU time, flash traffic and erases for each layout
-    make bench-csv  raw benchmark results, with CPU ns per run and total flash counters
+    make                  lib/libsieffs.a
+    make test             the host tests (tests/, with the NOR simulator tests/nor_sim.c), ASan/UBSan
+    make bench            readable tables of CPU time, flash traffic and erases for each layout
+    make bench-csv        raw benchmark results, with CPU ns per run and total flash counters
     make bench-phone      the same workloads with FW89 volume sizes and index capacities
     make bench-phone-csv  raw results for the FW89 volume sizes
-    make bench-arm  ARM926EJ-S object, RAM and stack sizes (arm-none-eabi GCC and binutils)
-    make img        build/sieffsimg, the driver on an image of a volume (tools/sieffsimg.c)
+    make bench-arm        ARM926EJ-S object, RAM and stack sizes (arm-none-eabi GCC and binutils)
+    make img              build/sieffsimg, the driver on an image of a volume (tools/sieffsimg.c)
 
-`make bench` also compares flash traffic with recorded EL71 and S75 firmware runs.
+See [the FW89 speed results](tests/stock/speed.md) for timings, flash counts and RAM costs.
+
+`make bench` and `make bench-phone` also compare flash traffic with recorded EL71 and S75 firmware runs.
 With `EL71v41lg91.bin` or `S75v40lg1.bin` in `../fullflashes` (override with
 `SIEFFS_STOCK_FULLFLASHES`), it replays the operations on RAM copies using the current
 driver. For each missing dump it labels and uses the saved Sieffs results from
