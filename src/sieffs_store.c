@@ -275,8 +275,12 @@ int st_marked(const sieffs_volume_t *vol, uint32_t id) {
 }
 
 void st_unmark_all(sieffs_volume_t *vol) {
-	for (uint32_t k = 0; k < vol->nslots; k++)
+	const uint32_t *slots = mount_slots(vol);
+	uint32_t n = slots ? vol->nrecords : vol->nslots;
+	for (uint32_t i = 0; i < n; i++) {
+		uint32_t k = slots ? slots[i] : i;
 		vol->vals[k] &= ~REACHED;
+	}
 }
 
 static int index_put(sieffs_volume_t *vol, uint32_t id, const rec_loc_t *loc) {
@@ -294,6 +298,8 @@ static int index_put(sieffs_volume_t *vol, uint32_t id, const rec_loc_t *loc) {
 				return SIEFFS_ERR_OVERFLOW;
 			vol->keys[k] = id;
 			vol->vals[k] = encode(vol, loc);
+			if (vol->chain_id == ID_NONE && vol->chain_count < sizeof(vol->chain) / sizeof(vol->chain[0]))
+				vol->chain[vol->chain_count++] = k;
 			vol->nrecords++;
 			return SIEFFS_OK;
 		}
@@ -302,6 +308,8 @@ static int index_put(sieffs_volume_t *vol, uint32_t id, const rec_loc_t *loc) {
 }
 
 static void index_remove(sieffs_volume_t *vol, uint32_t id) {
+	if (vol->chain_id == ID_NONE)
+		vol->chain_count = ID_NONE;
 	vol->fit_tags[id % 256] = 0;
 	uint32_t nslots = vol->nslots, s = slot_of(vol, id), hole = 0, i;
 	/* The id may be given out again: a walk that found it is no longer sure. */
@@ -585,6 +593,7 @@ static int scan_block(sieffs_volume_t *vol, uint32_t bi, int fix) {
  * for a cut of power is written (scan_block).
  */
 int st_scan(sieffs_volume_t *vol, int fix) {
+	vol->chain_count = 0;
 	memset(vol->fit_tags, 0, sizeof(vol->fit_tags));
 	vol->place_block = 0;
 	uint8_t name[8], want[8] = {0, 0, 0, 0, 0, 0, 0, 0};

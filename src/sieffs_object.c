@@ -1991,9 +1991,13 @@ int obj_check(sieffs_volume_t *vol, int fix) {
 	}
 	r = SIEFFS_OK;
 	more = 0;
-	for (uint32_t k = 0; !unsure && k < vol->nslots; k++)
+	const uint32_t *slots = mount_slots(vol);
+	uint32_t count = slots ? vol->nrecords : vol->nslots;
+	for (uint32_t i = 0; !unsure && i < count; i++) {
+		uint32_t k = slots ? slots[i] : i;
 		if (vol->keys[k] != ID_NONE && vol->keys[k] >= FIRST_ID && !(vol->vals[k] & REACHED))
 			more++;
+	}
 	n += more;
 	/* Deleting moves no mark: the index shifts its values with their keys. */
 	for (uint32_t id = FIRST_ID; more && fix && id <= ID_MAX && !r; id++)

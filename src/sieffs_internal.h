@@ -145,6 +145,13 @@ int st_gc(sieffs_volume_t *vol);
 int st_writable(const sieffs_volume_t *vol);
 int st_mark(sieffs_volume_t *vol, uint32_t id);
 int st_marked(const sieffs_volume_t *vol, uint32_t id);
+/* Before the first reader, the chain buffer holds occupied index
+ * slots in scan order. Deleting a record can move slots. Large or
+ * changed indexes fall back to walking the whole table. */
+static inline const uint32_t *mount_slots(const sieffs_volume_t *vol) {
+	return vol->chain_id == ID_NONE && vol->chain_count == vol->nrecords ? vol->chain : NULL;
+}
+
 void st_unmark_all(sieffs_volume_t *vol);
 int obj_check(sieffs_volume_t *vol, int fix);
 
