@@ -65,7 +65,7 @@ static long long now(void) {
 	return t.tv_sec * 1000000000LL + t.tv_nsec;
 }
 
-enum workload { READ, REPLACE, SAME, OVERWRITE, PATCH, SAME_PATCH, RANDOM_READ, METADATA, LIST, MOUNT };
+enum workload { READ, REPLACE, SAME, OVERWRITE, PATCH, SAME_PATCH, RANDOM_READ, METADATA, LIST, MOUNT, MISS, RENAME, ALTERNATE };
 static void run(sieffs_layout_t layout, const char *label, const char *description, enum workload op, unsigned n, unsigned step, int count) {
 	sieffs_flash_t flash = { ram, read_ram, program_ram, erase_ram, 0, layout ? 131072 : 262144, BLOCKS };
 	sieffs_config_t cfg = { .layout = layout, .name = "FFS_0", .chunk_size = 2048, .blocks = blocks,
@@ -83,10 +83,21 @@ static void run(sieffs_layout_t layout, const char *label, const char *descripti
 	}
 	const char *path = "/d/target";
 	put(path, n, n, 1);
+	if (op == ALTERNATE)
+		put("/d/other", n, n, 1);
 	reads = programs = read_bytes = program_bytes = erases = 0;
 	long long start = now();
 	for (int i = 0; i < count; i++) {
-		if (op == MOUNT) {
+		if (op == MISS) {
+			sieffs_stat_t st;
+			REQUIRE(sieffs_stat(&vol, "/d/absent", &st) == SIEFFS_ERR_NOENT);
+		} else if (op == RENAME) {
+			REQUIRE(!sieffs_rename(&vol, path, "/d/new"));
+			REQUIRE(!sieffs_rename(&vol, "/d/new", path));
+		} else if (op == ALTERNATE) {
+			get(i % 2 ? path : "/d/other", n, step);
+			REQUIRE(!memcmp(data, got, n));
+		} else if (op == MOUNT) {
 			REQUIRE(!sieffs_unmount(&vol));
 			REQUIRE(!sieffs_mount(&vol, &flash, &cfg) && !vol.mended);
 		} else if (op == LIST) {
@@ -278,6 +289,7 @@ int main(int argc, char **argv) {
 		}
 		run(l, "small-read", "Read 300 B", READ, 300, 300, 10000);
 		run(l, "stream-read", "Read 64 KiB at once", READ, SIZE, SIZE, 1000);
+		run(l, "alternate", "Read 64 KiB alternating", ALTERNATE, SIZE, SIZE, 1000);
 		run(l, "short-read", "Read 64 KiB in 32 B calls", READ, SIZE, 32, 100);
 		run(l, "random-read", "64 random reads of 64 B", RANDOM_READ, SIZE, 64, 500);
 		run(l, "replace", "Replace 2 KiB at once", REPLACE, 2048, 2048, 2000);
@@ -288,6 +300,8 @@ int main(int argc, char **argv) {
 		run(l, "patch", "Patch 16 B", PATCH, 16384, 16, 2000);
 		run(l, "same-patch", "Patch 16 B unchanged", SAME_PATCH, 16384, 16, 2000);
 		run(l, "same-metadata", "Repeat attributes + time", METADATA, 300, 0, 2000);
+		run(l, "miss", "Miss among 97 files", MISS, 300, 0, 2000);
+		run(l, "rename", "Rename and rename back", RENAME, 300, 0, 500);
 		run(l, "list", "List 97 files", LIST, 300, 0, 500);
 		run(l, "remount", "Remount with 97 files", MOUNT, 300, 0, 100);
 		if (human)
