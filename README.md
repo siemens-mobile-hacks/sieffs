@@ -59,8 +59,8 @@ sieffs_close(&f);
 
 The API: `mount`, `unmount`, `format`, `formatted`; files `open`, `close`, `flush`, `read`, `write`,
 `seek`, `truncate`; names `unlink`, `mkdir`, `rmdir`, `rename`, `stat`, `set_time`, `set_attr`;
-directories `opendir`, `readdir`, `closedir`; `statvfs`, `gc`. Paths are UTF-8 with `/` as the
-separator and are stored as the firmware stores them, in UTF-16. `sieffs_write(file, NULL, n)`
+directories `opendir`, `readdir`, `closedir`; `statvfs`, `obex_space` (stock firmware figures), `gc`.
+Paths are UTF-8 with `/` as the separator and are stored as the firmware stores them, in UTF-16. `sieffs_write(file, NULL, n)`
 writes `n` zero bytes. What is written is on the flash in whole pieces: a piece the writes
 leave short of its end, and the file's header, go to the flash when the piece is complete, the
 file is truncated, flushed or closed (`doc/differences.md`, W3). A new file is written at its first

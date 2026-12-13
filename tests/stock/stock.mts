@@ -428,7 +428,7 @@ async function roundtrip(v: Volume): Promise<void> {
         }
     }
     // The free space the phone tells after its own writes is the driver's (F13)
-    const info = tool(v, image, ["info"], { SIEFFSIMG_RO: "1" }).out.match(/free (\d+)/)?.[1];
+    const info = tool(v, image, ["obex-info"], { SIEFFSIMG_RO: "1" }).out.match(/free (\d+)/)?.[1];
     check(String(free) === info, `the free space after the phone's writes: the phone ${free}, the driver ${info}`);
     check(same(driverView(v, image, "/r"), sent), `the phone's files: the driver reads ${show(driverView(v, image, "/r"))}`);
     const again = await boot(v, image);

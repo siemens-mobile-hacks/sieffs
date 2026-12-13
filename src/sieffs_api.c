@@ -715,6 +715,31 @@ int sieffs_closedir(sieffs_dir_t *dir) {
 	return SIEFFS_OK;
 }
 
+/* Budget a data record and a part per piece. Find the largest final piece that
+ * fits the remainder, including the ELKA layout's stepped record costs. */
+static uint32_t payload_bytes(const sieffs_volume_t *vol, uint32_t room) {
+	uint32_t piece = vol->chunk_size, part = st_cost(vol, PART_SIZE);
+	uint32_t cost = st_cost(vol, piece) + part;
+	uint32_t whole = room / cost, lo = 0, hi = piece;
+	room %= cost;
+	while (lo + 1 < hi) {
+		uint32_t mid = lo + (hi - lo) / 2;
+		if (st_cost(vol, mid) + part <= room)
+			lo = mid;
+		else
+			hi = mid;
+	}
+	return whole * piece + lo;
+}
+
+void sieffs_statvfs(const sieffs_volume_t *vol, uint32_t *total, uint32_t *free_bytes) {
+	uint32_t limit = vol && vol->flash ? st_data_limit(vol) : 0;
+	if (total)
+		*total = limit ? payload_bytes(vol, limit) : 0;
+	if (free_bytes)
+		*free_bytes = limit && limit > vol->total_bytes ? payload_bytes(vol, limit - vol->total_bytes) : 0;
+}
+
 /*
  * What a number of bytes holds once its pieces' parts are taken off: a part, and the two index
  * entries of the part and of the piece, for every piece and one more.
@@ -726,14 +751,14 @@ static uint32_t less_parts(uint32_t bytes, uint32_t piece, uint32_t part) {
 }
 
 /*
- * As the firmware reckons a volume over OBEX (F12): of the blocks but one, less 32 bytes each,
+ * As the firmware reckons a volume over OBEX (F13): of the blocks but one, less 32 bytes each,
  * a reserve is taken, of 4 % or a piece for every block and two more, whichever is more but no
  * more than a block, and of a file of the largest record. What is left without the parts is the
  * capacity. The free space is the room the blocks but one leave for records, less what the valid
  * records take up, the reserve and the parts. Found on the EL71 and the S75, both of 2048 byte
  * pieces.
  */
-void sieffs_statvfs(const sieffs_volume_t *vol, uint32_t *total, uint32_t *free_bytes) {
+void sieffs_obex_space(const sieffs_volume_t *vol, uint32_t *total, uint32_t *free_bytes) {
 	uint32_t piece, part = 12, tail = 0x134, largest = 0x1FFFC, block, blocks, room, less_one, usable, share, pieces;
 	uint32_t reserve, left, rest;
 	if (!vol || !vol->flash) {

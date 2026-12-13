@@ -95,11 +95,14 @@ the stock firmware and node-sie-ffs read a volume the driver wrote.
   either. After a record the firmware left ending at an odd offset (54 of the S75's 222 `FFS_0`
   blocks end so) the driver's next record starts a byte later, and an entry of a record at an
   odd offset is patched in whole words, the byte beside it programmed as it is.
-- **The capacity and the free space are told as the firmware tells them** (F13): `sieffs_statvfs`
-  gives what the stock firmware answers over OBEX, for the same volume to the byte (the EL71's
-  dump: 17,573,880 and 6,435,064; the S75's: 27,085,295 and 8,747,819). That is less than the
-  driver would write, by the firmware's reserve and the parts of the pieces; the driver's own
-  limit stays where it is.
+- **Capacity and free space.** `sieffs_statvfs` and `sieffsimg info` estimate file data bytes
+  using the same limit as writes. They leave one block for reclaims and room for two headers
+  and four parts, then account for each piece and its part using the volume's record layout.
+  On the S75 dump this gives 28,350,012 bytes total and 10,012,800 free. Many small files,
+  fragmentation or a shortage of record ids or index slots can leave less room for data.
+  `sieffs_obex_space` and `sieffsimg obex-info` reproduce the stock firmware's OBEX figures
+  (F13), including its larger reserve. The EL71 dump gives 17,573,880 bytes total and
+  6,435,064 free, and the S75 gives 27,085,295 and 8,747,819.
 - **A file is rewritten piece by piece.** A write into the middle of a file rewrites every piece
   it touches as new records, as the firmware does (W1, state 0x10). A write past the end writes
   the pieces in between as zeros first, a record and a part each, as a file's chain has a part
@@ -264,7 +267,7 @@ driver had written, each from the fullflash the volume came from:
   `FFS_0`: the firmware listed and handed out all 70 unchanged; then it pushed, replaced and
   deleted files in the driver's directories, and the driver read all three volumes the same as
   the firmware (EL71 710 files of 710, S75 772 of 772). The free space the firmware tells is
-  `sieffs_statvfs`'s to the byte, before and after its own writes (the S75 not re-read after
+  `sieffs_obex_space`'s to the byte, before and after its own writes (the S75 not re-read after
   them). The EL71 firmware reclaimed blocks the driver had reclaimed (7 erased).
 - A cut of power after each of the first flash operations of a new file, a replace, a rename,
   a delete and a new directory (49 images): the firmware boots on all of them and lists what the
@@ -299,7 +302,7 @@ driver had written, each from the fullflash the volume came from:
   - **Roundtrip:** the driver's 2 MiB file and a directory of 80 files were read by the phone.
     A file over 64 KiB was checked by its listed size, as the emulated serial link drops
     longer transfers. The phone's quarter MiB of writes was read by the driver before and after
-    the phone's next boot. The free space it told was the driver's. The driver's changes in
-    the phone's directory were read by the phone.
+    the phone's next boot. Its free space matched `sieffs_obex_space`. The phone read the
+    driver's changes in its directory.
   - **Order:** of one id in two blocks, the S75 keeps the copy in the block its table lists
     first (block 36 before block 31, `first=32`), and the EL71 in the lower block.

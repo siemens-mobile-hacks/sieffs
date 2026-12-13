@@ -133,6 +133,12 @@ uint32_t st_cost(const sieffs_volume_t *vol, uint32_t size) {
 	return is_elka(vol) ? st_fit_size(vol, size) + data_size(vol, size) : size + 16;
 }
 
+/* Data records leave room for the headers and links that complete a write. */
+uint32_t st_data_limit(const sieffs_volume_t *vol) {
+	uint32_t reserve = 2 * st_cost(vol, HDR_SIZE + 2 * SIEFFS_NAME_MAX) + 4 * st_cost(vol, PART_SIZE);
+	return vol->capacity_usable > reserve ? vol->capacity_usable - reserve : 0;
+}
+
 /* Whether a record is the largest the layout takes. */
 static int size_ok(const sieffs_volume_t *vol, uint32_t size) {
 	return size >= 1 && size <= (is_elka(vol) ? 4 * ELKA_REGION : 0xFFFFu);
@@ -1314,14 +1320,7 @@ int st_write_record(sieffs_volume_t *vol, uint32_t id, const void *data, uint32_
 				return SIEFFS_ERR_IO;
 			before = st_cost(vol, old.size);
 		}
-		uint32_t limit = vol->capacity_usable;
-		/* A file's data keeps clear of room for two headers and four parts, which only those
-		 * take: the header and links that complete a write always find room, so a write the
-		 * space refuses is refused before its data, not between its data and its header. */
-		if (id & 1) {
-			uint32_t reserve = 2 * st_cost(vol, HDR_SIZE + 2 * SIEFFS_NAME_MAX) + 4 * st_cost(vol, PART_SIZE);
-			limit = limit > reserve ? limit - reserve : 0;
-		}
+		uint32_t limit = id & 1 ? st_data_limit(vol) : vol->capacity_usable;
 		if (storage > before && vol->total_bytes + (storage - before) > limit)
 			return SIEFFS_ERR_NOSPC;
 	}

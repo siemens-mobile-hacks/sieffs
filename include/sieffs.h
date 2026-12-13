@@ -348,11 +348,13 @@ int sieffs_readdir(sieffs_dir_t *dir, sieffs_dirent_t *entry);
 int sieffs_closedir(sieffs_dir_t *dir);
 
 /*
- * The capacity and the free space as the stock firmware tells them over OBEX (F13), in bytes:
- * what a volume of these blocks holds without its reserve and its pieces' parts. The driver
- * writes up to its own limit, `capacity_usable`, which is the larger.
+ * Estimated capacity and free space in file data bytes, after the driver's reclaim
+ * and write reserves and per-piece storage costs. File and directory metadata,
+ * fragmentation and index or id limits can reduce what a particular write fits.
  */
 void sieffs_statvfs(const sieffs_volume_t *vol, uint32_t *total, uint32_t *free_bytes);
+/* Capacity and free space in bytes as the stock firmware reports over OBEX (F13). */
+void sieffs_obex_space(const sieffs_volume_t *vol, uint32_t *total, uint32_t *free_bytes);
 /*
  * Reclaims blocks with deleted records, the one with the fewest valid records first, until
  * fewer than keep blocks have any (keep 0: all). The firmware does the same in the background.

@@ -7,7 +7,7 @@
  *   sieffsimg ... put PATH IN           writes IN to the volume as PATH
  *   sieffsimg ... mkdir PATH | rm PATH | mv FROM TO | stat PATH
  *   sieffsimg ... tree DIR           makes DIR's tree in the volume, file for file
- *   sieffsimg ... format [tree DIR] | gc | info
+ *   sieffsimg ... format [tree DIR] | gc | info | obex-info
  *
  * OFFSET, BLOCK_SIZE and NBLOCKS are hexadecimal or decimal; the volume's blocks must be one
  * behind the other in the image, or where SIEFFSIMG_MAP says. What a command changes, and what the
@@ -314,9 +314,12 @@ int main(int argc, char **argv) {
 		hashes(argc > 9 ? argv[9] : "/");
 		return 0;
 	}
-	if (!strcmp(argv[8], "info")) {
+	if (!strcmp(argv[8], "info") || !strcmp(argv[8], "obex-info")) {
 		uint32_t total, freeb;
-		sieffs_statvfs(&vol, &total, &freeb);
+		if (!strcmp(argv[8], "obex-info"))
+			sieffs_obex_space(&vol, &total, &freeb);
+		else
+			sieffs_statvfs(&vol, &total, &freeb);
 		printf("formatted %d readonly %d records %u chunk %u total %u free %u repairs %u mended %u\n",
 		       sieffs_formatted(&vol), vol.readonly, vol.nrecords, vol.chunk_size, total, freeb, vol.repairs, vol.mended);
 		return 0;

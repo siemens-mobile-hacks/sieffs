@@ -999,6 +999,34 @@ static int script_failures(void) {
 	         !sieffs_stat(&vol, "/cut", &st) && st.size == 5000);
 }
 
+/* The available payload should track how many whole pieces a file can take. */
+static int t_writable_space(void) {
+	sieffs_config_t cfg;
+	nor_sim_t sim;
+	sieffs_file_t f;
+	static uint8_t data[CHUNK];
+	uint32_t total, available, left, written = 0;
+	int r;
+	group = "writable_space";
+	cfg_of(&cfg, (sieffs_layout_t)layout_under_test, CHUNK);
+	OK(format_sim(&sim, &cfg, RULES));
+	sieffs_statvfs(&vol, &total, &available);
+	EQ(available > 0 && available <= total, 1);
+	OK(sieffs_open(&vol, "/big", SIEFFS_O_WRONLY | SIEFFS_O_CREAT, piece, &f));
+	while ((r = sieffs_write(&f, data, CHUNK)) == CHUNK)
+		written += CHUNK;
+	EQ(r, SIEFFS_ERR_NOSPC);
+	OK(sieffs_close(&f));
+	EQ(written <= available && available - written < 2 * CHUNK, 1);
+	sieffs_statvfs(&vol, NULL, &left);
+	EQ(left < CHUNK, 1);
+	OK(sieffs_unlink(&vol, "/big"));
+	sieffs_statvfs(&vol, NULL, &left);
+	EQ(left, available);
+	sim_free(&sim);
+	return 0;
+}
+
 /* The capacity and the free space as the stock firmware tells them over OBEX (F13), on volumes of
  * the phones' own sizes. The stock EL71's answer for its dump, 17573880 and 6435064, the driver
  * gives for the same dump too (checked by hand, a dump being no test fixture). */
@@ -1014,11 +1042,11 @@ static int t_space(void) {
 	cfg.blocks = phone_blocks;
 	OK(sieffs_mount(&vol, &sim.flash, &cfg));
 	OK(sieffs_format(&vol));
-	sieffs_statvfs(&vol, &total, &free_bytes);
+	sieffs_obex_space(&vol, &total, &free_bytes);
 	EQ(total, elka ? 17573880u : 27085295u);
 	EQ(free_bytes, elka ? 17570012u : 27084361u);
 	put("/a", "aaa", 3);
-	sieffs_statvfs(&vol, &total, &free_bytes);
+	sieffs_obex_space(&vol, &total, &free_bytes);
 	EQ(total, elka ? 17573880u : 27085295u);
 	EQ(free_bytes, elka ? 17569852u : 27084296u);
 	FIRMWARE_TAKES(&sim, &cfg, 1);
@@ -3875,6 +3903,7 @@ static int t_review3_cost(void) {
 typedef int (*test_fn)(void);
 static const struct { const char *name; test_fn fn; } tests[] = {
 	{"empty", t_empty}, {"files", t_files}, {"dirs", t_dirs}, {"many", t_many},
+	{"writable_space", t_writable_space},
 	{"full", t_full}, {"used", t_used}, {"tiny", t_tiny}, {"small", t_small}, {"space", t_space}, {"cost", t_cost}, {"walk", t_walk}, {"perf", t_perf}, {"power", t_power},
 	{"mount", t_mount}, {"order", t_order}, {"fill", t_fill}, {"index", t_index}, {"ids", t_ids}, {"shrink", t_shrink}, {"check", t_check},
 	{"trunc", t_trunc}, {"ixfull", t_ixfull}, {"checkio", t_checkio}, {"fold", t_fold}, {"odd", t_odd}, {"pfail", t_pfail},
