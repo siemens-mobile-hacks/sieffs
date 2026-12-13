@@ -1,44 +1,109 @@
-# The driver against the stock firmware
+# Testing every phone
 
-`stock.mts` boots the stock EL71 or S75 firmware in pmb887x-emu on images the driver wrote, and
-the driver on images the firmware wrote, and compares what each lists and reads. It is not part of
-`make test`: it needs the emulator, the phones' fullflashes and node-sie-ffs's emulator helpers
-(`tests/e2e/phone.ts`: boot to the idle screen, OBEX), and a run takes from minutes to hours. The
-model of the firmware's mount (`tests/fw_model.c`) is what `make test` checks every volume
-against; these runs check the model and the driver on the firmware itself.
+`make test-all` runs the host tests, private-image checks and stock emulator
+suites. Each independent target runs even if another target fails. A missing
+input, an unavailable emulator or a failed comparison makes the run fail.
+Benchmarks and the optional extended soak remain separate.
 
+## Phone profiles
+
+[profiles.json](profiles.json) lists 26 firmware variants across 21 models.
+Each row contains the fixture filename, platform and three volume descriptions.
+Each volume gives its name, physical block size, count, piece size and pairs
+of raw byte offset and consecutive block count in firmware scan order. The
+maps were read from the stock partition tables and configuration records
+using the independent node-sie-ffs reader. No stock data is distributed.
+
+| Layout | Models and versions |
+| --- | --- |
+| SGOLD | C65 v56, C72 v22, C75 v24, CF75 v23, CX65 v50, CX70 v56 (two images), CX75 v13 and v25, M65 v58, M75 v25, ME75 v22, S65 v58, S66 v34, SK65 v50, SL65 v49 TIM and v53 |
+| SGOLD2 | S75 v40 and v52, SL75 v52 |
+| ELKA | C81 v51, E71 v45, EL71 v41 and v45, M81 v51, S68 v52 |
+
+`make test-phones` runs the host and black-box cases that accept real drive
+geometry on all 78 profiles. `make test-host` also runs the standard unit,
+journal, limits, SGOLD image and black-box suites. Tests that deliberately
+need tiny flash, a fixed fault location, or a particular journal format run
+on their own fixtures. These targets do not need private images. See the
+[host coverage by layout](../phones.md) for per-drive workloads, including
+the SGOLD move interruption and reclamation tests.
+
+## Stock volumes without an emulator
+
+`make test-images` looks for every filename under `SIEFFS_STOCK_FULLFLASHES`
+(default `../fullflashes`) or its `clean-fullflashes` subdirectory. Use
+`make test-images PHONES="s66 s68"` to select models. The tests read the
+originals through their physical block maps and compare every file hash
+with a temporary logical copy. Only the temporary copy receives edits.
+Each writable drive gets create, overwrite, read, stat, rename and delete
+checks for empty, boundary and multipart files, including accented and
+Cyrillic names. The original tree and input SHA-256 must still match.
+
+CX75 v13 Data has 71 usable blocks and fails the mount integrity check.
+The test expects refusal without edits for this exact input. The three
+[embedded NUL names](../../doc/differences.md) are tracked by digest and
+path. Every other rejected volume and file read failure fails the suite.
+
+## Emulator checks with real stock firmware
+
+Four phones have the ready screen, serial and firmware-file fixtures used
+by node-sie-ffs. They are EL71 v41, S75 v40, CX70 v56 and SL65 v49 TIM.
+Only these four can currently run the OBEX suites. Install node-sie-ffs
+and its dependencies and build pmb887x-emu. Use the fullflashes named by
+`tests/e2e/phones.ts` at the top of the fixture directory.
+
+```sh
+export NODE_SIE_FFS=/path/to/node-sie-ffs
+export SIEFFS_STOCK_FULLFLASHES=/path/to/fullflashes
+export SIE_FFS_E2E_EMU=/path/to/pmb887x-emu
+make test-stock
+make test-stock STOCK_PHONE=cx70 STOCK_SUITE=roundtrip
+python3 tests/stock/matrix.py --status build/stock-EXAMPLE
+make test-stock STOCK_RESUME=build/stock-EXAMPLE
 ```
-make build/sieffsimg
-cd /workspace/node-sie-ffs && npx tsx /workspace/sieffs/tests/stock/stock.mts SUITE [el71|s75]
-```
 
-`NODE_SIE_FFS` (default `/workspace/node-sie-ffs`) and `SIEFFS_STOCK_FULLFLASHES` (default
-`/workspace/fullflashes`, which holds `EL71v41lg91.bin` and `S75v40lg1.bin`) say where those are;
-`SIEFFS_STOCK_WORK` where the images go (a new temporary directory by default). The volume is the
-phone's `FFS_0`, `/Data` over OBEX, with its `ids=` and `first=` as in FW89. Cases run in parallel,
-`SIEFFS_STOCK_JOBS` emulators at most (16 by default; starts 3 s apart). Run nothing else heavy
-meanwhile: the phones' clocks run at real time.
+Each run prints a unique results directory with one log and status file
+per model and suite. Keep logs private. A resumed run skips passed suites
+and appends logs for the others. Stop the old run before resuming and use
+a fresh results directory after source or fixture changes. The status
+command returns success only after all scheduled suites pass. The runner
+divides `SIEFFS_STOCK_JOBS` (default 16) among simultaneous suites. Reserve
+tens of GiB of temporary space and allow several hours for all power cuts.
+
+Set `SIEFFS_STOCK_EMU_SL65` or the corresponding uppercase model suffix
+to override the executable per phone. The SGOLD tests wait for the phone
+to serve a known file over OBEX. This avoids depending on the exact
+wallpaper and [SL65 display dimensions](../../doc/sgold-stock-test.md).
+EL71 and S75 also compare their ready screens. The runner never modifies
+the emulator.
 
 - `driver-cuts`: from a directory `/t` the driver wrote, a new file, a replace, a delete, a
   rename, a move to another directory and a reclaim, each cut after a few of its flash operations
   (`sieffsimg` with `SIEFFSIMG_CUT`). Each cut image is booted twice: as it is, when the phone
   must list and read what the driver reads of it read only, and the driver then what the phone
   left; and after the driver's mount and one more file, when the phone must read what the driver
-  reads.
+  reads. SGOLD uses a test-only cut injector that emits a new file.
+  The public CLI still refuses to combine SGOLD output and cut injection.
+  When SGOLD refuses an interrupted edit, the test checks that the refusal
+  preserved the image and compares the recovered stock view after boot.
 - `phone-cuts`: the phone pushes, replaces, deletes and renames over OBEX, and the emulator is
   stopped part way: QEMU on `SIGTERM` stops the CPU and completes the flash writes it was given,
   so the fullflash is what a cut of power leaves. The driver's view of it, read only, must be what
   the phone then lists and reads, and the driver's view after the phone's boot the same.
-- `roundtrip`: a 2 MiB file and a directory of 120 files, 40 deleted, written by the driver and
+- `roundtrip` on EL71 and S75 covers a 2 MiB file and a directory of 120 files, 40 deleted, written by the driver and
   read by the phone; four files of 48 KiB and 40 small ones with deletes written by the phone
   and read by the driver, before and after the phone's next boot; then the driver's changes in
   the phone's directory read by the phone. A file over 64 KiB is checked by the size the phone
   lists: the emulated phones' serial link drops OBEX transfers of a MiB or two, and stalls after
   a few hundred KiB or some forty files in one session, on an untouched stock image too; the
   phone's writes go in sessions of at most 100 KiB, each operation counted as 3 KiB.
-- `order`: a valid record copied byte for byte into a block the phone's table lists before the
-  original's; the phone's mount must keep the copy and delete the original (W4), which shows the
-  order of its scan (`first=32` on the S75's `FFS_0`).
+  On CX70 and SL65 use a two-piece file, CP1252 and UTF-8 names, a rename,
+  stock-side replacement and deletion, then another driver edit and cold
+  boot. The SGOLD transport loses large transfers. Its cut cases also use
+  shorter payloads.
+- `order` duplicates a record in another block. The mount must retain the
+  record the table lists first and delete the other, even across disjoint
+  runs (`first=32` on the S75).
 
 The EL71 panics in `l1bbcsg` in about a third of its boots in the emulator, before anything is
 sent to it; such a boot is tried again on the image as it was, up to four times.

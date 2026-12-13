@@ -130,8 +130,12 @@ the stock firmware and node-sie-ffs read a volume the driver wrote.
   can leave the old file, an empty file or committed new data. Each writer buffers one
   piece. Bytes waiting for a later write stay at their final offsets in that buffer.
 - **Names with a NUL unit.** A name is stored without a terminator (F6), so it can hold a NUL
-  unit; the firmware has no API to make one, but one such file is in a stock S75 dump. The
-  driver lists such a name cut at the NUL and cannot open it by path. It is left alone.
+  unit. Three reference images store `/System/Dex/inbox.lst` with ten UTF-16 units,
+  including a NUL at index nine. Active header IDs are 12904 on EL71 v45, 1816
+  on S75 v40 and 130 on SL75 v52. The driver lists the nine visible units,
+  but this C path cannot open the ten-unit name. A separate nine-unit name
+  could also exist, so the driver leaves the original alone. The stock-image
+  tests identify these three cases by image digest and exact path.
 - **Paths.** The firmware takes `\` and `/` as separators and `X:` for a drive (D2); the driver
   takes `/` only, one volume at a time, with paths of up to 511 UTF-8 bytes (a longer one is
   `SIEFFS_ERR_NAMETOOLONG`). `.` and `..` are

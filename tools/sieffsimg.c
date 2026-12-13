@@ -302,7 +302,13 @@ int main(int argc, char **argv) {
 		return 2;
 	}
 	const char *output = getenv("SIEFFSIMG_SGOLD_OUT");
-	if (output && (!*output || strcmp(argv[5], "SGOLD") || ro || getenv("SIEFFSIMG_CUT")))
+	int incompatible = ro;
+#ifndef SIEFFS_TEST_SGOLD_CUTS
+	/* Only the private emulator fault injector may emit a torn output.
+	 * The ordinary editing tool never produces one intentionally. */
+	incompatible |= getenv("SIEFFSIMG_CUT") != NULL;
+#endif
+	if (output && (!*output || strcmp(argv[5], "SGOLD") || incompatible))
 		return fail("SGOLD output requires SGOLD without RO or CUT", -1);
 	if (!strcmp(argv[5], "SGOLD"))
 		ro = !output;

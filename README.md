@@ -35,6 +35,11 @@ for the optional Symbian profile and ABI requirements.
 ## Build
 
     make                  lib/libsieffs.a
+    make test-all         all host, private-image and stock emulator suites
+    make test-host        all regular host suites, including limits and black-box tests
+    make test-phones      simulated NOR using 26 firmware profiles and all 78 drives
+    make test-images      real filesystem checks on private copies of those 78 drives
+    make test-stock       stock emulator checks for all four ready-screen fixtures
     make test-limits      UTF-16, long paths, relocation and cross-build refusal
     make test-journal     stock operation recovery checks on simulated NOR
     make test             the host tests (tests/, with the NOR simulator tests/nor_sim.c), ASan/UBSan
@@ -45,6 +50,10 @@ for the optional Symbian profile and ABI requirements.
     make bench-arm        ARM926EJ-S object, RAM and stack sizes (arm-none-eabi GCC and binutils)
     make img              build/sieffsimg, the driver on an image of a volume (tools/sieffsimg.c)
     make build/sgold-pack build a fresh SGOLD test volume from a host directory (doc/sgold.md)
+
+The [phone matrix](tests/stock/README.md) lists supported firmware versions,
+private input requirements and how to resume long emulator runs. For a checkout
+without phone dumps use `make test-host`. Missing private inputs fail `test-all`.
 
 See [the FW89 speed results](tests/stock/speed.md) for timings, flash counts and RAM costs.
 

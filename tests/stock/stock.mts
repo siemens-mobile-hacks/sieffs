@@ -4,7 +4,7 @@
 //
 //   cd $NODE_SIE_FFS && npx tsx /path/to/sieffs/tests/stock/stock.mts SUITE [PHONE]
 //
-// SUITE: driver-cuts, phone-cuts, roundtrip, order, all. PHONE: el71 (default) or s75.
+// SUITE: driver-cuts, phone-cuts, roundtrip, order, all. PHONE: all (default), el71, s75, cx70 or sl65.
 import { spawnSync } from "node:child_process";
 import * as crypto from "node:crypto";
 import * as fs from "node:fs";
@@ -18,17 +18,35 @@ const FULLFLASHES = process.env.SIEFFS_STOCK_FULLFLASHES ?? "/workspace/fullflas
 const TOOL = path.join(SIEFFS, "build/sieffsimg");
 const WORK = process.env.SIEFFS_STOCK_WORK ?? fs.mkdtempSync(path.join(os.tmpdir(), "sieffs-stock-"));
 
+fs.mkdirSync(WORK, { recursive: true });
 const phoneTs = await import(pathToFileURL(path.join(NSF, "tests/e2e/phone.ts")).href);
 const phonesTs = await import(pathToFileURL(path.join(NSF, "tests/e2e/phones.ts")).href);
 
-// A phone's FFS_0, the volume /Data is, as the driver mounts it (F11 for the ids, W4 for the order)
-interface Volume { phone: any; file: string; args: string[]; env: Record<string, string>; }
+// A phone's FFS or FFS_0, the volume /Data is, as the driver mounts it (F11 for the ids, W4 for the order)
+interface Volume { offsets?: number[]; phone: any; file: string; args: string[]; env: Record<string, string>; }
 const VOLUMES: Record<string, Volume> = {
     el71: { phone: phonesTs.EL71, file: "EL71v41lg91.bin", args: ["0x2840000", "0x40000", "71", "ELKA", "FFS_0", "2048"],
             env: { SIEFFSIMG_ID_LIMIT: "0xC400" } },
     s75:  { phone: phonesTs.S75, file: "S75v40lg1.bin", args: ["0x1C00000", "0x20000", "222", "SGOLD2", "FFS_0", "2048"],
             env: { SIEFFSIMG_ID_LIMIT: "0xFFFA", SIEFFSIMG_SCAN_FIRST: "32" } },
 };
+
+// SGOLD Data is split in two. The image tool and the order test must
+// use exactly the same physical blocks and table order.
+type Profile = [string, string, [string, number, number, number, [number, number][]][]];
+const profiles: Profile[] = JSON.parse(fs.readFileSync(path.join(SIEFFS, "tests/stock/profiles.json"), "utf8"));
+for (const phone of [phonesTs.CX70, phonesTs.SL65]) {
+    const file = phone.fullflash;
+    const [, layout, volumes] = profiles.find(([name]) => name === file)!;
+    const [name, size, count, chunk, runs] = volumes.find(([name]) => name === phone.partition)!;
+    const offsets = runs.flatMap(([base, n]) => Array.from({length: n}, (_, i) => base + i * size));
+    if (layout !== "SGOLD" || offsets.length !== count) throw new Error("Invalid SGOLD profile: " + file);
+    const key = phone.device.slice("siemens-".length);
+    const map = path.join(WORK, key + ".map");
+    fs.writeFileSync(map, offsets.map(n => n.toString(16)).join("\n") + "\n");
+    VOLUMES[key] = { phone, file, offsets, args: ["0", String(size), String(count), layout, name, String(chunk)],
+                     env: { SIEFFSIMG_MAP: map } };
+}
 
 type View = Map<string, string>;
 
@@ -79,6 +97,13 @@ function check(ok: boolean, what: string): boolean {
     return ok;
 }
 
+// An individual OBEX failure must not end the other queued test cases.
+async function finishCases(cases: Promise<void>[]): Promise<void> {
+    for (const result of await Promise.allSettled(cases)) {
+        if (result.status === "rejected") check(false, String(result.reason));
+    }
+}
+
 function fnv(data: Uint8Array, h = 2166136261): number {
     for (const b of data) {
         h = Math.imul(h ^ b, 16777619) >>> 0;
@@ -99,7 +124,14 @@ function bytes(seed: string, n: number): Buffer {
 }
 
 function tool(v: Volume, image: string, cmd: string[], env: Record<string, string> = {}): { status: number, out: string, err: string } {
-    const r = spawnSync(TOOL, [image, ...v.args, ...cmd], { env: { ...process.env, ...v.env, ...env }, encoding: "utf8" });
+    const inherited = Object.fromEntries(Object.entries(process.env).filter(([key]) => !key.startsWith("SIEFFSIMG_")));
+    const opts = { ...inherited, ...v.env, ...env };
+    // SGOLD edits must create a new image. Replace only the disposable test copy.
+    const output = v.offsets && !opts.SIEFFSIMG_RO ? image + ".edit" : undefined;
+    if (output) opts.SIEFFSIMG_SGOLD_OUT = output;
+    const cut = output && opts.SIEFFSIMG_CUT;
+    const r = spawnSync(cut ? TOOL + "-cuts" : TOOL, [image, ...v.args, ...cmd], { env: opts, encoding: "utf8" });
+    if (output && (r.status === 0 || (cut && r.stderr.includes("then the cut")))) fs.renameSync(output, image);
     return { status: r.status ?? -1, out: r.stdout, err: r.stderr };
 }
 
@@ -118,7 +150,10 @@ function local(name: string, data: Buffer): string {
 // What the driver reads under dir, without writing anything
 function driverView(v: Volume, image: string, dir: string): View {
     const view: View = new Map();
-    for (const line of tool(v, image, ["hash", dir], { SIEFFSIMG_RO: "1" }).out.split("\n")) {
+    const result = tool(v, image, ["hash", dir], { SIEFFSIMG_RO: "1" });
+    if (dir === "/c" && result.status === 1 && /open directory -> -(3|5)\b/.test(result.err)) return view;
+    must(result, "read " + dir);
+    for (const line of result.out.split("\n")) {
         const [p, size, hash, err] = line.split("\t");
         if (p) {
             view.set(p, size === "ERROR" || err ? "ERROR" : `${size} ${hash}`);
@@ -184,15 +219,45 @@ async function boot(v: Volume, image: string): Promise<{ session?: any, panic?: 
     return r;
 }
 
+// SGOLD's ready screenshots vary with the panel emulation, network status
+// and wallpaper (notably SL65 130x130 vs 132x132). Test the actual service
+// by requiring a successful firmware-file read on the emulated serial port.
+async function bootSgold(phone: any, image: string): Promise<any> {
+    const { emulate } = await import(pathToFileURL(path.join(NSF, "tests/e2e/emulator.ts")).href);
+    const serial = path.join(NSF, "node_modules/@sie-js/serial");
+    const main = JSON.parse(fs.readFileSync(path.join(serial, "package.json"), "utf8")).main;
+    const { OBEX } = await import(pathToFileURL(path.join(serial, main)).href);
+    const emulated = await emulate(image, phone.device);
+    try {
+        const obex = new OBEX(emulated.port);
+        await new Promise(r => setTimeout(r, 30000));
+        for (let attempt = 1; ; attempt++) {
+            try {
+                if (!obex.isConnected) await obex.connect(0);
+                const data = await obex.getFile("/Data/" + phone.firmwareFile);
+                if (!data.length) throw new Error("empty firmware file");
+                return { emulated, obex };
+            } catch (e) {
+                if (attempt >= 4) throw e;
+                await new Promise(r => setTimeout(r, 5000));
+            }
+        }
+    } catch (e) {
+        await emulated.port.close().catch(() => {});
+        await emulated.stop();
+        throw e;
+    }
+}
+
 async function bootHeld(v: Volume, image: string): Promise<{ session?: any, panic?: string }> {
     const original = fs.readFileSync(image);
     for (let attempt = 1; attempt <= 4; attempt++) {
         try {
-            return { session: await phoneTs.boot(v.phone, image) };
+            return { session: await (v.offsets ? bootSgold(v.phone, image) : phoneTs.boot(v.phone, image)) };
         } catch (e) {
             const message = (e as Error).message;
             const panic = message.match(/>>EXIT<<[^|\n]*/)?.[0] ?? message.split("\n")[0];
-            if (!/l1bbcsg/.test(message) || attempt === 4) {
+            if (v.offsets ? attempt >= 2 : !/l1bbcsg/.test(message) || attempt === 4) {
                 return { panic };
             }
             fs.writeFileSync(image, original);
@@ -237,7 +302,8 @@ function fresh(v: Volume, name: string): string {
 // /t as every case starts from: files of one piece, of several, and rewritten ones, whose old
 // records are deleted, for a reclaim to have something to do
 function setup(v: Volume, image: string): Map<string, Buffer> {
-    const files = new Map<string, Buffer>([["/t/a", bytes("a", 5000)], ["/t/b", bytes("b", 300)], ["/t/c", bytes("c", 30000)]]);
+    const files = new Map<string, Buffer>([["/t/a", bytes("a", v.offsets ? 1025 : 5000)],
+        ["/t/b", bytes("b", 300)], ["/t/c", bytes("c", v.offsets ? 1300 : 30000)]]);
     must(tool(v, image, ["mkdir", "/t"]), "mkdir /t");
     for (const [p, data] of files) {
         must(tool(v, image, ["put", p, local("in", data)]), `put ${p}`);
@@ -249,13 +315,24 @@ function setup(v: Volume, image: string): Map<string, Buffer> {
 }
 
 const DRIVER_OPS: Record<string, (v: Volume) => string[]> = {
-    new:     () => ["put", "/t/n", local("n", bytes("n", 30000))],
-    rewrite: () => ["put", "/t/a", local("a2", bytes("a2", 7000))],
+    new:     (v) => ["put", "/t/n", local("n", bytes("n", v.offsets ? 1025 : 30000))],
+    rewrite: (v) => ["put", "/t/a", local("a2", bytes("a2", v.offsets ? 1031 : 7000))],
     rm:      () => ["rm", "/t/c"],
     mv:      () => ["mv", "/t/b", "/t/b2"],
     mvdir:   () => ["mv", "/t/c", "/c"],
     gc:      () => ["gc"],
 };
+
+// SGOLD deliberately refuses a torn journal instead of replaying it. On
+// refusal, require stock to recover and compare the post-boot contents.
+function cutView(v: Volume, image: string, dirs: string[]): View | undefined {
+    if (v.offsets) {
+        const result = tool(v, image, ["info"], { SIEFFSIMG_RO: "1" });
+        if (result.status === 1 && /mount -> -(2|9)\b/.test(result.err)) return undefined;
+        must(result, "read cut");
+    }
+    return new Map(dirs.flatMap(dir => [...driverView(v, image, dir)]));
+}
 
 async function driverCuts(v: Volume): Promise<void> {
     const base = fresh(v, "driver-base");
@@ -265,32 +342,42 @@ async function driverCuts(v: Volume): Promise<void> {
     for (const [op, args] of Object.entries(DRIVER_OPS)) {
         const probe = fresh(v, `driver-${op}-probe`);
         fs.writeFileSync(probe, baseData);
-        const total = Number(tool(v, probe, args(v), { SIEFFSIMG_CUT: "100000000" }).err.match(/(\d+) flash operations/)?.[1] ?? 0);
+        const measured = tool(v, probe, args(v), { SIEFFSIMG_CUT: "100000000" });
+        must(measured, op + " probe");
+        const total = Number(measured.err.match(/(\d+) flash operations/)?.[1] ?? 0);
+        if (!total && op !== "gc") throw new Error(op + " no measured writes");
         const points = [...new Set([1, 2, 3, Math.floor(total / 3), Math.floor(total * 2 / 3), total - 2, total - 1])]
             .filter((j) => j > 0 && j < total);
         console.log(`${op}: ${total} flash operations; cuts after ${points.join(", ")}`);
         for (const j of points) {
             const cut = fresh(v, `driver-${op}-${j}`);
             fs.writeFileSync(cut, baseData);
-            tool(v, cut, args(v), { SIEFFSIMG_CUT: String(j) });
-            const asCut = new Map([...driverView(v, cut, "/t"), ...driverView(v, cut, "/c")]);
+            const stopped = tool(v, cut, args(v), { SIEFFSIMG_CUT: String(j) });
+            if (!stopped.err.includes("then the cut")) throw new Error(op + " missed cut " + j);
+            const asCut = cutView(v, cut, ["/t", "/c"]);
             // The phone first: its boot repairs what the cut left, and the driver then reads the same
             const phoneFirst = fresh(v, `driver-${op}-${j}-phone`);
             fs.copyFileSync(cut, phoneFirst);
             cases.push(phoneCase(v, phoneFirst, `${v.phone.device} ${op} cut after ${j}, the phone first`, asCut, true));
             // The driver first: its mount repairs, and it writes a file
-            must(tool(v, cut, ["put", "/t/after", local("after", bytes("after", 100))]), "put /t/after");
+            const after = tool(v, cut, ["put", "/t/after", local("after", bytes("after", 100))]);
+            if (v.offsets && after.status === 1 && /(?:mount -> -(?:2|9)|open -> -9)\b/.test(after.err)) {
+                check(fs.readFileSync(cut).equals(fs.readFileSync(phoneFirst)), op + " refusal changed image");
+                console.log(op + " cut " + j + ": SGOLD refused further writes");
+                continue;
+            }
+            must(after, "put /t/after");
             const written = new Map([...driverView(v, cut, "/t"), ...driverView(v, cut, "/c")]);
             check(written.get("/t/after") === `100 ${fnv(bytes("after", 100)).toString(16).padStart(8, "0")}`, `${op} cut after ${j}: the driver wrote /t/after`);
             cases.push(phoneCase(v, cut, `${v.phone.device} ${op} cut after ${j}, the driver first`, written, false));
         }
     }
-    await Promise.all(cases);
+    await finishCases(cases);
 }
 
 // Boots the phone, which must list and read under /t and /c what the driver reads; with phoneFirst,
 // the driver must read the same of what the phone's boot left.
-async function phoneCase(v: Volume, image: string, what: string, expect: View, phoneFirst: boolean, dirs = ["/t", "/c"]): Promise<void> {
+async function phoneCase(v: Volume, image: string, what: string, expect: View | undefined, phoneFirst: boolean, dirs = ["/t", "/c"]): Promise<void> {
     const { session, panic } = await boot(v, image);
     if (!check(!!session, `${what}: the phone boots (${panic})`)) {
         return;
@@ -303,8 +390,7 @@ async function phoneCase(v: Volume, image: string, what: string, expect: View, p
     } finally {
         await endSession(session);
     }
-    expect = listedOnly(expect);
-    const ok = check(same(seen, expect), `${what}: the phone reads ${show(seen)}; the driver ${show(expect)}`);
+    const ok = expect === undefined ? phoneFirst : check(same(seen, listedOnly(expect)), `${what}: the phone reads ${show(seen)}; the driver ${show(expect)}`);
     if (phoneFirst) {
         const after = listedOnly(new Map(dirs.flatMap((d) => [...driverView(v, image, d)])));
         check(same(after, seen), `${what}: after the phone's boot the driver reads ${show(after)}; the phone ${show(seen)}`);
@@ -327,7 +413,11 @@ async function phoneCuts(v: Volume): Promise<void> {
     const base = fresh(v, "phone-base");
     setup(v, base);
     const baseData = fs.readFileSync(base);
-    await Promise.all(Object.entries(PHONE_OPS).map(async ([op, run]) => {
+    const ops = v.offsets ? { ...PHONE_OPS,
+        new: (s: any) => s.obex.putFile("/Data/t/n", bytes("pn", 1025)),
+        rewrite: (s: any) => s.obex.putFile("/Data/t/a", bytes("pa", 1031))
+    } : PHONE_OPS;
+    await finishCases(Object.entries(ops).map(async ([op, run]) => {
         // How long the operation takes, uncut: the cuts are spread over it
         const whole = fresh(v, `phone-${op}-whole`);
         fs.writeFileSync(whole, baseData);
@@ -336,14 +426,18 @@ async function phoneCuts(v: Volume): Promise<void> {
             return;
         }
         const t0 = Date.now();
-        await run(session);
-        const took = Date.now() - t0;
-        await endSession(session);
+        let took;
+        try {
+            await run(session);
+            took = Date.now() - t0;
+        } finally {
+            await endSession(session);
+        }
         console.log(`${op}: ${took} ms uncut; driver reads ${show(driverView(v, whole, "/t"))}`);
-        await Promise.all([0.1, 0.25, 0.4, 0.55, 0.7, 0.85, 0.95, 1.0].map(async (frac) => {
+        await finishCases([0.1, 0.25, 0.4, 0.55, 0.7, 0.85, 0.95, 1.0].map(async (frac) => {
             const delay = Math.round(took * frac);
             const what = `${v.phone.device} ${op} cut by the phone after ${delay} ms`;
-            const image = fresh(v, `phone-${op}-${delay}`);
+            const image = fresh(v, `phone-${op}-${frac}-${delay}`);
             fs.writeFileSync(image, baseData);
             const b = await boot(v, image);
             if (!check(!!b.session, `${what}: the phone boots before (${b.panic})`)) {
@@ -352,7 +446,7 @@ async function phoneCuts(v: Volume): Promise<void> {
             run(b.session).catch(() => {});
             await new Promise((r) => setTimeout(r, delay));
             await cutPower(b.session, image);
-            const asCut = driverView(v, image, "/t");
+            const asCut = cutView(v, image, ["/t"]);
             await phoneCase(v, image, what, asCut, true);
         }));
     }));
@@ -360,7 +454,48 @@ async function phoneCuts(v: Volume): Promise<void> {
 
 // ---------------------------------------------------------------- large files and directories
 
+// The SGOLD OBEX transport loses multi-packet transfers. Use a two-piece
+// file and both name encodings, with a new session for writes and a cold boot.
+async function sgoldRoundtrip(v: Volume): Promise<void> {
+    const image = fresh(v, "roundtrip");
+    const what = v.phone.device;
+    const short = bytes("short", 64), multi = bytes("multi", 1025);
+    const put = (name: string, data: Buffer) =>
+        must(tool(v, image, ["put", "/t/" + name, local("input", data)]), "put " + name);
+    must(tool(v, image, ["mkdir", "/t"]), "mkdir /t");
+    for (const file of ["test.txt", "Ärger.txt", "файл.txt"]) put(file, short);
+    put("temp.bin", multi);
+    must(tool(v, image, ["mv", "/t/temp.bin", "/t/renamed.bin"]), "rename");
+    const first = await boot(v, image);
+    if (!check(!!first.session, what + " boot for reads " + first.panic)) return;
+    try {
+        for (const file of ["test.txt", "Ärger.txt", "файл.txt", "renamed.bin"]) {
+            const got = await first.session.obex.getFile("/Data/t/" + file);
+            check((file === "renamed.bin" ? multi : short).equals(got), what + " reads " + file);
+        }
+    } finally {
+        await endSession(first.session);
+    }
+    const second = await boot(v, image);
+    if (!check(!!second.session, what + " boot for writes " + second.panic)) return;
+    try {
+        const obex = second.session.obex;
+        await obex.putFile("/Data/t/byStock.txt", short);
+        await obex.putFile("/Data/t/renamed.bin", short);
+        await obex.deleteFile("/Data/t/test.txt");
+    } finally {
+        await endSession(second.session);
+    }
+    const expected: View = new Map(["Ärger.txt", "файл.txt", "byStock.txt", "renamed.bin"].map(
+        file => ["/t/" + file, short.length + " " + fnv(short).toString(16).padStart(8, "0")]));
+    check(same(driverView(v, image, "/t"), expected), what + " reads stock edits");
+    put("added.bin", multi);
+    expected.set("/t/added.bin", multi.length + " " + fnv(multi).toString(16).padStart(8, "0"));
+    await phoneCase(v, image, what + " edits after restart", expected, true, ["/t"]);
+}
+
 async function roundtrip(v: Volume): Promise<void> {
+    if (v.offsets) return sgoldRoundtrip(v);
     // The driver writes, the phone reads
     const image = fresh(v, "roundtrip");
     const driverFirst = !process.env.SIEFFS_STOCK_RT_PHONE_ONLY;
@@ -457,10 +592,11 @@ async function order(v: Volume, key: string): Promise<void> {
     const first = Number(v.env.SIEFFSIMG_SCAN_FIRST ?? 0);
     // A small valid record with its data in the data area, in a block the table lists late
     const blockAt = (k: number) => (first + k) % nb;
+    const address = (i: number) => v.offsets ? v.offsets[i] : off + i * bs;
     let src: { block: number, fit: number, id: number, size: number, data: number } | undefined;
     let dst: { block: number, fit: number, data: number } | undefined;
     const walk = (bi: number, f: (fit: number, st: number, id: number, size: number, d: number) => boolean | void) => {
-        const b = off + bi * bs;
+        const b = address(bi);
         for (let o = top; o >= unit; ) {
             const st = data.readUInt32LE(b + o), id = data.readUInt32LE(b + o + 4), size = data.readUInt32LE(b + o + 8), d = data.readUInt32LE(b + o + 12);
             if (st === 0xFFFFFFFF || f(o, st, id, size, d)) {
@@ -474,7 +610,7 @@ async function order(v: Volume, key: string): Promise<void> {
     // Room for a copy in the block the table lists earliest that has it
     let dstK = -1;
     for (let k = 0; k < nb - 1 && !dst; k++) {
-        const bi = blockAt(k), b = off + bi * bs;
+        const bi = blockAt(k), b = address(bi);
         let end = elka ? 0 : 16, last = top + unit;
         const low = walk(bi, (fit, st, id, size, d) => {
             last = fit;
@@ -491,7 +627,8 @@ async function order(v: Volume, key: string): Promise<void> {
         return;
     }
     // A small valid record with its data in the data area, in a block the table lists after it
-    for (let k = nb - 1; k > dstK && !src; k--) {
+    for (let k = nb - 1; k >= 0 && !src; k--) {
+        if (k === dstK) continue;
         walk(blockAt(k), (fit, st, id, size, d) => {
             if (st === 0xFFFFFFC0 && (elka ? size >= 0x400 && size <= 0x800 && (size & 0x3FF) === 0 : size >= 16 && size <= 200)) {
                 src = { block: blockAt(k), fit, id, size, data: d };
@@ -504,7 +641,7 @@ async function order(v: Volume, key: string): Promise<void> {
     }
     const need = elka ? elkaNeed : src!.size;
     const s = src!, d = dst!;
-    const sb = off + s.block * bs, db = off + d.block * bs;
+    const sb = address(s.block), db = address(d.block);
     data.copy(data, db + d.data, sb + s.data, sb + s.data + need);
     const entry = Buffer.alloc(16);
     entry.writeUInt32LE(0xFFFFFFC0, 0); entry.writeUInt32LE(s.id, 4); entry.writeUInt32LE(s.size, 8); entry.writeUInt32LE(d.data, 12);
@@ -525,7 +662,8 @@ async function order(v: Volume, key: string): Promise<void> {
     const origDeleted = reclaimedOrig ? !reclaimedCopy : stOrig === 0xFFFFFF00;
     const copyDeleted = reclaimedCopy ? !reclaimedOrig : stCopy === 0xFFFFFF00;
     console.log(`order ${key}: after the boot the original's block ${reclaimedOrig ? "was reclaimed" : `has state ${stOrig.toString(16)}`}, the copy's ${reclaimedCopy ? "was reclaimed" : `has state ${stCopy.toString(16)}`}`);
-    check(origDeleted && !copyDeleted, `order ${key}: the phone kept the record of the block its table lists first (scan_first ${first})`);
+    const sourceFirst = (s.block - first + nb) % nb < dstK;
+    check(sourceFirst ? copyDeleted && !origDeleted : origDeleted && !copyDeleted, `order ${key}: the phone kept the record of the block its table lists first (scan_first ${first})`);
 }
 
 // ----------------------------------------------------------------
@@ -621,25 +759,31 @@ async function perf(v: Volume): Promise<void> {
     compareIO(v, dir, rows);
 }
 
-const [suite = "all", which = "both"] = process.argv.slice(2);
+const [suite = "all", which = "all"] = process.argv.slice(2);
 console.log(`work in ${WORK}, ${JOBS} emulators at most`);
 const SUITES: Record<string, (v: Volume, key: string) => Promise<void>> = {
     "driver-cuts": driverCuts, "phone-cuts": phoneCuts, roundtrip, order,
 };
 if (suite === "perf") {
-    if (!VOLUMES[which] || !process.env.BENCH_QEMU) throw new Error("Use perf.sh el71 or perf.sh s75");
+    if (!["el71", "s75"].includes(which) || !process.env.BENCH_QEMU) throw new Error("Use perf.sh el71 or perf.sh s75");
     SUITES.perf = perf;
 }
 const runs: Promise<void>[] = [];
-for (const key of which === "both" ? ["el71", "s75"] : [which]) {
+const selected = which === "all" ? Object.keys(VOLUMES) : which === "both" ? ["el71", "s75"] : [which];
+if (suite !== "all" && !Object.hasOwn(SUITES, suite)) throw new Error("Unknown suite: " + suite);
+if (!Number.isInteger(JOBS) || JOBS < 1) throw new Error("Expected positive SIEFFS_STOCK_JOBS");
+for (const key of selected) {
+    if (!Object.hasOwn(VOLUMES, key)) throw new Error("Unknown phone: " + key);
     for (const [name, fn] of Object.entries(SUITES)) {
         if (suite === name || suite === "all") {
             const v = VOLUMES[key];
+            console.log("RUN " + key + " " + name);
             // Each suite of each phone in a directory of its own
             runs.push(fn(v, key).catch((e) => { check(false, `${key} ${name}: ${(e as Error).message}`); }));
         }
     }
 }
+if (!runs.length) throw new Error("No applicable tests");
 await Promise.all(runs);
 console.log(`${checks} checks, ${failures} failures`);
 process.exit(failures ? 1 : 0);
