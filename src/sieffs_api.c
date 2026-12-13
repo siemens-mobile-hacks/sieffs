@@ -139,9 +139,6 @@ int sieffs_mount(sieffs_volume_t *vol, const sieffs_flash_t *flash, const sieffs
 	vol->by_name = 1;
 	vol->read_errors = 0;
 	new_generation(vol);
-	for (uint32_t i = 0; i < vol->nslots; i++)
-		vol->keys[i] = ID_NONE;
-
 	if (cfg->scan_first >= flash->nblocks)
 		return mount_failed(vol, SIEFFS_ERR_INVAL);
 	/* Read first, written only when a cut of power left something to repair and the volume is
@@ -194,12 +191,6 @@ int sieffs_mount(sieffs_volume_t *vol, const sieffs_flash_t *flash, const sieffs
 			vol->nformatted = 0;
 		return SIEFFS_OK;
 	}
-	/* A new id follows the highest one the volume has (F10): the firmware gives out the first
-	 * free even id after the last one it gave, and never goes back over old files' ids. */
-	vol->last_id = FIRST_ID - 2;
-	for (uint32_t k = 0; k < vol->nslots; k++)
-		if (vol->keys[k] != ID_NONE && vol->keys[k] > vol->last_id && vol->keys[k] <= ID_MAX)
-			vol->last_id = vol->keys[k] & ~1u;
 	vol->readonly = (uint8_t)(damaged || refused || cfg->readonly);
 	/* A read that failed may have hidden what a repair needs: nothing more is written. */
 	if (vol->read_errors)

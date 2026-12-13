@@ -523,6 +523,9 @@ static int scan_block(sieffs_volume_t *vol, uint32_t bi, int fix) {
 		}
 		b->nentries++;
 		if (e.flags == F_VALID) {
+			/* A new pair follows the highest live id (F10). */
+			if (e.id > vol->last_id)
+				vol->last_id = e.id & ~1u;
 			rec_loc_t loc = {bi, off, e.size, e.data, e.id}, first;
 			if (index_get(vol, e.id, &first)) {
 				/* Two records of one id, as a cut of power leaves between a record's C0 and its
@@ -567,6 +570,7 @@ int st_scan(sieffs_volume_t *vol, int fix) {
 		want[i] = (uint8_t)vol->cfg.name[i];
 	for (uint32_t i = 0; i < vol->nslots; i++)
 		vol->keys[i] = ID_NONE;
+	vol->last_id = FIRST_ID - 2;
 	vol->nrecords = 0;
 	vol->nformatted = 0;
 	vol->capacity = 0;
@@ -627,7 +631,11 @@ int st_scan(sieffs_volume_t *vol, int fix) {
 	vol->fresh_count = (uint16_t)(((lo == 0xFFFFFFFFu ? 0 : lo) + hi) >> 1);
 
 	for (uint32_t k = 0; k <= n; k++) {
-		uint32_t bi = k < n ? (vol->cfg.scan_first + k) % n : vol->resume;
+		uint32_t bi = vol->cfg.scan_first + k;
+		if (bi >= n)
+			bi -= n;
+		if (k == n)
+			bi = vol->resume;
 		int r;
 		if (k == n && vol->resume == 0xFFFF)
 			break;
