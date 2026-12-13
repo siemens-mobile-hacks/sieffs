@@ -515,18 +515,20 @@ int sieffs_rmdir(sieffs_volume_t *vol, const char *path) {
 }
 
 int sieffs_rename(sieffs_volume_t *vol, const char *from, const char *to) {
-	path_t pf, pt;
-	sieffs_hdr_t hdr, old, target, dir;
+	path_t pt;
+	sieffs_hdr_t hdr;
 	dir_spot_t spot;
 	uint32_t ancestor, data_id, slot, depth = 0;
 	int r = st_writable(vol);
 	if (r)
 		return r;
-	if ((r = resolve(vol, from, &pf)) || (r = resolve(vol, to, &pt)))
-		return r;
-	/* Where the entry of the name is: the firmware remembers it too, to clear it at the end. */
-	if ((r = lookup(vol, &pf, &hdr, &data_id, &slot, NULL)))
-		return r;
+	{
+		path_t pf;
+		if ((r = resolve(vol, from, &pf)) || (r = resolve(vol, to, &pt)))
+			return r;
+		if ((r = lookup(vol, &pf, &hdr, &data_id, &slot, NULL)))
+			return r;
+	}
 	if (hdr.id == ROOT_ID)
 		return SIEFFS_ERR_INVAL;
 	/* Nothing moves into itself or into one of its own directories. */
@@ -547,6 +549,7 @@ int sieffs_rename(sieffs_volume_t *vol, const char *from, const char *to) {
 	 * the other file first, and a cut of power then would lose it. The same file or directory
 	 * under another case of its name takes that case: its header alone is written anew, as its
 	 * entry's hash folds case (F7). */
+	sieffs_hdr_t target;
 	r = lookup(vol, &pt, &target, NULL, NULL, &spot);
 	if (r == SIEFFS_OK && target.id == hdr.id) {
 		if (nm_identical(&hdr.name, &pt.name))
@@ -566,20 +569,18 @@ int sieffs_rename(sieffs_volume_t *vol, const char *from, const char *to) {
 	/* 1: the header as a new record, with the new name and directory. The firmware clears the
 	 * source entry first (D1), which its journal makes safe; without one, a cut there would
 	 * leave the file with no entry at all. */
-	old = hdr;
-	hdr.parent = pt.dir;
-	hdr.name = pt.name;
-	if ((r = obj_hdr_write(vol, &hdr)))
+	target = hdr;
+	target.parent = pt.dir;
+	target.name = pt.name;
+	if ((r = obj_hdr_write(vol, &target)))
 		return r;
 	/* 2: the entry in the destination; 3: the entry in the source, where it was: the header has
 	 * its new name by now. Stopped between them, the file is found by its header's name until
 	 * a mount mends its entries. A destination entry that is refused puts the old header back:
 	 * the file is where it was, under its old name. */
-	r = obj_hdr_read(vol, pt.dir, &dir);
-	if (!r)
-		r = dir_add_at(vol, &dir, &spot, hdr.id, &pt.name);
+	r = dir_add_at(vol, pt.dir, &spot, hdr.id, &pt.name);
 	if (r) {
-		if (obj_hdr_write(vol, &old))
+		if (obj_hdr_write(vol, &hdr))
 			vol->by_name = 1;
 		return r;
 	}
