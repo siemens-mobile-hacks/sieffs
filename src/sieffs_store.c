@@ -280,6 +280,7 @@ void st_unmark_all(sieffs_volume_t *vol) {
 }
 
 static int index_put(sieffs_volume_t *vol, uint32_t id, const rec_loc_t *loc) {
+	vol->fit_tags[id % 256] = 0;
 	uint32_t nslots = vol->nslots, s = slot_of(vol, id);
 	for (uint32_t i = 0; i < nslots; i++) {
 		uint32_t k = (s + i) & (nslots - 1);
@@ -301,6 +302,7 @@ static int index_put(sieffs_volume_t *vol, uint32_t id, const rec_loc_t *loc) {
 }
 
 static void index_remove(sieffs_volume_t *vol, uint32_t id) {
+	vol->fit_tags[id % 256] = 0;
 	uint32_t nslots = vol->nslots, s = slot_of(vol, id), hole = 0, i;
 	/* The id may be given out again: a walk that found it is no longer sure. */
 	vol->cuts++;
@@ -348,15 +350,37 @@ void st_index_remove(sieffs_volume_t *vol, uint32_t id) {
 	index_remove(vol, id);
 }
 
+/* Populate from a scanned or just-written entry without reading it back.
+ * Only cache committed records selected by the index, never a duplicate. */
+static void remember_fit(sieffs_volume_t *vol, uint32_t id, const rec_loc_t *loc) {
+	uint32_t slot = id % 256;
+	vol->fits[slot] = (struct sieffs_fit_hint){loc->block, loc->fit, loc->size, loc->data};
+	vol->fit_tags[slot] = (uint16_t)(id + 1);
+}
+
 /* Where the record of an id is. */
 int st_locate(const sieffs_volume_t *vol, uint32_t id, rec_loc_t *loc) {
 	uint8_t b[8];
-	if (!index_get(vol, id, loc))
+	/* Replacements and moves change the index, which evicts the
+	 * matching slot. Patches leave these four fields untouched. */
+	if (id > ID_MAX)
 		return SIEFFS_ERR_NOENT;
-	if (st_read(vol, block_off(vol, loc->block) + loc->fit + 8, b, 8))
-		return SIEFFS_ERR_IO;
-	loc->size = get32(b);
-	loc->data = get32(b + 4);
+	uint32_t slot = id % 256;
+	if (vol->fit_tags[slot] == id + 1) {
+		const struct sieffs_fit_hint *h = &vol->fits[slot];
+		loc->block = h->block;
+		loc->fit = h->fit;
+		loc->size = h->size;
+		loc->data = h->data;
+	} else {
+		if (!index_get(vol, id, loc))
+			return SIEFFS_ERR_NOENT;
+		if (st_read(vol, block_off(vol, loc->block) + loc->fit + 8, b, 8))
+			return SIEFFS_ERR_IO;
+		loc->size = get32(b);
+		loc->data = get32(b + 4);
+		remember_fit((sieffs_volume_t *)vol, id, loc);
+	}
 	loc->id = id;
 	return SIEFFS_OK;
 }
@@ -536,6 +560,7 @@ static int scan_block(sieffs_volume_t *vol, uint32_t bi, int fix) {
 				int ri = index_put(vol, e.id, &loc);
 				if (ri)
 					return ri;
+				remember_fit(vol, e.id, &loc);
 				b->valid++;
 				b->valid_bytes += cost;
 				vol->total_bytes += cost;
@@ -560,6 +585,7 @@ static int scan_block(sieffs_volume_t *vol, uint32_t bi, int fix) {
  * for a cut of power is written (scan_block).
  */
 int st_scan(sieffs_volume_t *vol, int fix) {
+	memset(vol->fit_tags, 0, sizeof(vol->fit_tags));
 	vol->place_block = 0;
 	uint8_t name[8], want[8] = {0, 0, 0, 0, 0, 0, 0, 0};
 	uint32_t count, state, n = vol->flash->nblocks, lo = 0xFFFFFFFFu, hi = 0;
@@ -1455,7 +1481,13 @@ int st_write_record(sieffs_volume_t *vol, uint32_t id, const void *data, uint32_
 		ob->dead_bytes += cost;
 		vol->total_bytes -= cost;
 	}
-	return index_put(vol, id, &loc);
+	r = index_put(vol, id, &loc);
+	if (!r) {
+		loc.size = len;
+		loc.data = b->data_end - data_size(vol, len);
+		remember_fit(vol, id, &loc);
+	}
+	return r;
 }
 
 /* Marks a record deleted: its entry's state FFFFFF00. */
@@ -1557,6 +1589,7 @@ int st_patch_record(sieffs_volume_t *vol, const rec_loc_t *loc, uint32_t off, co
  * does not format is left out, as long as two are left: one for records, one for reclaims. The
  * blocks of another volume are left alone when no block of the run is this one's. */
 int st_format_all(sieffs_volume_t *vol) {
+	memset(vol->fit_tags, 0, sizeof(vol->fit_tags));
 	int r = SIEFFS_OK;
 	uint32_t formatted = 0, other = 0, ours = 0;
 	vol->readonly = 0;

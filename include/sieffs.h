@@ -196,6 +196,11 @@ typedef struct sieffs_volume {
 	uint8_t by_name;
 	uint8_t index_shift; /* high bits of the multiplicative hash */
 	uint8_t chunk_shift; /* log2 of the mounted piece size */
+	/* Recent record locations. A zero tag means empty, otherwise id + 1. */
+	uint16_t fit_tags[256];
+	struct sieffs_fit_hint {
+		uint32_t block, fit, size, data;
+	} fits[256];
 } sieffs_volume_t;
 
 typedef struct sieffs_stat {
