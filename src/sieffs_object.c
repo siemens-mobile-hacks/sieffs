@@ -203,22 +203,26 @@ int dir_start(const sieffs_volume_t *vol, const sieffs_hdr_t *dir, dir_it_t *it)
 	return dir_first(vol, dir->id, dir->next, it);
 }
 
+static int dir_advance(dir_it_t *it) {
+	part_t p;
+	if (it->next_part == ID_NONE)
+		return 0;
+	if (it->next_part > ID_MAX || ++it->records > 0x10000 || part_read(it->vol, it->next_part, &p) ||
+	    dir_load(it, p.id + 1)) {
+		it->err = 1;
+		return 0;
+	}
+	it->part = p.id;
+	it->next_part = p.next;
+	it->entry = 0;
+	return 1;
+}
+
 /* The next entry's place, or 0 at the end: free and deleted entries included. A chain that ends
  * in a record that does not read, or loops, ends with it->err set. */
 int dir_next(dir_it_t *it, uint32_t *data_id, uint32_t *slot) {
-	while (it->entry >= DIR_ENTRIES) {
-		part_t p;
-		if (it->next_part == ID_NONE)
-			return 0;
-		if (it->next_part > ID_MAX || ++it->records > 0x10000 || part_read(it->vol, it->next_part, &p) ||
-		    dir_load(it, p.id + 1)) {
-			it->err = 1;
-			return 0;
-		}
-		it->part = p.id;
-		it->next_part = p.next;
-		it->entry = 0;
-	}
+	if (it->entry >= DIR_ENTRIES && !dir_advance(it))
+		return 0;
 	*data_id = it->data_id;
 	*slot = it->entry++;
 	return 1;
@@ -228,10 +232,6 @@ int dir_next(dir_it_t *it, uint32_t *data_id, uint32_t *slot) {
 int entry_taken(const dir_it_t *it, uint32_t slot) {
 	uint32_t id = get32(it->rec + slot * ENTRY_SIZE);
 	return id <= ID_MAX && id >= FIRST_ID;
-}
-
-static int entry_free(const dir_it_t *it, uint32_t slot) {
-	return get32(it->rec + slot * ENTRY_SIZE) == F_FREE;
 }
 
 /* An entry whose write a cut of power tore: its id neither erased, cleared nor an object's. */
@@ -282,17 +282,6 @@ int entry_stale(const sieffs_volume_t *vol, uint32_t dir_id, uint32_t word, cons
 	return has_entry(vol, &owner, hdr->id, want) == 1;
 }
 
-/* Whether the record of entries the walk holds has cleared entries the firmware frees (D3): an
- * entry of id 0, and an entry whose hash's low half is 0. */
-static int reusable(const dir_it_t *it) {
-	int cleared = 0, zero_hash = 0;
-	for (uint32_t k = 0; k < DIR_ENTRIES; k++) {
-		cleared |= get32(it->rec + k * ENTRY_SIZE) == 0;
-		zero_hash |= get16(it->rec + k * ENTRY_SIZE + 4) == 0;
-	}
-	return cleared && zero_hash;
-}
-
 /*
  * One walk of a directory's entries for the entry of NAME: by the hash the entry was given, as the
  * firmware looks a name up (D2), or with hash -1 by the header's name alone (see dir_find). On
@@ -302,7 +291,6 @@ static int reusable(const dir_it_t *it) {
 static int dir_walk(const sieffs_volume_t *vol, uint32_t parent, uint32_t next, const sieffs_name_t *name, int hash,
                     uint32_t *data_id, uint32_t *slot, sieffs_hdr_t *child, dir_spot_t *spot) {
 	dir_it_t it;
-	uint32_t d, s;
 	int r, unread = 0;
 	if (spot) {
 		spot->free_data = spot->reuse_data = ID_NONE;
@@ -312,34 +300,43 @@ static int dir_walk(const sieffs_volume_t *vol, uint32_t parent, uint32_t next, 
 	r = dir_first(vol, parent, next, &it);
 	if (r)
 		return r == SIEFFS_ERR_NOENT ? 0 : r;
-	while (dir_next(&it, &d, &s)) {
-		uint32_t id = get32(it.rec + s * ENTRY_SIZE), word = get32(it.rec + s * ENTRY_SIZE + 4);
-		if (spot) {
-			if (!s) {
-				spot->last = it.part;
-				if (spot->reuse_data == ID_NONE && reusable(&it))
-					spot->reuse_data = d;
+	/* Scan each record once. A reusable record needs both a cleared
+	 * id and a zero hash, which may occur in different slots (D3). */
+	do {
+		int cleared = 0, zero_hash = 0;
+		if (spot)
+			spot->last = it.part;
+		for (uint32_t k = 0; k < DIR_ENTRIES; k++) {
+			const uint8_t *e = it.rec + k * ENTRY_SIZE;
+			uint32_t word = get32(e + 4);
+			int match = hash < 0 || word == (0xFFFF0000u | (uint32_t)hash);
+			if (!spot && !match)
+				continue;
+			uint32_t id = get32(e);
+			if (spot) {
+				cleared |= id == 0;
+				zero_hash |= (uint16_t)word == 0;
+				if (spot->free_data == ID_NONE && id == F_FREE) {
+					spot->free_data = it.data_id;
+					spot->free_slot = k;
+					if (!name)
+						return 0;
+				}
 			}
-			if (spot->free_data == ID_NONE && entry_free(&it, s)) {
-				spot->free_data = d;
-				spot->free_slot = s;
-				if (!name)
-					return 0;
-			}
+			if (!match || !name || id < FIRST_ID || id > ID_MAX || word == 0xFFFF0000u)
+				continue;
+			r = obj_hdr_read(vol, id, child);
+			unread |= r == SIEFFS_ERR_IO;
+			if (r || !nm_equal(child->name.units, child->name.len, name->units, name->len) ||
+			    entry_stale(vol, parent, word, child))
+				continue;
+			*data_id = it.data_id;
+			*slot = k;
+			return 1;
 		}
-		if (!name || !entry_taken(&it, s) || word == 0xFFFF0000u)
-			continue;
-		if (hash >= 0 && ((word >> 16) != 0xFFFF || (uint16_t)word != hash))
-			continue;
-		/* Found by its hash, as the firmware finds it; then by its name (D2). */
-		r = obj_hdr_read(vol, id, child);
-		unread |= r == SIEFFS_ERR_IO;
-		if (r || !nm_equal(child->name.units, child->name.len, name->units, name->len) || entry_stale(vol, parent, word, child))
-			continue;
-		*data_id = d;
-		*slot = s;
-		return 1;
-	}
+		if (spot && spot->reuse_data == ID_NONE && cleared && zero_hash)
+			spot->reuse_data = it.data_id;
+	} while (dir_advance(&it));
 	if (spot)
 		spot->whole = !it.err;
 	/* A name not found where something could not be read may be there. */
