@@ -691,7 +691,7 @@ static int file_hdr(sieffs_file_t *file, sieffs_hdr_t *hdr, int writing) {
 /* The part of a file's last piece of SIZE, P_(pieces-1), found from the header's next: none for a
  * file of a piece or none. */
 static int last_part(sieffs_volume_t *vol, uint32_t next, uint32_t size, part_t *last) {
-	uint32_t pieces = (size + vol->chunk_size - 1) / vol->chunk_size, part = next;
+	uint32_t pieces = (size + vol->chunk_size - 1) >> vol->chunk_shift, part = next;
 	last->id = last->prev = last->next = ID_NONE;
 	if (pieces < 2)
 		return SIEFFS_OK;
@@ -711,7 +711,7 @@ static int last_part(sieffs_volume_t *vol, uint32_t next, uint32_t size, part_t 
  * OLD_NEXT, the header's next before; the last piece's record is cut to where the file ends.
  */
 static int chain_end(sieffs_volume_t *vol, uint32_t hdr_id, uint32_t old_next, uint32_t size, const part_t *last) {
-	uint32_t pieces = (size + vol->chunk_size - 1) / vol->chunk_size, drop = old_next, last_data = hdr_id + 1;
+	uint32_t pieces = (size + vol->chunk_size - 1) >> vol->chunk_shift, drop = old_next, last_data = hdr_id + 1;
 	rec_loc_t loc;
 	part_t p;
 	int r = SIEFFS_OK;
@@ -1113,8 +1113,8 @@ int sieffs_read(sieffs_file_t *file, void *buf, uint32_t len) {
 		return 0;
 	left = file->size - file->pos < len ? file->size - file->pos : len;
 	while (left) {
-		uint32_t piece = file->pos / vol->chunk_size, in = file->pos % vol->chunk_size;
-		uint32_t n = piece_len(vol, file->size, piece) - in, data_id;
+		uint32_t piece = file->pos >> vol->chunk_shift, in = (file->pos & (vol->chunk_size - 1));
+		uint32_t n = vol->chunk_size - in, data_id;  /* left already stops at EOF */
 		rec_loc_t loc = {0};
 		if (piece == file->seen_piece) {
 			data_id = file->seen_data;
@@ -1227,9 +1227,9 @@ int sieffs_write(sieffs_file_t *file, const void *buf, uint32_t len) {
 	}
 	/* The pieces between the file's end and a write past it are written as zeros first: a
 	 * file's chain has a part for every piece. */
-	if (file->pos / vol->chunk_size * vol->chunk_size > file->size) {
+	if ((file->pos & ~(vol->chunk_size - 1)) > file->size) {
 		uint32_t pos = file->pos;
-		r = grow(file, file->pos / vol->chunk_size * vol->chunk_size);
+		r = grow(file, (file->pos & ~(vol->chunk_size - 1)));
 		file->pos = pos;
 		if (r)
 			return r;
@@ -1243,8 +1243,8 @@ int sieffs_write(sieffs_file_t *file, const void *buf, uint32_t len) {
 		if (r)
 			return r == 1 ? (int)len : r;
 	}
-	first = file->pos / vol->chunk_size;
-	last = (file->pos + len - 1) / vol->chunk_size;
+	first = file->pos >> vol->chunk_shift;
+	last = (file->pos + len - 1) >> vol->chunk_shift;
 	/* The chain as the file has it now: the header on the flash is older where it is dirty. */
 	hdr.size = file->size;
 	hdr.next = file->next;
@@ -1297,7 +1297,7 @@ int sieffs_write(sieffs_file_t *file, const void *buf, uint32_t len) {
 		 * existence matters, and the in-memory index already knows that. */
 		have = piece >= first && data_id != ID_NONE && st_index_get(vol, data_id, &probe);
 		if (piece >= first) {
-			uint32_t in_piece = piece == first ? file->pos % vol->chunk_size : 0, n;
+			uint32_t in_piece = piece == first ? (file->pos & (vol->chunk_size - 1)) : 0, n;
 			n = plen - in_piece < len - written ? plen - in_piece : len - written;
 			if (piece == last && in_piece + n < vol->chunk_size) {
 				/* The piece is not complete: its new bytes wait for the rest of it, after those
@@ -1515,7 +1515,7 @@ static int grow(sieffs_file_t *file, uint32_t size) {
 	sieffs_volume_t *vol = file->vol;
 	file->pos = file->size;
 	while (file->size < size) {
-		uint32_t to_end = vol->chunk_size - file->pos % vol->chunk_size, n = size - file->pos;
+		uint32_t to_end = vol->chunk_size - (file->pos & (vol->chunk_size - 1)), n = size - file->pos;
 		int r;
 		if (n > to_end)
 			n = to_end;
@@ -1665,7 +1665,7 @@ static int mark_chain(sieffs_volume_t *vol, const sieffs_hdr_t *hdr, int *unsure
 	}
 	if (is_dir(hdr))
 		return 0;
-	pieces = (hdr->size + vol->chunk_size - 1) / vol->chunk_size;
+	pieces = (hdr->size + vol->chunk_size - 1) >> vol->chunk_shift;
 	if (parts + 1 > (pieces ? pieces : 1))
 		return 1;
 	if (parts + 1 < pieces)

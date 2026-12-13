@@ -1674,6 +1674,7 @@ static int t_index(void) {
 	iv.keys = ik;
 	iv.vals = ivals;
 	iv.nslots = 64;
+	iv.index_shift = 32 - st_top_bit(iv.nslots);
 	memset(ik, 0xFF, sizeof(ik));
 	memset(where, 0xFF, sizeof(where));
 	for (int op = 0; op < 200000 && bad < 3; op++) {

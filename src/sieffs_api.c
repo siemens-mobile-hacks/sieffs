@@ -129,6 +129,8 @@ int sieffs_mount(sieffs_volume_t *vol, const sieffs_flash_t *flash, const sieffs
 	vol->keys = cfg->index.keys;
 	vol->vals = cfg->index.vals;
 	vol->nslots = cfg->index.n;
+	vol->index_shift = 32 - st_top_bit(vol->nslots);
+	vol->chunk_shift = st_top_bit(cfg->chunk_size);
 	vol->scratch = cfg->scratch;
 	vol->layout = (uint8_t)cfg->layout;
 	vol->chunk_size = cfg->chunk_size;
@@ -173,6 +175,7 @@ int sieffs_mount(sieffs_volume_t *vol, const sieffs_flash_t *flash, const sieffs
 			if (chunk > cfg->chunk_size)
 				return mount_failed(vol, SIEFFS_ERR_OVERFLOW);
 			vol->chunk_size = chunk;
+			vol->chunk_shift = st_top_bit(chunk);
 		} else {
 			damaged = 1;
 		}

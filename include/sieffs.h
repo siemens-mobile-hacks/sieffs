@@ -191,6 +191,8 @@ typedef struct sieffs_volume {
 	 * mount did not mend what a cut rename leaves (obj_check), or a rename failed and could not
 	 * be undone. */
 	uint8_t by_name;
+	uint8_t index_shift; /* high bits of the multiplicative hash */
+	uint8_t chunk_shift; /* log2 of the mounted piece size */
 } sieffs_volume_t;
 
 typedef struct sieffs_stat {

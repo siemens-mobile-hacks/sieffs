@@ -191,7 +191,7 @@ static void first_run(const sieffs_volume_t *vol, uint32_t fit, uint32_t size, r
 /* ---------------------------------------------------------------- index */
 
 /* The number of the highest bit set in v, v not 0 (a de Bruijn sequence: C17 has no clz). */
-static uint32_t top_bit(uint32_t v) {
+uint32_t st_top_bit(uint32_t v) {
 	static const uint8_t pos[32] = {0, 9,  1,  10, 13, 21, 2,  29, 11, 14, 16, 18, 22, 25, 3, 30,
 	                                8, 12, 20, 28, 15, 17, 24, 7,  19, 27, 23, 6,  26, 5,  4, 31};
 	v |= v >> 1;
@@ -202,8 +202,8 @@ static uint32_t top_bit(uint32_t v) {
 	return pos[(v * 0x07C4ACDDu) >> 27];
 }
 
-static uint32_t slot_of(uint32_t id, uint32_t nslots) {
-	return id * 2654435761u >> (32 - top_bit(nslots));
+static uint32_t slot_of(const sieffs_volume_t *vol, uint32_t id) {
+	return id * 2654435761u >> vol->index_shift;
 }
 
 /* An entry's place in the 32 bits of the index: the block, and the entry's offset in the block,
@@ -224,7 +224,7 @@ static void decode(const sieffs_volume_t *vol, uint32_t v, rec_loc_t *loc) {
 }
 
 static int index_get(const sieffs_volume_t *vol, uint32_t id, rec_loc_t *loc) {
-	uint32_t nslots = vol->nslots, s = slot_of(id, nslots);
+	uint32_t nslots = vol->nslots, s = slot_of(vol, id);
 	if (id == ID_NONE)
 		return 0;   /* the key of a free slot */
 	for (uint32_t i = 0; i < nslots; i++) {
@@ -244,7 +244,7 @@ static int index_get(const sieffs_volume_t *vol, uint32_t id, rec_loc_t *loc) {
  * index's value, which no place uses with at most 1024 blocks. REACHED, with the bits given;
  * 1 when the record was not reached before. */
 int st_mark(sieffs_volume_t *vol, uint32_t id, uint32_t bits) {
-	uint32_t nslots = vol->nslots, s = slot_of(id, nslots);
+	uint32_t nslots = vol->nslots, s = slot_of(vol, id);
 	if (id == ID_NONE)
 		return 0;
 	for (uint32_t i = 0; i < nslots; i++) {
@@ -262,7 +262,7 @@ int st_mark(sieffs_volume_t *vol, uint32_t id, uint32_t bits) {
 }
 
 int st_marked(const sieffs_volume_t *vol, uint32_t id) {
-	uint32_t nslots = vol->nslots, s = slot_of(id, nslots);
+	uint32_t nslots = vol->nslots, s = slot_of(vol, id);
 	if (id == ID_NONE)
 		return 0;
 	for (uint32_t i = 0; i < nslots; i++) {
@@ -282,7 +282,7 @@ void st_unmark_all(sieffs_volume_t *vol) {
 }
 
 static int index_put(sieffs_volume_t *vol, uint32_t id, const rec_loc_t *loc) {
-	uint32_t nslots = vol->nslots, s = slot_of(id, nslots);
+	uint32_t nslots = vol->nslots, s = slot_of(vol, id);
 	for (uint32_t i = 0; i < nslots; i++) {
 		uint32_t k = (s + i) & (nslots - 1);
 		WORK(1);
@@ -303,7 +303,7 @@ static int index_put(sieffs_volume_t *vol, uint32_t id, const rec_loc_t *loc) {
 }
 
 static void index_remove(sieffs_volume_t *vol, uint32_t id) {
-	uint32_t nslots = vol->nslots, s = slot_of(id, nslots), hole = 0, i;
+	uint32_t nslots = vol->nslots, s = slot_of(vol, id), hole = 0, i;
 	/* The id may be given out again: a walk that found it is no longer sure. */
 	vol->cuts++;
 	vol->name_next = 0;
@@ -326,7 +326,7 @@ static void index_remove(sieffs_volume_t *vol, uint32_t id) {
 		uint32_t home;
 		if (vol->keys[k] == ID_NONE)
 			break;
-		home = slot_of(vol->keys[k], nslots);
+		home = slot_of(vol, vol->keys[k]);
 		if (((k - home) & (nslots - 1)) >= ((k - hole) & (nslots - 1))) {
 			vol->keys[hole] = vol->keys[k];
 			vol->vals[hole] = vol->vals[k];
@@ -375,7 +375,7 @@ static uint32_t state_round(uint32_t v) {
 	int level;
 	if (!c)
 		return F_FREE;
-	level = (int)top_bit(c) | 1;
+	level = (int)st_top_bit(c) | 1;
 	return level < 31 ? ~((1u << (level + 1)) - 1u) : 0;
 }
 

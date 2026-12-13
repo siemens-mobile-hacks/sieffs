@@ -129,6 +129,7 @@ int st_program(sieffs_volume_t *vol, uint32_t off, const void *buf, uint32_t len
 int st_locate(const sieffs_volume_t *vol, uint32_t id, rec_loc_t *loc);
 uint32_t st_cost(const sieffs_volume_t *vol, uint32_t size);
 uint32_t st_data_limit(const sieffs_volume_t *vol);
+uint32_t st_top_bit(uint32_t v);
 uint32_t st_fit_size(const sieffs_volume_t *vol, uint32_t size);
 int st_scan(sieffs_volume_t *vol, int fix);
 int st_index_get(const sieffs_volume_t *vol, uint32_t id, rec_loc_t *loc);
