@@ -4,6 +4,8 @@ The optimized driver read fewer bytes than stock in all 38 whole-file reads and 
 fewer bytes in all 76 creates and replacements. The biggest additional wear savings came
 from repeated writes of identical data, measured separately on a small simulated volume.
 
+See [Sieffs on limited hardware](embedded.md) for ARM memory use, host timings and FW89 emulator results.
+
 ## Stock firmware comparison
 
 Each row sums 19 file sizes from 1 byte to 16 KiB. The read rows count bytes read.

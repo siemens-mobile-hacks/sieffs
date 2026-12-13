@@ -62,3 +62,44 @@ The phone-sized simulator test counts block and index visits. With
 went from 5,796 to 1,509 visits on EL71 and from 17,895 to 4,535 on S75 across
 the allocator change (`cc33e1f` to `8727048`). The allocator still checks the
 firmware's reclaim reserve when an empty spare cannot guarantee it.
+
+## FW89 on pmb887x-emu
+
+FW89 `ff308f30` was built in debug mode with three Sieffs revisions. The first
+is the version pinned by FW89. Each cell shows the number of updates completed
+by `fw89 fs rate` over 20 seconds of emulated phone time on freshly formatted
+flash, with the rate per second in parentheses. Each board and revision ran
+once, with eight stress files. Physical hardware timing may differ.
+
+| Board | FW89 pin `ce23537` | Before `9ba0061` | After `ce3394b` | Gain over before |
+|---|---:|---:|---:|---:|
+| EL71 v45 | 3,993 (199.65) | 4,794 (239.70) | 6,507 (325.35) | 35.7% |
+| S75 v40 | 3,695 (184.75) | 4,246 (212.30) | 6,873 (343.65) | 61.9% |
+
+Both final firmware images were 416 bytes smaller than the previous builds.
+Compared with the FW89 pin, they grew by 1,056 bytes on EL71 and 1,088 on S75.
+
+Both boards passed the full NOR data suite with `ce3394b`, including preload,
+persistence across restarts, space accounting, read while writing and final
+flash verification. After three power cuts per board every file and the settings
+had an old or new version. One interrupted EL71 rename left the new version
+only in the temporary file, which the test accepts. The preserved regions
+matched the base images and the apps regions remained erased.
+
+### Reproduction
+
+In a provisioned, isolated FW89 checkout at `ff308f30`, check out each Sieffs
+commit in `third_party/sieffs` before rebuilding. Set `PMB887X_EMU` to the
+emulator executable and `FW89_FULLFLASH_EL71` and `FW89_FULLFLASH_S75` to
+the matching flash images. Run the following from the FW89 root for each
+revision. The final acceptance command was run only for `ce3394b`.
+
+```sh
+for board in el71 s75; do
+    python3 tools/fw89.py build --board "$board" --debug
+    python3 test/emu/nor_data.py --board "$board" --no-build \
+        --name "sieffsperf-$board" --only rate --rate-seconds 20
+    python3 test/emu/nor_data.py --board "$board" --no-build \
+        --name "sieffsperf-$board" --runs 3
+done
+```
