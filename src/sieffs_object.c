@@ -1744,7 +1744,10 @@ static int has_entry(const sieffs_volume_t *vol, const sieffs_hdr_t *dir, uint32
  * then is cleared; one of a header that is not there is cleared. The firmware lists the first two
  * and cannot open them.
  */
-static int check_entries(sieffs_volume_t *vol, const sieffs_hdr_t *dir, int fix) {
+static int check_entries(sieffs_volume_t *vol, sieffs_hdr_t *dir, int fix) {
+	/* The iterator owns the chain once started. Reuse the caller's
+	 * header for the owner of a misplaced entry. */
+	uint32_t parent = dir->id;
 	dir_it_t it;
 	uint32_t d, s;
 	int n = 0, r;
@@ -1752,8 +1755,7 @@ static int check_entries(sieffs_volume_t *vol, const sieffs_hdr_t *dir, int fix)
 		return 0;
 	while (dir_next(&it, &d, &s)) {
 		uint32_t id = get32(it.rec + s * ENTRY_SIZE), word = get32(it.rec + s * ENTRY_SIZE + 4);
-		sieffs_hdr_t child, owner;
-		rec_loc_t loc;
+		sieffs_hdr_t child;
 		int clear = 0, lr, has;
 		if (entry_torn(&it, s)) {
 			n++;
@@ -1763,28 +1765,26 @@ static int check_entries(sieffs_volume_t *vol, const sieffs_hdr_t *dir, int fix)
 		}
 		if (!entry_taken(&it, s))
 			continue;
-		lr = st_locate(vol, id, &loc);
+		lr = obj_hdr_read(vol, id, &child);
 		if (lr == SIEFFS_ERR_NOENT) {
 			clear = 1;
 		} else if (lr) {
-			continue;
-		} else if (obj_hdr_read(vol, id, &child)) {
 			continue;
 		} else if (word == 0xFFFF0000u) {
 			clear = 1;
 		} else {
 			uint32_t want = 0xFFFF0000u | nm_hash(child.name.units, child.name.len);
-			if (child.parent == dir->id && word == want)
+			if (child.parent == parent && word == want)
 				continue;
 			/* Renamed: its entry goes where its header says, unless it is there already. */
-			if (obj_hdr_read(vol, child.parent, &owner) || !is_dir(&owner))
+			if (obj_hdr_read(vol, child.parent, dir) || !is_dir(dir))
 				continue;
-			has = has_entry(vol, &owner, child.id, want);
+			has = has_entry(vol, dir, child.id, want);
 			if (has < 0)
 				continue;
 			if (!has) {
 				n++;
-				if (fix && (r = dir_add(vol, &owner, child.id, &child.name)))
+				if (fix && (r = dir_add(vol, dir, child.id, &child.name)))
 					return r;
 			}
 			clear = 1;
@@ -1803,8 +1803,8 @@ static int check_entries(sieffs_volume_t *vol, const sieffs_hdr_t *dir, int fix)
  * reached. A reached directory is read once, a file's header once: from its directory's entry.
  * Anything on the way that does not read makes the check unsure.
  */
-static int mark_reached(sieffs_volume_t *vol, int *unsure) {
-	sieffs_hdr_t hdr, child, owner;
+static int mark_reached(sieffs_volume_t *vol, int *unsure, sieffs_hdr_t *hdr) {
+	sieffs_hdr_t child;
 	int n = 0, more;
 	st_mark(vol, ROOT_ID, 0);
 	do {
@@ -1816,46 +1816,43 @@ static int mark_reached(sieffs_volume_t *vol, int *unsure) {
 				continue;
 			vol->vals[k] |= EXPANDED;
 			more = 1;
-			if (obj_hdr_read(vol, id, &hdr)) {
+			if (obj_hdr_read(vol, id, hdr)) {
 				/* An entry leads to a record the driver does not read as a header: what it leads
 				 * to cannot be told, and nothing is deleted. */
 				if (part_read(vol, id, &(part_t){0}))
 					*unsure = 1;
 				continue;
 			}
-			n += mark_chain(vol, &hdr, unsure);
-			if (!is_dir(&hdr))
+			n += mark_chain(vol, hdr, unsure);
+			if (!is_dir(hdr))
 				continue;
-			if (dir_start(vol, &hdr, &it)) {
+			if (dir_start(vol, hdr, &it)) {
 				*unsure = 1;
 				continue;
 			}
 			while (dir_next(&it, &d, &s)) {
 				uint32_t cid = get32(it.rec + s * ENTRY_SIZE), word = get32(it.rec + s * ENTRY_SIZE + 4);
-				rec_loc_t loc;
 				if (entry_torn(&it, s))
 					n++;
 				if (!entry_taken(&it, s))
 					continue;
-				int lr = st_locate(vol, cid, &loc);
+				int lr = obj_hdr_read(vol, cid, &child);
 				if (lr) {
 					if (lr == SIEFFS_ERR_NOENT)
 						n++;   /* an entry of a header that is not there */
-					else
+					else if (lr == SIEFFS_ERR_IO)
 						*unsure = 1;
-					continue;
-				}
-				if (obj_hdr_read(vol, cid, &child)) {
-					st_mark(vol, cid, 0);
+					else
+						st_mark(vol, cid, 0);  /* may be a part */
 					continue;
 				}
 				if (word == 0xFFFF0000u) {
 					n++;   /* a clear that stopped half way */
-				} else if (child.parent != hdr.id || word != (0xFFFF0000u | nm_hash(child.name.units, child.name.len))) {
-					/* A rename that stopped: its entry goes where the header says. */
-					if (!obj_hdr_read(vol, child.parent, &owner) && is_dir(&owner)) {
+				} else if (child.parent != id || word != (0xFFFF0000u | nm_hash(child.name.units, child.name.len))) {
+					/* The iterator no longer needs hdr. Use it for the destination. */
+					if (!obj_hdr_read(vol, child.parent, hdr) && is_dir(hdr)) {
 						n++;
-						if (has_entry(vol, &owner, child.id, 0xFFFF0000u | nm_hash(child.name.units, child.name.len)) == 0)
+						if (has_entry(vol, hdr, child.id, 0xFFFF0000u | nm_hash(child.name.units, child.name.len)) == 0)
 							n++;
 					}
 				}
@@ -1898,7 +1895,7 @@ int obj_check(sieffs_volume_t *vol, int fix) {
 			return r;
 		n += r;
 	}
-	n += mark_reached(vol, &unsure);
+	n += mark_reached(vol, &unsure, &hdr);
 	/* What did not read cannot be told dead: nothing is mended or deleted. */
 	if (vol->read_errors != errors) {
 		st_unmark_all(vol);
@@ -1912,7 +1909,7 @@ int obj_check(sieffs_volume_t *vol, int fix) {
 			r = SIEFFS_OK;
 			if (vol->read_errors != errors)
 				break;
-			if (st_locate(vol, id, &loc) || obj_hdr_read(vol, id, &hdr))
+			if (obj_hdr_read(vol, id, &hdr))
 				continue;
 			if (mark_chain(vol, &hdr, &ignored)) {
 				r = fix_link(vol, &hdr);
@@ -1930,7 +1927,7 @@ int obj_check(sieffs_volume_t *vol, int fix) {
 		}
 		st_unmark_all(vol);
 		unsure = 0;
-		(void)mark_reached(vol, &unsure);
+		(void)mark_reached(vol, &unsure, &hdr);
 		if (vol->read_errors != errors)
 			unsure = 1;
 	}
@@ -1942,8 +1939,11 @@ int obj_check(sieffs_volume_t *vol, int fix) {
 	n += more;
 	/* Deleting moves no mark: the index shifts its values with their keys. */
 	for (uint32_t id = FIRST_ID; more && fix && id <= ID_MAX && !r; id++)
-		if (st_locate(vol, id, &loc) == SIEFFS_OK && !st_marked(vol, id))
+		if (!st_marked(vol, id) && st_locate(vol, id, &loc) == SIEFFS_OK) {
 			r = st_delete_record(vol, &loc);
+			if (!r)
+				more--;
+		}
 	st_unmark_all(vol);
 	/* Mended, or nothing to mend: names are found by their entries alone. */
 	if (!r && (fix || (!n && !unsure)))
