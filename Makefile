@@ -53,12 +53,18 @@ build/bench: $(SRC) tests/bench.c include/sieffs.h src/sieffs_internal.h
 	@mkdir -p build
 	@$(CC) $(CFLAGS) $(SRC) tests/bench.c -o $@
 
-.PHONY: bench bench-csv
+.PHONY: bench bench-csv bench-phone bench-phone-csv
 bench: build/bench
 	@build/bench --human
 
 bench-csv: build/bench
 	@build/bench
+
+bench-phone: build/bench
+	@build/bench --human --phone
+
+bench-phone-csv: build/bench
+	@build/bench --phone
 
 .PHONY: bench-arm
 bench-arm:

@@ -25,6 +25,8 @@ wanted.
     make test       the host tests (tests/, with the NOR simulator tests/nor_sim.c), ASan/UBSan
     make bench      readable tables of CPU time, flash traffic and erases for each layout
     make bench-csv  raw benchmark results, with CPU ns per run and total flash counters
+    make bench-phone      the same workloads with FW89 volume sizes and index capacities
+    make bench-phone-csv  raw results for the FW89 volume sizes
     make bench-arm  ARM926EJ-S object, RAM and stack sizes (arm-none-eabi GCC and binutils)
     make img        build/sieffsimg, the driver on an image of a volume (tools/sieffsimg.c)
 

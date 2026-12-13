@@ -10,14 +10,12 @@
 #include "sieffs.h"
 
 #define REQUIRE(x) do { if (!(x)) { fprintf(stderr, "line %d: %s\n", __LINE__, #x); exit(1); } } while (0)
-#define BLOCKS 8
-#define SLOTS 16384
 #define SIZE 65536
-static uint8_t ram[BLOCKS * 262144], scratch[16384], piece[4096], data[SIZE], got[SIZE];
-static uint32_t keys[SLOTS], vals[SLOTS];
-static sieffs_block_t blocks[BLOCKS];
+static uint8_t scratch[16384], piece[4096], data[SIZE], got[SIZE];
+static uint32_t keys[65536], vals[65536];
+static sieffs_block_t blocks[317];
 static sieffs_volume_t vol;
-static int human;
+static int human, phone;
 static unsigned long reads, programs, read_bytes, program_bytes, erases;
 static int read_ram(sieffs_flash_t *f, uint32_t off, void *buf, uint32_t len) {
 	reads++;
@@ -67,10 +65,17 @@ static long long now(void) {
 
 enum workload { READ, REPLACE, SAME, OVERWRITE, PATCH, SAME_PATCH, RANDOM_READ, METADATA, LIST, MOUNT, MISS, RENAME, ALTERNATE };
 static void run(sieffs_layout_t layout, const char *label, const char *description, enum workload op, unsigned n, unsigned step, int count) {
-	sieffs_flash_t flash = { ram, read_ram, program_ram, erase_ram, 0, layout ? 131072 : 262144, BLOCKS };
+	/* FW89's debug NOR data volumes start with 128 records per
+	 * erase block, rounded up to a power of two at 75% occupancy. */
+	unsigned nb = phone ? (layout ? 317 : 157) : 8;
+	unsigned slots = phone ? (layout ? 65536 : 32768) : 16384;
+	sieffs_flash_t flash = { NULL, read_ram, program_ram, erase_ram, 0, layout ? 131072 : 262144, nb };
 	sieffs_config_t cfg = { .layout = layout, .name = "FFS_0", .chunk_size = 2048, .blocks = blocks,
-		.scratch = scratch, .scratch_size = sizeof(scratch), .index = { .keys = keys, .vals = vals, .n = SLOTS } };
-	memset(ram, 255, sizeof(ram));
+		.scratch = scratch, .scratch_size = sizeof(scratch), .index = { .keys = keys, .vals = vals, .n = slots } };
+	size_t bytes = (size_t)nb * flash.block_size;
+	flash.ctx = malloc(bytes);
+	REQUIRE(flash.ctx);
+	memset(flash.ctx, 255, bytes);
 	REQUIRE(!sieffs_mount(&vol, &flash, &cfg));
 	REQUIRE(!sieffs_format(&vol));
 	for (unsigned i = 0; i < SIZE; i++)
@@ -154,6 +159,7 @@ static void run(sieffs_layout_t layout, const char *label, const char *descripti
 	get(path, n, n);
 	REQUIRE(!memcmp(data, got, n));
 	REQUIRE(!sieffs_unmount(&vol));
+	free(flash.ctx);
 }
 
 /* Replay the same names, operation order and lengths as stock.mts. Use different
@@ -268,13 +274,20 @@ static void comparison(sieffs_layout_t layout) {
 }
 
 int main(int argc, char **argv) {
-	human = argc == 2 && !strcmp(argv[1], "--human");
-	if (argc != 1 && !human) {
-		fprintf(stderr, "Usage: %s [--human]\n", argv[0]);
-		return 2;
+	for (int i = 1; i < argc; i++) {
+		if (!strcmp(argv[i], "--human"))
+			human = 1;
+		else if (!strcmp(argv[i], "--phone"))
+			phone = 1;
+		else {
+			fprintf(stderr, "Usage: %s [--human] [--phone]\n", argv[0]);
+			return 2;
+		}
 	}
 	if (human) {
 		puts("Sieffs host benchmark  |  RAM-backed flash, file operations include open and close");
+		puts(phone ? "FW89 volume sizes, 157 blocks on EL71 and 317 on S75." :
+		             "Eight blocks per volume to exercise reclamation.");
 		puts("CPU time, calls and bytes are averages per run. Erases are totals.");
 		puts("Random reads use a 64 KiB file. Patches use a 16 KiB file.");
 	} else {
