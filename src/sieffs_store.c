@@ -560,6 +560,7 @@ static int scan_block(sieffs_volume_t *vol, uint32_t bi, int fix) {
  * for a cut of power is written (scan_block).
  */
 int st_scan(sieffs_volume_t *vol, int fix) {
+	vol->place_block = 0;
 	uint8_t name[8], want[8] = {0, 0, 0, 0, 0, 0, 0, 0};
 	uint32_t count, state, n = vol->flash->nblocks, lo = 0xFFFFFFFFu, hi = 0;
 	int damaged = 0;
@@ -755,6 +756,7 @@ int st_format_block(sieffs_volume_t *vol, uint32_t bi, int count_up) {
 
 /* Erases a block and formats its header with the erase counter given. */
 static int format_block_as(sieffs_volume_t *vol, uint32_t bi, uint32_t count) {
+	vol->place_block = 0;
 	sieffs_block_t *b = &vol->blocks[bi];
 	uint32_t lost = b->valid_bytes;
 	int r;
@@ -896,6 +898,7 @@ static void level(sieffs_volume_t *vol) {
 
 /* Moves a block's valid records to the others and erases it (B3); mode says where they go. */
 static int reclaim(sieffs_volume_t *vol, uint32_t src, uint32_t mode) {
+	vol->place_block = 0;
 	uint32_t n = vol->flash->nblocks, hdr = block_off(vol, src) + header_off(vol) + 12;
 	sieffs_block_t *b = &vol->blocks[src];
 	int r = SIEFFS_OK;
@@ -1125,11 +1128,25 @@ static int place(sieffs_volume_t *vol, uint32_t size, uint32_t *block) {
 	uint32_t need = room_needed(vol, size);
 	if (vol->in_gc)
 		return place_moved(vol, need, block);
+	/* Only the selected block loses room between placements. It stays
+	 * the fullest fit for any request larger than every skipped gap.
+	 * A spare and the live-byte bound were proved by the last scan.
+	 * Deletions only decrease live bytes. GC and format reset the hint. */
+	if (vol->place_block && need > vol->place_gap) {
+		uint32_t bi = vol->place_block - 1;
+		const sieffs_block_t *b = &vol->blocks[bi];
+		WORK(1);
+		if (fits(b, need) && b->valid_bytes + st_cost(vol, size) <= empty_room(vol)) {
+			*block = bi;
+			return SIEFFS_OK;
+		}
+	}
+	vol->place_block = 0;
 	/* Two reclaims may be needed before a block other than the empty one has room: the first
 	 * makes a block empty, the second moves the next block's live records into it and erases
 	 * that block, which is the empty one from then on. */
 	for (int pass = 0; pass < 3; pass++) {
-		uint32_t best = n, best_free = 0, empty = 0, dead = 0, largest = 0;
+		uint32_t best = n, best_free = 0, empty = 0, dead = 0, largest = 0, gap = 0;
 		int r;
 		/* Count the spares while choosing the fullest block. Only retry
 		 * with per-candidate checks if the first choice cannot be used. */
@@ -1146,9 +1163,14 @@ static int place(sieffs_volume_t *vol, uint32_t size, uint32_t *block) {
 					if (b->valid_bytes > largest)
 						largest = b->valid_bytes;
 				}
-				if ((b->flags & SIEFFS_BF_GC) || !fits(b, need))
+				if ((b->flags & SIEFFS_BF_GC) || b->fit_next < b->data_end)
 					continue;
 				uint32_t free = b->fit_next - b->data_end;
+				if (free < need) {
+					if (free > gap)
+						gap = free;
+					continue;
+				}
 				if (best != n && (free > best_free ||
 				    (free == best_free && b->erase_count >= vol->blocks[best].erase_count)))
 					continue;
@@ -1168,9 +1190,13 @@ static int place(sieffs_volume_t *vol, uint32_t size, uint32_t *block) {
 				if (dead && empty == 1 && taking_empty)
 					continue;
 				uint32_t room = empty_room(vol);
-				if ((empty == (uint32_t)taking_empty || largest > room ||
-				     chosen->valid_bytes + st_cost(vol, size) > room) && !fw_room_kept(vol, best, size))
+				if (empty > (uint32_t)taking_empty && largest <= room &&
+				    chosen->valid_bytes + st_cost(vol, size) <= room) {
+					vol->place_block = best + 1;
+					vol->place_gap = gap;
+				} else if (!fw_room_kept(vol, best, size)) {
 					continue;
+				}
 			}
 			*block = best;
 			return SIEFFS_OK;

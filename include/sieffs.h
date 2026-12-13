@@ -164,6 +164,7 @@ typedef struct sieffs_volume {
 	uint8_t layout;
 	uint8_t readonly;
 	uint8_t in_gc;
+	uint32_t place_block, place_gap; /* last best fit and largest gap it skipped, or zero for no hint */
 	uint16_t spare;     /* the block a reclaim moves to, 0xFFFF for none (B2) */
 	uint16_t resume;    /* a block a cut of power left being reclaimed, 0xFFFF for none (B4) */
 	uint16_t fresh_count; /* the erase counter of a block formatted at the mount */
