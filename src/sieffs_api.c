@@ -624,10 +624,16 @@ static int change_header(sieffs_volume_t *vol, const char *path, uint32_t time, 
 		return r;
 	/* Whether it is a directory, and the root's mark, are what the header is, not attributes to set:
 	 * a directory made a file leaves its entries to the next mount to delete. */
-	if (what)
-		hdr.attr = (uint16_t)((attr & ~(ATTR_DIR | 0x8000u)) | (hdr.attr & (ATTR_DIR | 0x8000u)));
-	else
+	if (what) {
+		attr = (uint16_t)((attr & ~(ATTR_DIR | 0x8000u)) | (hdr.attr & (ATTR_DIR | 0x8000u)));
+		if (attr == hdr.attr)
+			return SIEFFS_OK;
+		hdr.attr = attr;
+	} else {
+		if (time == hdr.time)
+			return SIEFFS_OK;
 		hdr.time = time;
+	}
 	return obj_hdr_write(vol, &hdr);
 }
 

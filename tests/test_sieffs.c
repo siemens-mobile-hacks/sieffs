@@ -548,6 +548,10 @@ static int t_dirs(void) {
 	OK(sieffs_set_attr(&vol, "/timed", 0x0021));
 	OK(sieffs_stat(&vol, "/timed", &st));
 	EQ(st.attributes, 0x0021);
+	long ops = sim.ops;
+	OK(sieffs_set_time(&vol, "/timed", st.time));
+	OK(sieffs_set_attr(&vol, "/timed", st.attributes | ATTR_DIR | 0x8000));
+	EQ(sim.ops, ops);
 	/* After a remount. */
 	OK(sieffs_mount(&vol, &sim.flash, &cfg));
 	EQ(vol.readonly, 0);

@@ -65,7 +65,7 @@ static long long now(void) {
 	return t.tv_sec * 1000000000LL + t.tv_nsec;
 }
 
-enum workload { READ, REPLACE, SAME, OVERWRITE, PATCH, SAME_PATCH, RANDOM_READ };
+enum workload { READ, REPLACE, SAME, OVERWRITE, PATCH, SAME_PATCH, RANDOM_READ, METADATA, LIST, MOUNT };
 static void run(sieffs_layout_t layout, const char *label, const char *description, enum workload op, unsigned n, unsigned step, int count) {
 	sieffs_flash_t flash = { ram, read_ram, program_ram, erase_ram, 0, layout ? 131072 : 262144, BLOCKS };
 	sieffs_config_t cfg = { .layout = layout, .name = "FFS_0", .chunk_size = 2048, .blocks = blocks,
@@ -86,7 +86,22 @@ static void run(sieffs_layout_t layout, const char *label, const char *descripti
 	reads = programs = read_bytes = program_bytes = erases = 0;
 	long long start = now();
 	for (int i = 0; i < count; i++) {
-		if (op == READ) {
+		if (op == MOUNT) {
+			REQUIRE(!sieffs_unmount(&vol));
+			REQUIRE(!sieffs_mount(&vol, &flash, &cfg) && !vol.mended);
+		} else if (op == LIST) {
+			sieffs_dir_t dir;
+			sieffs_dirent_t e;
+			int r, files = 0;
+			REQUIRE(!sieffs_opendir(&vol, "/d", &dir));
+			while ((r = sieffs_readdir(&dir, &e)) > 0)
+				files++;
+			REQUIRE(!r && files == 97);
+			REQUIRE(!sieffs_closedir(&dir));
+		} else if (op == METADATA) {
+			REQUIRE(!sieffs_set_attr(&vol, path, 0));
+			REQUIRE(!sieffs_set_time(&vol, path, 0));
+		} else if (op == READ) {
 			get(path, n, step);
 		} else if (op == RANDOM_READ || op == PATCH || op == SAME_PATCH) {
 			sieffs_file_t f;
@@ -248,7 +263,7 @@ int main(int argc, char **argv) {
 		return 2;
 	}
 	if (human) {
-		puts("Sieffs host benchmark  |  RAM-backed flash, open and close included");
+		puts("Sieffs host benchmark  |  RAM-backed flash, file operations include open and close");
 		puts("CPU time, calls and bytes are averages per run. Erases are totals.");
 		puts("Random reads use a 64 KiB file. Patches use a 16 KiB file.");
 	} else {
@@ -272,6 +287,9 @@ int main(int argc, char **argv) {
 		run(l, "overwrite", "Overwrite 16 KiB, 2 KiB", OVERWRITE, 16384, 2048, 300);
 		run(l, "patch", "Patch 16 B", PATCH, 16384, 16, 2000);
 		run(l, "same-patch", "Patch 16 B unchanged", SAME_PATCH, 16384, 16, 2000);
+		run(l, "same-metadata", "Repeat attributes + time", METADATA, 300, 0, 2000);
+		run(l, "list", "List 97 files", LIST, 300, 0, 500);
+		run(l, "remount", "Remount with 97 files", MOUNT, 300, 0, 100);
 		if (human)
 			comparison(l);
 	}
