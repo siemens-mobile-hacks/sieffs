@@ -89,3 +89,33 @@ their task budgets.
 | File handle | 388 | 388 |
 | Scratch | 8,192 | 8,192 |
 | Object text before linking | 37,828 | 39,282 |
+
+## FW89 write rate on pmb887x-emu
+
+Both debug builds used FW89 `ff308f30`, EL71 v45 or S75 v40 flash, and the
+[FW89 procedure](embedded.md#reproduction) with `934a4f0` in
+`third_party/sieffs`. The previous build used `ce3394b`, whose driver is
+identical to `dcbd2f1`. The test updates eight files on freshly formatted flash.
+Each rate is one 20-second trial in emulated phone time. The four five-second
+windows show how the rate varied within that trial.
+
+| Board | Previous updates/s | New updates/s | Change | New windows in updates/s |
+|---|---:|---:|---:|---|
+| EL71 | 325.35 | 379.00 | +16.5% | 374.8, 377.6, 382.0, 381.6 |
+| S75 | 343.65 | 429.90 | +25.1% | 425.2, 428.6, 434.2, 431.6 |
+
+The new builds completed 7,580 and 8,598 updates respectively. Firmware images
+grew by 1,504 bytes on EL71 and 1,472 bytes on S75. Static SDRAM and SRAM
+sizes were unchanged. FW89 allocates the larger volume on the heap.
+
+The emulator can serve RAM faster than a physical handset. These figures show
+the direction and size of the change in this emulator. Measuring a real phone
+is necessary to establish its sustained rate. The flash counters and simulator
+visit counts above provide separate checks that these changes reduced work.
+
+Both boards passed the FW89 NOR data suite with the final driver. The suite
+checked the preload, persistence through restarts, space use, read while
+writing, three power cuts per board and the final image. Every file and the
+settings had either the old or the new version. Recovery used a temporary
+file once for an EL71 file and once for S75 settings. BCORE, EELITE and EEFULL
+remained identical to the base images and the apps regions stayed erased.
