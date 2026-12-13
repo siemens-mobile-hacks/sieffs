@@ -19,6 +19,7 @@
 #define ENV_MAX_BLOCKS 1100
 
 typedef struct env_cfg {
+	const char *name;
 	sieffs_layout_t layout;
 	uint32_t block_size, nblocks, chunk_size, index_n, id_limit, scan_first;
 	uint16_t wear_spread;

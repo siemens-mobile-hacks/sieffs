@@ -3,6 +3,8 @@
  * each operation of a rename and verify that mount never writes. */
 #include <assert.h>
 #include <stdio.h>
+#include <stdlib.h>
+#include "phones.h"
 #include <string.h>
 #include "nor_sim.h"
 #include "sieffs_internal.h"
@@ -11,8 +13,8 @@ enum { BS = 16384, NB = 6 };
 static nor_sim_t sim;
 static sieffs_volume_t v;
 static uint32_t keys[1024], vals[1024];
-static sieffs_block_t blocks[NB];
-static uint8_t scratch[8192], piece[2048], saved[NB * BS];
+static sieffs_block_t blocks[1100];
+static uint8_t scratch[8192], piece[2048];
 static sieffs_config_t cfg = {
 	.layout = SIEFFS_LAYOUT_SGOLD, .name = "FFS", .sgold_write = 1,
 	.index = {.keys = keys, .vals = vals, .n = 1024}, .blocks = blocks,
@@ -42,6 +44,8 @@ static void check(const char *path, const void *buf, unsigned n) {
 }
 
 static void cuts(void) {
+	uint8_t *saved = malloc(sim.size);
+	assert(saved);
 	sieffs_stat_t st;
 	memcpy(saved, sim.data, sim.size);
 	long ops = sim.ops;
@@ -69,6 +73,7 @@ static void cuts(void) {
 		}
 	}
 	memcpy(sim.data, saved, sim.size);
+	free(saved);
 	reopen();
 	printf("SGOLD %u-byte pieces, %ld move cut points passed\n", cfg.chunk_size, count + 1);
 }
@@ -90,8 +95,8 @@ static void check_name(const char *text, const char *expected, uint16_t hash) {
 	assert(sg_stored_hash(encoded) == hash);
 }
 
-static void run(unsigned chunk) {
-	sim_init(&sim, BS, NB, 0);
+static void run(unsigned chunk, unsigned bs, unsigned nb) {
+	sim_init(&sim, bs, nb, 0);
 	cfg.chunk_size = chunk;
 	assert(!sieffs_mount(&v, &sim.flash, &cfg) && !sieffs_formatted(&v));
 	assert(!sieffs_format(&v));
@@ -117,7 +122,7 @@ static void run(unsigned chunk) {
 
 	rec_loc_t loc;
 	assert(!st_locate(&v, 1, &loc));
-	uint8_t *journal = sim.data + loc.block * BS + loc.data;
+	uint8_t *journal = sim.data + loc.block * bs + loc.data;
 	journal[0] = 0x33;
 	refuse();
 	journal[0] = 0;
@@ -136,7 +141,7 @@ static void run(unsigned chunk) {
 	cfg.sgold_write = 1;
 	reopen();
 	assert(!st_locate(&v, 7, &loc));
-	uint8_t *entries = sim.data + loc.block * BS + loc.data;
+	uint8_t *entries = sim.data + loc.block * bs + loc.data;
 	entries[2] ^= 1;
 	refuse();
 	entries[2] ^= 1;
@@ -197,11 +202,13 @@ static void run(unsigned chunk) {
 	reopen();
 	check("y/item67", "", 0);
 	check("y/test", buf, n);
-	for (unsigned i = 0; i < 150; i++) {
+	/* Exercise actual reclaim even on the largest SK65 volume. */
+	unsigned rewrites = sim.size / n + 1;
+	for (unsigned i = 0; i < 150 || i < rewrites; i++) {
 		buf[0] = (uint8_t)i;
 		put("y/test", buf, n);
 	}
-	assert(sim.erases > NB && !sim.failed);
+	assert(sim.erases > nb && !sim.failed);
 	reopen();
 	check("y/test", buf, n);
 	check("keep", "contents", 8);
@@ -209,14 +216,27 @@ static void run(unsigned chunk) {
 	sim_free(&sim);
 }
 
-int main(void) {
+int main(int argc, char **argv) {
+	if (argc == 2 && !strcmp(argv[1], "phones")) {
+		for (unsigned i = 0; i < PHONE_VOLUMES; i++) {
+			const struct phone_volume *p = &phones[i];
+			if (p->layout != SIEFFS_LAYOUT_SGOLD)
+				continue;
+			cfg.name = p->name;
+			cfg.scan_first = p->first;
+			printf("SGOLD write %s %s\n", p->phone, p->name);
+			fflush(stdout);
+			run(p->chunk, p->block_size, p->count);
+		}
+		return 0;
+	}
 	/* Hashes also checked against the independent node-sie-ffs reader.
 	 * A UTF-8 prefix on Ärger.txt makes stock CX70 report Not found. */
 	check_name("Ärger.txt", "\xc4rger.txt", 0x25bf);
 	check_name("€.txt", "\x80.txt", 0xc8a8);
 	check_name("файл.txt", "\x1f" "файл.txt", 0x1dfe);
-	run(1024);
-	run(2048);
+	run(1024, BS, NB);
+	run(2048, BS, NB);
 	puts("SGOLD format, edits, reclamation, corruption and journal gates passed");
 	return 0;
 }

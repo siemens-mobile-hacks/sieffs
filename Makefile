@@ -1,5 +1,7 @@
 # Host build: the library, a simulator of the phones' NOR flash, and the tests.
 #   make test      build and run the tests
+#   make test-phones  host and BB checks on each volume (tests/phones.md)
+#   make test-host    complete host suite without private backups
 #   make lib/libsieffs.a
 CC ?= cc
 CFLAGS ?= -std=c17 -O2 -g -Wall -Wextra -Werror -Wno-unused-parameter -Iinclude -Isrc
@@ -31,10 +33,24 @@ build/%.o: src/%.c include/sieffs.h src/sieffs_internal.h build/compile.flags
 
 build/test_bb build/sieffsimg build/bench build/sgold-pack: build/compile.flags
 
-test: test-journal test-sgold test-sgold-pack $(SRC) $(wildcard tests/*.c tests/*.h)
+.PHONY: test test-host test-phones bbtest
+test-host: test test-limits bbtest
+
+build/phone_profiles.h: tests/stock/profiles.json tests/phone_profiles.py
 	@mkdir -p build
-	$(COMPILE) -DSIEFFS_COUNT_WORK -fsanitize=address,undefined -fno-omit-frame-pointer -Isrc -Itests $(SRC) tests/nor_sim.c tests/fw_model.c tests/test_sieffs.c -o build/test_sieffs
+	python3 tests/phone_profiles.py $< $@
+
+test: test-journal test-sgold test-sgold-pack test-phones build/test_sieffs
 	ASAN_OPTIONS=detect_leaks=0 build/test_sieffs
+
+test-phones: build/test_sieffs build/test_bb build/test_sgold_write
+	ASAN_OPTIONS=detect_leaks=0 build/test_sgold_write phones
+	ASAN_OPTIONS=detect_leaks=0 build/test_sieffs phones
+	ASAN_OPTIONS=detect_leaks=0 BB_SKIP= build/test_bb phones
+
+build/test_sieffs: $(SRC) $(wildcard tests/*.c tests/*.h) build/phone_profiles.h build/compile.flags include/sieffs.h src/sieffs_internal.h
+	@mkdir -p build
+	$(COMPILE) -DSIEFFS_COUNT_WORK -fsanitize=address,undefined -fno-omit-frame-pointer -Isrc -Itests -Ibuild $(SRC) tests/nor_sim.c tests/fw_model.c tests/test_sieffs.c -o $@
 
 # The black-box tests (tests/bb): only the public API, the simulator and fw_model.
 #   make bbtest    BB_SCALE=n for longer runs, BB_SEED=n to rerun a seed, BB_ONLY/BB_SKIP=t1,t2
@@ -44,9 +60,9 @@ test: test-journal test-sgold test-sgold-pack $(SRC) $(wildcard tests/*.c tests/
 # asserts T21's erase spread (BB_WEAR_SPREAD=n sets wear_spread); BB_VERBOSE, BB_ALL_FAILS,
 # BB_TRACE (2: the faults too), BB_NOSHRINK print more; BB_T3_ONE, BB_T20_OUT, BB_T12_BIG for single cases.
 BB_SRC := $(wildcard tests/bb/*.c) tests/nor_sim.c tests/fw_model.c
-build/test_bb: $(SRC) $(BB_SRC) $(wildcard tests/bb/*.h) tests/nor_sim.h tests/fw_model.h include/sieffs.h
+build/test_bb: build/phone_profiles.h tests/phones.h src/sieffs_internal.h $(SRC) $(BB_SRC) $(wildcard tests/bb/*.h) tests/nor_sim.h tests/fw_model.h include/sieffs.h
 	@mkdir -p build
-	$(COMPILE) -DSIEFFS_COUNT_WORK -fsanitize=address,undefined -fno-omit-frame-pointer -Wno-format-truncation -Itests -Itests/bb $(SRC) $(BB_SRC) -o $@
+	$(COMPILE) -DSIEFFS_COUNT_WORK -fsanitize=address,undefined -fno-omit-frame-pointer -Wno-format-truncation -Itests -Itests/bb -Ibuild $(SRC) $(BB_SRC) -o $@
 
 bbtest: build/test_bb
 	ASAN_OPTIONS=detect_leaks=0 UBSAN_OPTIONS=print_stacktrace=1 build/test_bb
@@ -86,12 +102,15 @@ bench-arm:
 	@sh tests/arm-size.sh $(CPPFLAGS) $(LIMITS)
 
 .PHONY: test-sgold
-test-sgold:
+test-sgold: build/test_sgold_write
 	@mkdir -p build
 	$(COMPILE) -fsanitize=address,undefined -fno-omit-frame-pointer -Itests $(SRC) tests/nor_sim.c tests/test_sgold.c -o build/test_sgold
 	ASAN_OPTIONS=detect_leaks=0 build/test_sgold
-	$(COMPILE) -fsanitize=address,undefined -fno-omit-frame-pointer -Itests $(SRC) tests/nor_sim.c tests/test_sgold_write.c -o build/test_sgold_write
 	ASAN_OPTIONS=detect_leaks=0 build/test_sgold_write
+
+build/test_sgold_write: $(SRC) include/sieffs.h src/sieffs_internal.h tests/nor_sim.c tests/nor_sim.h tests/test_sgold_write.c tests/phones.h build/phone_profiles.h build/compile.flags
+	@mkdir -p build
+	$(COMPILE) -fsanitize=address,undefined -fno-omit-frame-pointer -Itests -Ibuild $(SRC) tests/nor_sim.c tests/test_sgold_write.c -o $@
 
 build/sgold-pack: tools/sgold_pack.c $(SRC) include/sieffs.h src/sieffs_internal.h
 	@mkdir -p build
@@ -123,3 +142,5 @@ test-limits:
 		done; \
 	done
 	@echo 'Name limits, UTF-16, path boundaries and cross-build mounts passed'
+
+include tests/stock/Makefile

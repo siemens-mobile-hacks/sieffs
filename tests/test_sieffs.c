@@ -5,6 +5,7 @@
 #include <string.h>
 #include "sieffs.h"
 #include "nor_sim.h"
+#include "phones.h"
 #include "fw_model.h"
 #include "sieffs_internal.h"
 
@@ -27,7 +28,8 @@ static const char *group;
 #define EQ(a, b) do { long _a = (long)(a), _b = (long)(b); checks++; if (_a != _b && !quiet) { failures++; printf("FAIL %s:%d %s == %s (%ld != %ld)\n", group, __LINE__, #a, #b, _a, _b); return -1; } } while (0)
 
 static uint32_t keys[NSLOTS], vals[NSLOTS];
-static sieffs_block_t blocks[NB];
+static sieffs_block_t blocks[NB], phone_blocks[1100];
+static const struct phone_volume *phone;
 static uint8_t scratch[SCRATCH_SIZE], piece[SIEFFS_PIECE_MAX];
 static sieffs_volume_t vol;
 
@@ -42,10 +44,17 @@ static void cfg_of(sieffs_config_t *cfg, sieffs_layout_t layout, uint32_t chunk)
 	cfg->blocks = blocks;
 	cfg->scratch = scratch;
 	cfg->scratch_size = sizeof(scratch);
+	if (phone) {
+		cfg->name = phone->name;
+		cfg->chunk_size = phone->chunk;
+		cfg->blocks = phone_blocks;
+		cfg->scan_first = phone->first;
+		cfg->sgold_write = phone->layout == SIEFFS_LAYOUT_SGOLD;
+	}
 }
 
 static int mount_sim(nor_sim_t *sim, sieffs_config_t *cfg, uint32_t flags) {
-	sim_init(sim, BS, NB, flags);
+	sim_init(sim, phone ? phone->block_size : BS, phone ? phone->count : NB, flags);
 	return sieffs_mount(&vol, &sim->flash, cfg);
 }
 
@@ -238,7 +247,9 @@ static const char *firmware_takes(const nor_sim_t *sim, const sieffs_config_t *c
 	return NULL;
 }
 
-#define FIRMWARE_TAKES(sim, cfg, clean) do { const char *_w = firmware_takes((sim), (cfg), (clean)); checks++; \
+/* The independent parser only models ELKA and SGOLD2. */
+#define FIRMWARE_TAKES(sim, cfg, clean) do { if ((cfg)->layout == SIEFFS_LAYOUT_SGOLD) break; \
+	const char *_w = firmware_takes((sim), (cfg), (clean)); checks++; \
 	if (_w) { failures++; printf("FAIL %s:%d %s\n", group, __LINE__, _w); return -1; } } while (0)
 
 /* Writes len bytes through a handle, in one call that must take them all. */
@@ -251,22 +262,23 @@ static int wr(sieffs_file_t *f, const void *buf, uint32_t len) {
 
 static int t_empty(void) {
 	sieffs_config_t cfg;
+	const uint32_t chunk = phone ? phone->chunk : CHUNK;
 	nor_sim_t sim;
 	sieffs_dir_t d;
 	sieffs_dirent_t e;
 	sieffs_stat_t st;
 	sieffs_file_t f;
 	group = "empty";
-	cfg_of(&cfg, (sieffs_layout_t)layout_under_test, CHUNK);
+	cfg_of(&cfg, (sieffs_layout_t)layout_under_test, chunk);
 	/* A never formatted volume: empty and read only. */
-	sim_init(&sim, BS, NB, RULES);
+	sim_init(&sim, phone ? phone->block_size : BS, phone ? phone->count : NB, RULES);
 	OK(sieffs_mount(&vol, &sim.flash, &cfg));
 	EQ(sieffs_formatted(&vol), 0);
 	EQ(sieffs_mkdir(&vol, "/a"), SIEFFS_ERR_ROFS);
 	EQ(sim.ops, 0);
 	OK(sieffs_format(&vol));
 	EQ(sieffs_formatted(&vol), 1);
-	EQ(sim.erases, (long)NB);
+	EQ(sim.erases, (long)sim.nblocks);
 	EQ(sieffs_stat(&vol, "/", &st), SIEFFS_OK);
 	EQ(st.attributes & 0x10, 0x10);
 	OK(sieffs_opendir(&vol, "/", &d));
@@ -277,16 +289,16 @@ static int t_empty(void) {
 	OK(sieffs_mount(&vol, &sim.flash, &cfg));
 	EQ(sieffs_formatted(&vol), 1);
 	EQ(vol.readonly, 0);
-	EQ(vol.chunk_size, CHUNK);
+	EQ(vol.chunk_size, chunk);
 	/* And a formatted volume takes the piece size of its record 0, not the configuration's: one
 	 * of larger pieces than the configuration's buffers hold does not mount. */
 	cfg.chunk_size = 4096;
 	OK(sieffs_mount(&vol, &sim.flash, &cfg));
-	EQ(vol.chunk_size, CHUNK);
+	EQ(vol.chunk_size, chunk);
 	cfg.chunk_size = 512;
 	EQ(sieffs_mount(&vol, &sim.flash, &cfg), SIEFFS_ERR_OVERFLOW);
 	EQ(sieffs_mkdir(&vol, "/a"), SIEFFS_ERR_INVAL);
-	cfg.chunk_size = CHUNK;
+	cfg.chunk_size = chunk;
 	OK(sieffs_mount(&vol, &sim.flash, &cfg));
 	FIRMWARE_TAKES(&sim, &cfg, 1);
 	sim_free(&sim);
@@ -295,12 +307,13 @@ static int t_empty(void) {
 
 static int t_files(void) {
 	sieffs_config_t cfg;
+	const uint32_t chunk = phone ? phone->chunk : CHUNK;
 	nor_sim_t sim;
 	sieffs_file_t f;
 	sieffs_stat_t st;
-	static char buf[20000], want[CHUNK * 5 + 123], got[CHUNK * 5 + 123];
+	static char buf[20000], want[4096 * 5 + 123], got[4096 * 5 + 123];
 	group = "files";
-	cfg_of(&cfg, (sieffs_layout_t)layout_under_test, CHUNK);
+	cfg_of(&cfg, (sieffs_layout_t)layout_under_test, chunk);
 	OK(format_sim(&sim, &cfg, RULES));
 	/* An empty file. */
 	OK(sieffs_open(&vol, "/empty", SIEFFS_O_WRONLY | SIEFFS_O_CREAT, piece, &f));
@@ -309,58 +322,58 @@ static int t_files(void) {
 	EQ(verify("/empty", 0), 1);
 	/* Files of a byte, under, at, and over the piece size, and one of many pieces. */
 	put("/one", "x", 1);
-	put("/under", NULL, CHUNK - 1);
-	put("/a_piece", NULL, CHUNK);
-	put("/piece+1", NULL, CHUNK + 1);
-	put("/big", NULL, CHUNK * 5 + 123);
+	put("/under", NULL, chunk - 1);
+	put("/a_piece", NULL, chunk);
+	put("/piece+1", NULL, chunk + 1);
+	put("/big", NULL, chunk * 5 + 123);
 	EQ(verify("/one", 1), 1);
-	EQ(verify("/under", CHUNK - 1), 1);
-	EQ(verify("/a_piece", CHUNK), 1);
-	EQ(verify("/piece+1", CHUNK + 1), 1);
-	EQ(verify("/big", CHUNK * 5 + 123), 1);
+	EQ(verify("/under", chunk - 1), 1);
+	EQ(verify("/a_piece", chunk), 1);
+	EQ(verify("/piece+1", chunk + 1), 1);
+	EQ(verify("/big", chunk * 5 + 123), 1);
 	/* Writing over what is there, through an O_RDWR handle, from a byte before a piece's end. */
 	OK(sieffs_open(&vol, "/big", SIEFFS_O_RDWR, piece, &f));
-	EQ(sieffs_seek(&f, (int32_t)(CHUNK * 2 - 1), SIEFFS_SEEK_SET), (int)CHUNK * 2 - 1);
+	EQ(sieffs_seek(&f, (int32_t)(chunk * 2 - 1), SIEFFS_SEEK_SET), (int)chunk * 2 - 1);
 	memset(buf, 0xA5, 300);
 	OK(wr(&f, buf, 300));
-	EQ(sieffs_seek(&f, 0, SIEFFS_SEEK_CUR), (int)CHUNK * 2 + 299);
+	EQ(sieffs_seek(&f, 0, SIEFFS_SEEK_CUR), (int)chunk * 2 + 299);
 	OK(sieffs_close(&f));
 	fill(want, "/big", sizeof(want));
-	memset(want + CHUNK * 2 - 1, 0xA5, 300);
+	memset(want + chunk * 2 - 1, 0xA5, 300);
 	OK(sieffs_open(&vol, "/big", SIEFFS_O_RDONLY, NULL, &f));
-	EQ(sieffs_seek(&f, CHUNK * 2 - 1, SIEFFS_SEEK_SET), (int)CHUNK * 2 - 1);
+	EQ(sieffs_seek(&f, chunk * 2 - 1, SIEFFS_SEEK_SET), (int)chunk * 2 - 1);
 	EQ(sieffs_read(&f, got, 300), 300);
 	checks++;
-	if (memcmp(got, want + CHUNK * 2 - 1, 300)) {
+	if (memcmp(got, want + chunk * 2 - 1, 300)) {
 		failures++;
 		printf("FAIL files: the overwritten piece's bytes\n");
 	}
 	/* Past the end a read gives nothing. */
-	EQ(sieffs_seek(&f, 0, SIEFFS_SEEK_END), (int)CHUNK * 5 + 123);
+	EQ(sieffs_seek(&f, 0, SIEFFS_SEEK_END), (int)chunk * 5 + 123);
 	EQ(sieffs_read(&f, buf, 10), 0);
 	OK(sieffs_close(&f));
 	/* Shrinking, to the end of a piece and into one. */
 	OK(sieffs_open(&vol, "/big", SIEFFS_O_WRONLY, piece, &f));
-	OK(sieffs_truncate(&f, CHUNK * 3));
-	EQ(sieffs_seek(&f, 0, SIEFFS_SEEK_END), (int)CHUNK * 3);
+	OK(sieffs_truncate(&f, chunk * 3));
+	EQ(sieffs_seek(&f, 0, SIEFFS_SEEK_END), (int)chunk * 3);
 	OK(sieffs_close(&f));
 	OK(sieffs_open(&vol, "/big", SIEFFS_O_RDONLY, NULL, &f));
-	EQ(sieffs_read(&f, got, CHUNK * 3), (int)CHUNK * 3);
+	EQ(sieffs_read(&f, got, chunk * 3), (int)chunk * 3);
 	checks++;
-	if (memcmp(got, want, CHUNK * 3)) {
+	if (memcmp(got, want, chunk * 3)) {
 		failures++;
 		printf("FAIL files: content after shrinking\n");
 	}
 	OK(sieffs_close(&f));
 	OK(sieffs_open(&vol, "/big", SIEFFS_O_WRONLY, piece, &f));
-	OK(sieffs_truncate(&f, CHUNK * 2 - 1));
+	OK(sieffs_truncate(&f, chunk * 2 - 1));
 	OK(sieffs_close(&f));
 	OK(sieffs_stat(&vol, "/big", &st));
-	EQ(st.size, CHUNK * 2 - 1);
+	EQ(st.size, chunk * 2 - 1);
 	OK(sieffs_open(&vol, "/big", SIEFFS_O_RDONLY, NULL, &f));
-	EQ(sieffs_read(&f, got, sizeof(got)), (int)CHUNK * 2 - 1);
+	EQ(sieffs_read(&f, got, sizeof(got)), (int)chunk * 2 - 1);
 	checks++;
-	if (memcmp(got, want, CHUNK * 2 - 1)) {
+	if (memcmp(got, want, chunk * 2 - 1)) {
 		failures++;
 		printf("FAIL files: content after shrinking into a piece\n");
 	}
@@ -377,13 +390,13 @@ static int t_files(void) {
 		printf("FAIL files: content after O_TRUNC\n");
 	/* Growing by truncate fills with zeros. */
 	OK(sieffs_open(&vol, "/grow", SIEFFS_O_WRONLY | SIEFFS_O_CREAT | SIEFFS_O_TRUNC, piece, &f));
-	OK(sieffs_truncate(&f, CHUNK + 100));
-	EQ(f.size, CHUNK + 100);
+	OK(sieffs_truncate(&f, chunk + 100));
+	EQ(f.size, chunk + 100);
 	OK(sieffs_close(&f));
 	OK(sieffs_open(&vol, "/grow", SIEFFS_O_RDONLY, NULL, &f));
-	EQ(sieffs_read(&f, buf, 20000), (int)CHUNK + 100);
+	EQ(sieffs_read(&f, buf, 20000), (int)chunk + 100);
 	checks++;
-	for (int i = 0; i < (int)CHUNK + 100; i++)
+	for (int i = 0; i < (int)chunk + 100; i++)
 		if (buf[i]) {
 			failures++;
 			printf("FAIL files: truncate did not give zeros\n");
@@ -393,9 +406,9 @@ static int t_files(void) {
 	/* The same again after a remount. */
 	OK(sieffs_mount(&vol, &sim.flash, &cfg));
 	EQ(exists("/one"), 1);
-	EQ(verify("/under", CHUNK - 1), 1);
-	EQ(verify("/a_piece", CHUNK), 1);
-	EQ(verify("/piece+1", CHUNK + 1), 1);
+	EQ(verify("/under", chunk - 1), 1);
+	EQ(verify("/a_piece", chunk), 1);
+	EQ(verify("/piece+1", chunk + 1), 1);
 	EQ(verify_lit("/big", "ab", 2), 1);
 	EQ(exists("/none"), 0);
 	EQ(sim.failed, 0);
@@ -522,9 +535,9 @@ static int t_dirs(void) {
 	EQ(sieffs_stat(&vol, "/A/B/../B", &st), SIEFFS_ERR_NOENT);
 	OK(sieffs_mkdir(&vol, "/A/B/X/c/D\xC3\xA9j\xC3\xA0-vu"));   /* Déjà-vu */
 	EQ(sieffs_mkdir(&vol, "/A/B/X/c/d\xC3\xA9J\xC3\xA0-VU"), SIEFFS_ERR_EXIST);   /* DÉJÀ-VU's case */
-	EQ(exists("/A/B/X/c/d\xC3\x89J\xC3\x80-VU"), 1);            /* found as DÉJÀ-VU */
+	EQ(exists("/A/B/X/c/d\xC3\x89J\xC3\x80-VU"), layout_under_test != SIEFFS_LAYOUT_SGOLD); /* SGOLD folds ASCII only. */
 	OK(sieffs_mkdir(&vol, "/A/B/X/c/\xD0\x9F\xD0\xB0\xD0\xBF\xD0\xBA\xD0\xB0"));  /* Папка */
-	EQ(exists("/A/B/X/c/\xD0\x9F\xD0\x90\xD0\x9F\xD0\x9A\xD0\x90"), 1);          /* ПАПКА */
+	EQ(exists("/A/B/X/c/\xD0\x9F\xD0\x90\xD0\x9F\xD0\x9A\xD0\x90"), layout_under_test != SIEFFS_LAYOUT_SGOLD); /* ПАПКА */
 	EQ(sieffs_mkdir(&vol, "/bad\x01"), SIEFFS_ERR_INVAL);
 	{
 		sieffs_dir_t dd;
@@ -601,10 +614,11 @@ static int t_many(void) {
 			EQ(exists(path), 0);
 	}
 	/* A file larger than a block. */
-	put("/huge", NULL, 700000);
-	EQ(verify("/huge", 700000), 1);
+	uint32_t huge = sim.size < 700000 ? sim.size / 2 : 700000;
+	put("/huge", NULL, huge);
+	EQ(verify("/huge", huge), 1);
 	OK(sieffs_mount(&vol, &sim.flash, &cfg));
-	EQ(verify("/huge", 700000), 1);
+	EQ(verify("/huge", huge), 1);
 	EQ(sim.failed, 0);
 	FIRMWARE_TAKES(&sim, &cfg, 1);
 	sim_free(&sim);
@@ -2704,8 +2718,14 @@ static int t_gap(void) {
 		OK(wr(&f, more, sizeof(more)));
 	}
 	OK(sieffs_mount(&vol, &sim.flash, &cfg));
-	EQ(verify_prefix("/s", want, 5000), 1);
+	/* SGOLD stores no length field. Every complete piece appended
+	 * before the cut is visible, unlike SGOLD2's committed header size. */
+	uint32_t survived = cfg.layout == SIEFFS_LAYOUT_SGOLD ? 8050 / cfg.chunk_size * cfg.chunk_size : 5000;
+	memset(want + 5000, 'B', survived - 5000);
+	EQ(verify_prefix("/s", want, survived), 1);
 	OK(sieffs_open(&vol, "/s", SIEFFS_O_RDWR, piece, &f));
+	if (survived > 5000)
+		OK(sieffs_truncate(&f, 5000));
 	OK(sieffs_truncate(&f, 7000));
 	EQ(sieffs_seek(&f, 5100, SIEFFS_SEEK_SET), 5100);
 	OK(wr(&f, "z", 1));
@@ -4473,7 +4493,28 @@ static const struct { const char *name; test_fn fn; } tests[] = {
 };
 
 
+static int phone_tests(void) {
+	for (unsigned i = 0; i < PHONE_VOLUMES; i++) {
+		int before = failures;
+		phone = &phones[i];
+		layout_under_test = phone->layout;
+		sim_flags = phone->layout == SIEFFS_LAYOUT_ELKA ? SIM_REGION_RULES : 0;
+		test_fn cases[] = {t_empty, t_files, t_dirs, t_many, t_trunc, t_ixfull,
+		                   t_gap, t_handles2, t_rewrite};
+		for (unsigned j = 0; j < sizeof(cases)/sizeof(*cases); j++) {
+			nliterals = 0;
+			cases[j]();
+		}
+		printf("host %s %s %ux%u chunk %u: %s\n", phone->phone, phone->name, phone->count,
+		       phone->block_size, phone->chunk, before == failures ? "passed" : "FAILED");
+	}
+	printf("host %zu volumes, %d checks, %d failures\n", PHONE_VOLUMES, checks, failures);
+	return failures ? 1 : 0;
+}
+
 int main(int argc, char **argv) {
+	if (argc == 2 && !strcmp(argv[1], "phones"))
+		return phone_tests();
 	const char *only = argc > 1 ? argv[1] : NULL;
 	int layouts = getenv("SIEFFS_TEST_ELKA_ONLY") ? 1 << SIEFFS_LAYOUT_ELKA : 3;
 	if (getenv("SIEFFS_TEST_SGOLD2_ONLY")) {

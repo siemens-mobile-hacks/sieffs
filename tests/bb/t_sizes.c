@@ -195,3 +195,39 @@ void t7_sizes(void) {
 		}
 	}
 }
+
+/* The same T7 size pairs on each stock volume. Keep exhaustive fault
+ * snapshots on the small T7 fixture rather than copying 60 MiB per cut. */
+void t7_phone(const env_cfg_t *c, const char *ctx) {
+	static sz_t t;
+	uint32_t s[40];
+	int ns = sizes_for(c->chunk_size, s);
+	tag_fill(t.old, sizeof(t.old), 701, 1, 0);
+	tag_fill(t.neu, sizeof(t.neu), 702, 1, 0);
+	env_init(&t.e, c);
+	int rc = env_format_fresh(&t.e);
+	CHECK(!rc, "%s: T7 format: %s", ctx, bb_err(rc));
+	if (rc)
+		goto out;
+	for (int i = 0; i < ns; i++) {
+		for (int j = 0; j < ns; j++) {
+			int method = (i + j) % 3;
+			rc = env_put(&t.e, "/f", t.old, s[i]);
+			CHECK(!rc && content_is(&t, t.old, s[i]), "%s: T7 create %u: %s", ctx, s[i], bb_err(rc));
+			if (rc)
+				goto out;
+			rc = resize(&t, s[i], s[j], method);
+			CHECK(!rc && content_is(&t, t.want, s[j]), "%s: T7 %u -> %u by %d: %s",
+			      ctx, s[i], s[j], method, bb_err(rc));
+			if (rc)
+				goto out;
+		}
+	}
+	if (c->layout != SIEFFS_LAYOUT_SGOLD)
+		env_check_image(&t.e, ctx, NULL);
+	env_remount_check(&t.e, ctx);
+out:
+	env_rules_ok(&t.e, ctx);
+	env_unmount(&t.e);
+	env_free(&t.e);
+}

@@ -20,6 +20,8 @@ env_cfg_t env_default(sieffs_layout_t layout) {
 void env_init(env_t *e, const env_cfg_t *c) {
 	memset(e, 0, sizeof(*e));
 	e->c = *c;
+	if (!e->c.name)
+		e->c.name = "FFS_0";
 	ff_init(&e->ff, c->block_size, c->nblocks, c->region_rules);
 	e->ram = calloc(1, sizeof(env_ram_t));
 	e->ram_snap[0] = calloc(1, sizeof(env_ram_t));
@@ -44,7 +46,8 @@ int env_mount(env_t *e, int readonly) {
 	memset(r->scratch, 0xA5, sizeof(r->scratch));
 	memset(&r->cfg, 0, sizeof(r->cfg));
 	r->cfg.layout = e->c.layout;
-	r->cfg.name = "FFS_0";
+	r->cfg.name = e->c.name;
+	r->cfg.sgold_write = e->c.layout == SIEFFS_LAYOUT_SGOLD;
 	r->cfg.chunk_size = e->c.chunk_size;
 	r->cfg.index.keys = r->keys;
 	r->cfg.index.vals = r->vals;
@@ -96,7 +99,7 @@ fsck_opts_t env_fsck_opts(const env_t *e) {
 	o.layout = e->c.layout;
 	o.block_size = e->c.block_size;
 	o.nblocks = e->c.nblocks;
-	o.name = "FFS_0";
+	o.name = e->c.name;
 	o.chunk_size = 0;
 	o.id_limit = e->c.id_limit;
 	o.cut = e->fsck_cut;
@@ -107,7 +110,7 @@ fsck_opts_t env_fsck_opts(const env_t *e) {
 }
 
 int env_fw(env_t *e, int *clean, char *why, size_t n) {
-	fw_mount(e->ff.sim.data, e->c.block_size, e->c.nblocks, e->c.layout, "FFS_0", e->c.scan_first, e->c.id_limit, &fw_res);
+	fw_mount(e->ff.sim.data, e->c.block_size, e->c.nblocks, e->c.layout, e->c.name, e->c.scan_first, e->c.id_limit, &fw_res);
 	if (clean)
 		*clean = fw_clean(&fw_res);
 	if (why)

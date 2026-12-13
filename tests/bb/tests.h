@@ -6,6 +6,7 @@
 
 /* Every group: named for BB_ONLY and BB_SKIP (comma separated). */
 void t_smoke(void);
+void t_phones(void);
 void t1_random(void);
 void t2_cuts(void);
 void t3_faults(void);
@@ -14,6 +15,7 @@ void t4_mount_reads(void);
 void t5_idempotence(void);
 void t6_metamorphic(void);
 void t7_sizes(void);
+void t7_phone(const env_cfg_t *c, const char *ctx);
 void t8_block_fill(void);
 void t9_full(void);
 void t10_names(void);
