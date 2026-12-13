@@ -70,3 +70,34 @@ a multipart file, empty files, invalid links and write rejection. Separately,
 the CLI's file paths, byte counts and FNV-1a checksums matched the independent
 reader on all 4,536 files in 30 volumes across ten private copies (S66, S65,
 CX65, CX70, C75, ME75, CX75, M75, SK65 and SK65 RU). No backups are distributed.
+
+## Create a fresh test image
+
+```sh
+make build/sgold-pack img
+build/sgold-pack ./tree new.bin FFS_B 4
+build/sieffsimg new.bin 0 131072 4 SGOLD FFS_B 1024 hash
+make test-sgold-pack
+```
+
+Use an empty source directory to simulate formatting alone. The host-only
+builder formats RAM with 128 KiB blocks and 1024-byte pieces, reserves a
+spare block, adds regular files and directories, and exclusively creates
+a new image. It accepts FFS, FFS_B or FFS_C and 2 through 1024 blocks.
+Use a static source tree with ordinary filenames. Symlinks and duplicate
+ASCII-folded names fail. Non-ASCII names use prefixed UTF-8. The time is
+fixed to 1980-01-01. File permissions and timestamps are not imported.
+
+The builder produces a final logical snapshot for testing readers. It does
+not drive a device, patch a phone backup, issue NOR writes on mounted SGOLD
+volumes, replay a journal or emulate power cuts. Do not flash the result.
+The stock writer's interruption behavior and acceptance of rebuilt volumes
+on phones remain unverified. A separate in-memory test of an FFS_B snapshot
+matched 45 files through the independent node-sie-ffs reader.
+
+On S66, Ghidra shows the order in A1545E94–A1545F80. Record 0 (16 bytes)
+precedes the 80-byte reservation at ID 1, then the root and its directory
+record. A0AA9A70–A0AA9AA8 initializes ID 6, parent 6, data 7 and attributes
+8010 hex. The root name is a backslash. A116963C–A11696A0 hashes stored
+bytes with the existing SieFFS 64-entry table, uppercase ASCII folding
+and a modulus of 64567. A zero remainder maps to one.

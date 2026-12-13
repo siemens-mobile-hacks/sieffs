@@ -32,6 +32,7 @@ wanted.
     make bench-phone-csv  raw results for the FW89 volume sizes
     make bench-arm        ARM926EJ-S object, RAM and stack sizes (arm-none-eabi GCC and binutils)
     make img              build/sieffsimg, the driver on an image of a volume (tools/sieffsimg.c)
+    make build/sgold-pack build a fresh SGOLD test volume from a host directory (doc/sgold.md)
 
 See [the FW89 speed results](tests/stock/speed.md) for timings, flash counts and RAM costs.
 
