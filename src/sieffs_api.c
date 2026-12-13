@@ -171,12 +171,9 @@ int sieffs_mount(sieffs_volume_t *vol, const sieffs_flash_t *flash, const sieffs
 		vol->readonly = 1;
 		if (r || vol->repairs || !vol->nformatted)
 			return mount_failed(vol, r ? r : SIEFFS_ERR_INVAL);
-		if ((r = st_locate(vol, 0, &loc)) || loc.size < 4 ||
-		    (r = st_read_record(vol, &loc, 0, b, 4)))
-			return mount_failed(vol, r ? r : SIEFFS_ERR_INVAL);
-		uint32_t chunk = get32(b) >> 16;
-		if (!power_of_two(chunk) || chunk < 256 || chunk > REC_MAX)
-			return mount_failed(vol, SIEFFS_ERR_INVAL);
+		uint32_t chunk;
+		if ((r = sg_config(vol, &chunk)))
+			return mount_failed(vol, r);
 		if (chunk > cfg->chunk_size)
 			return mount_failed(vol, SIEFFS_ERR_OVERFLOW);
 		vol->chunk_size = chunk;

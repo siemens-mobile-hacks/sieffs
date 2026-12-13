@@ -63,7 +63,10 @@ int main(void) {
 		word(p + 8, 0);
 		word(p + 12, 0xfffffff0);
 	}
-	word(record(0, 16), 0x04000300);
+	uint8_t *config = record(0, 16);
+	uint16_t fields[] = {0x300, 1024, 32, 128, 16, 80, 128, 0x760};
+	for (unsigned i = 0; i < 8; i++)
+		half(config + 2 * i, fields[i]);
 	part(6, END, 10, "/");
 	uint8_t *first = record(7, 128);
 	half(first, 0);
@@ -108,6 +111,9 @@ int main(void) {
 	assert(!sieffs_unmount(&vol) && !sim.ops);
 	sim.flash.program = NULL;
 	sim.flash.erase = NULL;
+	config[14] ^= 1;
+	assert(sieffs_mount(&vol, &sim.flash, &cfg) == SIEFFS_ERR_INVAL);
+	config[14] ^= 1;
 	half(tail + 12, 8);
 	assert(!sieffs_mount(&vol, &sim.flash, &cfg));
 	assert(sieffs_stat(&vol, "Mix", &st) == SIEFFS_ERR_INVAL);

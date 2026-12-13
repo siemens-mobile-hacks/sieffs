@@ -46,6 +46,9 @@ S66. No image bytes are needed to run the synthetic tests.
 * A112D934–A112D950 selects a block address/length pair and counts 16-byte
   entries down from the end. Records use the SGOLD2 packed storage backend.
   Record 0 holds the piece size in its second little-endian halfword.
+  A14A30B4–A14A30EC writes the XOR of the first seven halfwords into the
+  eighth. Mount checks the checksum, version 0300, piece size 1024 or
+  2048 and directory/part geometry before following any file chain.
 * A096D518 opens root 6. A15ED8DC–A15ED8F4 checks for even IDs from 6
   through FFFC. A15ED940 checks length against 91 hex, A15ED9D4–A15ED9E8
   checks the ID and A15EDAF8–A15EDB1C takes the name after 16 bytes.

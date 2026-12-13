@@ -12,6 +12,28 @@ static uint16_t word(const uint8_t *p) {
 	return (uint16_t)(p[0] | (uint32_t)p[1] << 8);
 }
 
+/* The final halfword covers the complete configuration, including the piece size. */
+int sg_config(const sieffs_volume_t *v, uint32_t *chunk) {
+	uint8_t b[16];
+	rec_loc_t loc;
+	int r = st_locate(v, 0, &loc);
+	if (r)
+		return r;
+	if (loc.size != sizeof(b))
+		return SIEFFS_ERR_INVAL;
+	if ((r = st_read_record(v, &loc, 0, b, sizeof(b))))
+		return r;
+	uint16_t checksum = 0;
+	for (unsigned i = 0; i < sizeof(b); i += 2)
+		checksum ^= word(b + i);
+	*chunk = word(b + 2);
+	if (checksum || word(b) != 0x300 || (*chunk != 1024 && *chunk != 2048) ||
+	    word(b + 4) != 32 || word(b + 6) != SG_DIRECTORY || word(b + 8) != 16 ||
+	    word(b + 10) != 80 || word(b + 12) != 128)
+		return SIEFFS_ERR_INVAL;
+	return SIEFFS_OK;
+}
+
 static int decode_name(sieffs_name_t *name, const uint8_t *bytes, uint32_t len) {
 	static const uint16_t cp1252[] = {
 		0x20ac, 0x81, 0x201a, 0x192, 0x201e, 0x2026, 0x2020, 0x2021,
