@@ -168,6 +168,7 @@ static inline const uint32_t *mount_slots(const sieffs_volume_t *vol) {
 }
 
 void st_unmark_all(sieffs_volume_t *vol);
+int obj_replay_rename(sieffs_volume_t *vol, uint32_t id);
 int obj_check(sieffs_volume_t *vol, int fix);
 
 /* sieffs_name.c */

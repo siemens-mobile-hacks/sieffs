@@ -148,10 +148,18 @@ the stock firmware and node-sie-ffs read a volume the driver wrote.
   rename's header, still go in on a volume its data has filled.
 - **Time.** The driver stamps what it writes with the time the caller last gave
   (`sieffs_set_clock`); it has no clock. The FAT time word is the firmware's.
-- **No operation journal** (J1). The firmware journals every operation that writes more than
-  one record and rolls it back or completes it at its next boot. The driver writes none and
-  leaves records 1, 2 and 4 alone, so a journal the firmware left is replayed at the firmware's
-  next boot as if the driver had not mounted the volume in between. A cut of power in one of the
+- **Stock operation journal** (J1). The driver checks the first nonzero state in
+  record 1 before repairing the FIT or the tree. A writable ELKA mount can
+  finish an interrupted file rename (op 4). It verifies the index and tree,
+  the surviving header and file chain, the current parent and the absence of
+  competing names. It restores a missing entry by replacing one directory
+  record, verifies the replacement and only then completes the journal slot.
+  A retry with the entry already present skips insertion. At slot 19 the
+  journal is replaced with an erased record. The driver leaves unresolved
+  cases read-only, including explicit format. These include interrupted
+  unlinks, other operations, conflicting names, no available slot, a pending
+  writer, record 2, an incomplete file or additional FIT repairs. The driver
+  creates no journal entries for its own writes. A cut of power in one of the
   driver's own operations leaves what its order of writes leaves: never a volume the firmware
   refuses (the stock cut suite, `tests/stock`), but entries the phone lists and cannot open (a
   delete cut between its hash and its id, a rename cut before its new entry), records no entry
@@ -161,9 +169,10 @@ the stock firmware and node-sie-ffs read a volume the driver wrote.
   (`obj_check`). It walks the tree from the root: an entry whose hash a cut cleared without its
   id is cleared, the file deleted; a file renamed without its new entry gets it, and its old one
   is cleared; an entry of a header that is not there, or one a cut left with half its id, is
-  cleared; a link of a chain a cut left half programmed is set to the part it was going to, or
-  the chain ends there; a file whose chain runs past its size is cut where the size ends; and
-  every record nothing leads to is deleted. A file the firmware's record 4 lists as open for
+  cleared. A torn chain link can be completed when one matching successor points
+  back to it. Unexplained short chains, multiple disconnected headers or inconsistent
+  reads make the volume read-only. With a consistent tree the driver can reclaim
+  unreachable records and trim a chain beyond its file size. A file the firmware's record 4 lists as open for
   writing is not cut: the firmware writes its header only every few pieces while it writes it,
   and its next boot gives it the size its data records add up to (op 1 of the journal), so the
   mount does the same and both keep the same data. Record 4 is not written: the firmware empties
@@ -171,15 +180,14 @@ the stock firmware and node-sie-ffs read a volume the driver wrote.
   holds three chains of a deleted file's pieces, 2.6 MiB, which the driver's mount frees. Nothing
   is deleted when an entry leads to a record the driver does not read as a header, or when a
   directory's entries or a file's chain on the way do not read to their end, and nothing
-  is touched while the firmware's journal has an operation in progress, which the firmware's
-  next boot completes. On the stock dumps' volumes it finds nothing; it writes nothing when it
-  finds nothing, and costs a mount a walk of the tree (2.5 ms on a PC for the S75's `FFS_0`,
-  18,000 records). A volume has at most 1024 blocks. The top bit of each index value
+  is reclaimed while a stock journal operation remains pending. A volume has at most 1024 blocks. The top bit of each index value
   marks a visited record. During the read-only walk, the first 4 KiB of scratch holds
   one pending bit per even record ID so deep directories need no recursive calls or
   repeated sweeps of the whole index.
 - **A rename the power failed in.** The firmware clears the source entry, writes the header, then
-  the destination entry (D1); its journal finishes the rename after a cut, or deletes the file.
+  the destination entry (D1). In a same-directory rename with neither entry present,
+  EL71 v45 uses the surviving header to put the old or new name back in the parent
+  when a slot is available (stock-journal.md, op 4).
   The driver, with no journal, writes the header, then the new entry, then clears the old one.
   A cut between the first two leaves the file with its new name
   and only its old entry, whose hash is the old name's. Until a mount mends it, the driver finds

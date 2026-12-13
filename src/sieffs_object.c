@@ -1967,12 +1967,116 @@ static int mark_reached(sieffs_volume_t *vol, int *unsure, sieffs_hdr_t *hdr) {
 	return n;
 }
 
+/* J1 op 4. The header survives the gap between clearing the source and
+ * installing the destination. Require every piece and back-link. */
+static int rename_chain(sieffs_volume_t *vol, const sieffs_hdr_t *file, int linked) {
+	uint32_t id = file->id, next = file->next, left = file->size;
+	rec_loc_t loc;
+	for (;;) {
+		if (!linked && !st_mark(vol, id))
+			return 0;
+		uint32_t size = left > vol->chunk_size ? vol->chunk_size : left;
+		int r = st_locate(vol, id + 1, &loc);
+		if (!size && r == SIEFFS_ERR_NOENT)
+			return next == ID_NONE;
+		if (r || loc.size != size || (!linked && !st_mark(vol, id + 1)))
+			return 0;
+		left -= size;
+		if (!left)
+			return next == ID_NONE;
+		part_t p;
+		if (next < FIRST_ID || next > ID_MAX || (next & 1) || part_read(vol, next, &p) || p.prev != id)
+			return 0;
+		id = next;
+		next = p.next;
+	}
+}
+
+/* No unrelated tree repairs while the stock journal owns the rename. */
+static int rename_tree(sieffs_volume_t *vol, const sieffs_hdr_t *file, int *linked) {
+	sieffs_hdr_t hdr;
+	int unsure = 0;
+	int ok = !mark_reached(vol, &unsure, &hdr) && !unsure && st_marked(vol, file->parent);
+	*linked = st_marked(vol, file->id);
+	if (ok)
+		ok = rename_chain(vol, file, *linked);
+	for (uint32_t i = 0; ok && i < vol->nslots; i++) {
+		uint32_t id = index_id(vol->keys[i]);
+		if (id != ID_NONE && id >= FIRST_ID && !(vol->vals[i] & REACHED))
+			ok = 0;
+	}
+	st_unmark_all(vol);
+	return ok && !vol->read_errors && !vol->readonly;
+}
+
+/* Do not resurrect a path component the UTF-8 API cannot name uniquely. */
+static int rename_name(const sieffs_name_t *name) {
+	if (!obj_valid_name(name) || (name->units[0] == '.' &&
+	    (name->len == 1 || (name->len == 2 && name->units[1] == '.'))))
+		return 0;
+	for (unsigned i = 0; i < name->len; i++) {
+		uint16_t c = name->units[i];
+		if (c < 0xD800 || c >= 0xE000)
+			continue;
+		if (c >= 0xDC00 || ++i == name->len || (name->units[i] & 0xFC00) != 0xDC00)
+			return 0;
+	}
+	return 1;
+}
+
+/* Restore at most one entry in an existing directory record. A cut after
+ * publishing its replacement can leave the entry already linked. */
+int obj_replay_rename(sieffs_volume_t *vol, uint32_t id) {
+	sieffs_hdr_t file, hdr;
+	dir_it_t it;
+	uint32_t d, s, dest = ID_NONE, slot = 0;
+	int linked, found = 0;
+	if (id < FIRST_ID || id > ID_MAX || (id & 1) || obj_hdr_read(vol, id, &file) ||
+	    is_dir(&file) || !rename_name(&file.name) || file.parent < ROOT_ID || (file.parent & 1))
+		return 0;
+	if (!rename_tree(vol, &file, &linked) || obj_hdr_read(vol, file.parent, &hdr) ||
+	    !is_dir(&hdr) || dir_start(vol, &hdr, &it))
+		return 0;
+	uint32_t hash = 0xFFFF0000u | nm_hash(file.name.units, file.name.len);
+	while (dir_next(&it, &d, &s)) {
+		uint8_t *e = it.rec + s * ENTRY_SIZE;
+		uint32_t child = get32(e), word = get32(e + 4);
+		if ((child == ID_NONE && word == ID_NONE) || (!child && word == 0xFFFF0000u)) {
+			if (dest == ID_NONE) {
+				dest = d;
+				slot = s;
+			}
+		} else if (child == id) {
+			if (found || word != hash)
+				return 0;
+			found = 1;
+		} else if (obj_hdr_read(vol, child, &hdr) ||
+		           nm_equal(hdr.name.units, hdr.name.len, file.name.units, file.name.len)) {
+			return 0;
+		}
+	}
+	if (it.err || found != linked || vol->read_errors)
+		return 0;
+	if (found)
+		return 1;
+	if (dest == ID_NONE || dir_load(&it, dest))
+		return 0;
+	put32(it.rec + slot * ENTRY_SIZE, id);
+	put32(it.rec + slot * ENTRY_SIZE + 4, hash);
+	if (st_write_record(vol, dest, it.rec, DIR_RECORD))
+		return 0;
+	rec_loc_t loc;
+	return !st_locate(vol, dest, &loc) && loc.size == DIR_RECORD &&
+	       !st_read_record(vol, &loc, 0, vol->scratch, DIR_RECORD) &&
+	       !memcmp(it.rec, vol->scratch, DIR_RECORD);
+}
+
 /*
  * What a cut of power left of an operation of more records than one: entries (check_entries),
  * then records nothing leads to from the root, which no one could reach again or reclaim: a file
  * whose create, delete or truncation stopped. Counts them, and mends them with FIX. The firmware
- * finds these from its journal (J1), which the driver does not write; while the journal has an
- * operation in progress the volume is left to the firmware's next boot. Marks live in the index,
+ * finds these from its journal (J1). Mount resolves a supported stock rename first and
+ * skips this check for unresolved journal operations. Marks live in the index,
  * which nothing moves until they are cleared.
  */
 int obj_check(sieffs_volume_t *vol, int fix) {

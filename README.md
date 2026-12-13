@@ -20,11 +20,16 @@ wanted.
   rewrite with `O_TRUNC` can leave the old file, an empty file or committed new data.
   On mount, the driver selects the same records as the stock firmware. It uses the tree
   to repair interrupted renames, half-cleared entries and unreachable records
-  (`doc/differences.md`). A clean mount or a mount with `cfg.readonly` writes nothing.
+  when the evidence is consistent (`doc/differences.md`). A supported ELKA file rename
+  is recovered before ordinary writes resume. An unresolved stock operation
+  makes the volume read-only to preserve the state needed for stock replay.
+  Check `vol.readonly` even when mount succeeds. A clean mount or a mount with
+  `cfg.readonly` writes nothing.
 
 ## Build
 
     make                  lib/libsieffs.a
+    make test-journal     stock operation recovery checks on simulated NOR
     make test             the host tests (tests/, with the NOR simulator tests/nor_sim.c), ASan/UBSan
     make bench            readable tables of CPU time, flash traffic and erases for each layout
     make bench-csv        raw benchmark results, with CPU ns per run and total flash counters

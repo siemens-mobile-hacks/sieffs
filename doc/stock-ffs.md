@@ -258,7 +258,9 @@ or directory, a **part** (the 12-byte record that chains a file's or a directory
 
 - **D1. Rename**, journalled as op 4 (J1): clears the entry in the source directory, writes the
   header as a new record with the new parent and name, then writes the entry in the destination.
-  A rename onto a name that is taken is refused. *(`FFS_HandleRenameRequest` `a0569d5c`,
+  When neither entry exists during a same-directory rename, EL71 v45 restores
+  the name in the surviving header on the next boot (J1). This requires an intact
+  header and room in the parent. A rename onto a name that is taken is refused. *(`FFS_HandleRenameRequest` `a0569d5c`,
   `FFS_ContinueRename` `a0569bf4`: state `0x52` clears the source entry and writes the header,
   `0x46` writes the destination entry. node-sie-ffs `move()` has another order, and is wrong.)*
 - **D2.** A path is at most 127 UTF-16 units long, `\` and `/` separate names, `X:` chooses a
@@ -290,14 +292,16 @@ or directory, a **part** (the 12-byte record that chains a file's or a directory
   writing (an id written in place at open, zeroed at close). At boot the first entry whose state
   is not 0 is J: at `3333` the operation is rolled back or completed from what is on the flash
   (a create without its entry deletes the header; an unlink whose entry is cleared is finished;
-  a rename whose source entry is cleared and whose new entry is missing deletes the file); then,
+  an interrupted rename as in D1 restores the entry from the current header). Then,
   at every boot, the files of record 4 get the size their data records add up to, record 4 is
   written anew as `FF`, and entry J is ended. Every in-place program here may only clear bits: a
   begin over an entry still at `3333` stops the phone. *(Decompilation: `a0567cb8` begin,
   `a0567d64` end, `a0567848` the boot's scan, `a05693a4` the replay, `a05683fc` the sizes. Stock
   dumps hold record 1 with entries of ops 3, 5, 6, 7, 10 and 11 ended, and ids in record 4.)*
-  Every op step by step, and its replay: `stock-journal.md`. The driver writes no journal and
-  leaves records 1, 2 and 4 alone (`differences.md`).
+  See `stock-journal.md` for each operation and its replay. The driver does
+  not journal its own operations. It can end an existing ELKA op 4 in record 1
+  after verifying the recovered file entry. Other pending operations
+  stay read-only for stock recovery (`differences.md`).
 
 ## Formatting
 

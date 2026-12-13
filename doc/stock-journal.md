@@ -247,13 +247,30 @@ Pre: free-slot handling in the destination.
 3. 0x46: dir entry write (object, hash) at destination; end (0x53).
 Replay (case 4): read header full (missing → op 1); search its (current) parent:
 - 1/2 → rewrite the entry (0x10, tag 0x49) → op 1;
-- 3 → refresh parent chain, free slot must exist (else fatal 6), then FUN_a05687f8:
-  **remove the whole object** (remove-ic mode 1, below) → op 1;
+- 3 → refresh the parent chain. With a free slot, FUN_a05686f8 calls FUN_a05686a0
+  at a0568788 to insert the object id and the hash of the name in its current header,
+  then proceeds to op 1.
 - 4 → return 0.
-Cut points (deduced): before the clear completes → entry found (or half-cleared: id still
-there → 2 → restored) → rollback; after the clear, before or after the header rewrite but
-before the destination entry → 3 → **the file is deleted**; after the destination id →
-1/2 → kept.
+
+The result-3 branch shares the refresh handler with other operations. Op 4 loads
+its continuation from a0568984 into R1 at a05694f8, then branches at a0569508
+to a0569804. FUN_a05689ac saves this continuation at context offset 0x3a8
+(a05689e8), reloads it at a0568b78 and dispatches it at a0568c40. The deletion
+continuation FUN_a05687f8 at a05689a4 belongs to the op 7/10 path at a05697b8.
+
+**Stock replay checks.** On disposable EL71 v45 images in pmb887x-emu, a pending
+op 4 (state 3333) with the source entry cleared and no destination entry restored
+`old.txt` before the header rewrite and `new.txt` after it. Both kept the original
+object id and all 27 bytes. Slot 19 also recovered the new name and the next
+operation used slot 0. The op 10 control removed both the header and its data.
+These checks used a same-directory rename, an intact header and a parent with
+room. They do not establish the outcomes for a torn header, a full parent,
+cross-directory moves or other firmware versions.
+
+On SieFFS 249de53, moving a second file to the name still claimed by the
+header succeeded during this gap. After stock replay, enumeration returned
+two entries with that name, 27 and 12 bytes. Lookup read only the 12-byte file.
+The original was still present. See `tests/test_journal.c` for the mount checks.
 
 ### Op 5 — create (FUN_a05660ec open with O_CREAT, FUN_a0565eac)
 Pre: free-slot handling in the parent.

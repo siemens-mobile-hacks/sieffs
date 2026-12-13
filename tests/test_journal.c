@@ -1,0 +1,269 @@
+/* SPDX-License-Identifier: MIT */
+/* An interrupted stock operation owns its object even between directory entries.
+ * The stock EL71 v45 outcomes are recorded in doc/stock-journal.md, op 4. */
+#include <assert.h>
+#include <stdio.h>
+#include <string.h>
+#include "nor_sim.h"
+#include "sieffs_internal.h"
+
+static nor_sim_t nor;
+static sieffs_volume_t vol;
+static uint32_t keys[4096], vals[4096];
+static sieffs_block_t blocks[8];
+static uint8_t scratch[SCRATCH_SIZE], piece[2048];
+static sieffs_config_t cfg = {
+	.name = "FFS_0", .chunk_size = sizeof(piece), .id_limit = 0xc400,
+	.index = { keys, vals, 4096 }, .blocks = blocks,
+	.scratch = scratch, .scratch_size = sizeof(scratch)
+};
+static const char *const names[] = {"/d/old.txt", "/d/new.txt"};
+static const char incoming[] = "/d/incoming.txt";
+static const char original[] = "original file after reboot!";
+static const char second[] = "second file\n";
+
+static void mount_volume(void) {
+	memset(&vol, 0, sizeof(vol));
+	assert(!sieffs_mount(&vol, &nor.flash, &cfg));
+}
+
+static void put(const char *path, const char *bytes) {
+	sieffs_file_t f;
+	assert(!sieffs_open(&vol, path, SIEFFS_O_WRONLY | SIEFFS_O_CREAT | SIEFFS_O_EXCL, piece, &f));
+	assert(sieffs_write(&f, bytes, strlen(bytes)) == (int)strlen(bytes));
+	assert(!sieffs_close(&f));
+}
+
+static void verify_file(const char *path, const char *bytes) {
+	sieffs_file_t f;
+	char data[64];
+	assert(!sieffs_open(&vol, path, SIEFFS_O_RDONLY, NULL, &f));
+	assert(sieffs_read(&f, data, sizeof(data)) == (int)strlen(bytes));
+	assert(!memcmp(data, bytes, strlen(bytes)));
+	assert(!sieffs_close(&f));
+}
+
+static void get_record(uint32_t id, void *out, size_t n) {
+	rec_loc_t loc;
+	assert(!st_locate(&vol, id, &loc) && loc.size == n);
+	assert(!st_read_record(&vol, &loc, 0, out, n));
+}
+
+static void setup(sieffs_layout_t layout) {
+	cfg.layout = layout;
+	cfg.readonly = 0;
+	sim_init(&nor, 0x40000, 8, SIM_STRICT | (layout == SIEFFS_LAYOUT_ELKA ? SIM_REGION_RULES : 0));
+	mount_volume();
+	assert(!sieffs_format(&vol));
+	assert(!sieffs_mkdir(&vol, "/d"));
+	put(names[0], original);
+	put(incoming, second);
+}
+
+/* Seed only the stock writes through the selected cut. An erased entry
+ * after completed slots is the idle control. */
+static uint32_t stage(unsigned slot, unsigned op, int after) {
+	path_t p;
+	sieffs_hdr_t h;
+	uint32_t dir, index;
+	uint8_t journal[160];
+	assert(!resolve(&vol, names[0], &p));
+	assert(!lookup(&vol, &p, &h, &dir, &index, NULL));
+	memset(journal, 0xff, sizeof(journal));
+	for (unsigned i = 0; i < slot; i++) {
+		journal[8 * i] = journal[8 * i + 1] = 0;
+		journal[8 * i + 2] = 1;
+		journal[8 * i + 3] = 0;
+	}
+	if (op) {
+		uint8_t *entry = journal + slot * 8;
+		entry[0] = entry[1] = 0x33;
+		entry[2] = op;
+		entry[3] = 0;
+		for (unsigned i = 0; i < 4; i++)
+			entry[4 + i] = h.id >> (8 * i);
+	}
+	assert(!st_write_record(&vol, 1, journal, sizeof(journal)));
+	if (op)
+		assert(!remove_entry(&vol, dir, index));
+	if (after) {
+		assert(!resolve(&vol, names[1], &p));
+		h.name = p.name;
+		assert(!obj_hdr_write(&vol, &h));
+	}
+	return h.id;
+}
+
+static void protected_mount(int after) {
+	long before = nor.ops;
+	mount_volume();
+	assert(vol.readonly);
+	assert(sieffs_rename(&vol, incoming, names[after]) == SIEFFS_ERR_ROFS);
+	assert(sieffs_unlink(&vol, incoming) == SIEFFS_ERR_ROFS);
+	assert(sieffs_mkdir(&vol, "/other") == SIEFFS_ERR_ROFS);
+	assert(sieffs_format(&vol) == SIEFFS_ERR_ROFS);
+	verify_file(incoming, second);
+	assert(!sieffs_unmount(&vol));
+	assert(nor.ops == before && !nor.failed);
+}
+
+static void verify_replay(uint32_t id, int after, unsigned slot) {
+	sieffs_hdr_t h;
+	sieffs_stat_t st;
+	sieffs_dir_t dir;
+	sieffs_dirent_t e;
+	uint8_t journal[160];
+	int matches = 0, count = 0, r;
+	path_t p;
+	assert(!vol.readonly);
+	assert(!resolve(&vol, names[after], &p));
+	assert(!lookup(&vol, &p, &h, NULL, NULL, NULL) && h.id == id);
+	assert(sieffs_stat(&vol, names[!after], &st) == SIEFFS_ERR_NOENT);
+	verify_file(names[after], original);
+	assert(sieffs_rename(&vol, incoming, names[after]) == SIEFFS_ERR_EXIST);
+	verify_file(incoming, second);
+	assert(!sieffs_opendir(&vol, "/d", &dir));
+	while ((r = sieffs_readdir(&dir, &e)) > 0) {
+		matches += !strcmp(e.name, names[after] + 3);
+		count++;
+	}
+	assert(r == 0 && count == 2 && matches == 1);
+	assert(!sieffs_closedir(&dir));
+	get_record(1, journal, sizeof(journal));
+	if (slot == 19) {
+		for (size_t i = 0; i < sizeof(journal); i++)
+			assert(journal[i] == 0xff);
+	} else {
+		assert(!journal[slot * 8] && !journal[slot * 8 + 1]);
+	}
+}
+
+/* Count the writes of a clean replay, then lose power at every boundary. */
+static long replay(unsigned slot, int after, long cut) {
+	setup(SIEFFS_LAYOUT_ELKA);
+	uint32_t id = stage(slot, 4, after);
+	assert(!sieffs_unmount(&vol));
+	cfg.readonly = 1;
+	protected_mount(after);
+	cfg.readonly = 0;
+	long before = nor.ops;
+	if (cut >= 0) {
+		sim_cut(&nor, before + cut);
+		memset(&vol, 0, sizeof(vol));
+		(void)sieffs_mount(&vol, &nor.flash, &cfg);
+		sim_cut(&nor, -1);
+	}
+	mount_volume();
+	if (cut >= 0 && vol.readonly) {
+		uint8_t journal[160], data[sizeof(original) - 1];
+		get_record(1, journal, sizeof(journal));
+		assert(journal[slot * 8] == 0x33 && journal[slot * 8 + 1] == 0x33);
+		sieffs_hdr_t h;
+		assert(!obj_hdr_read(&vol, id, &h) && h.id == id && h.size == sizeof(data));
+		verify_file(incoming, second);
+		get_record(id + 1, data, sizeof(data));
+		assert(!memcmp(data, original, sizeof(data)));
+		assert(sieffs_rename(&vol, incoming, names[after]) == SIEFFS_ERR_ROFS);
+	} else {
+		verify_replay(id, after, slot);
+		assert(!sieffs_unmount(&vol));
+		long done = nor.ops;
+		mount_volume();
+		verify_replay(id, after, slot);
+		assert(nor.ops == done);
+	}
+	assert(!sieffs_unmount(&vol) && !nor.failed);
+	long writes = nor.ops - before;
+	sim_free(&nor);
+	return writes;
+}
+
+int main(void) {
+	setup(SIEFFS_LAYOUT_ELKA);
+	stage(2, 0, 0);
+	assert(!sieffs_unmount(&vol));
+	mount_volume();
+	assert(!vol.readonly);
+	assert(!sieffs_rename(&vol, names[0], names[1]));
+	assert(!sieffs_unmount(&vol));
+	sim_free(&nor);
+
+	unsigned slots[] = {0, 2, 19};
+	for (unsigned s = 0; s < 3; s++) {
+		for (int after = 0; after <= 1; after++) {
+			long writes = replay(slots[s], after, -1);
+			assert(writes > 0);
+			for (long cut = 0; cut < writes; cut++)
+				replay(slots[s], after, cut);
+		}
+	}
+	/* A valid entry published just before the interruption must not be added twice. */
+	setup(SIEFFS_LAYOUT_ELKA);
+	uint32_t existing = stage(2, 4, 1);
+	sieffs_hdr_t file, parent;
+	assert(!obj_hdr_read(&vol, existing, &file));
+	assert(!obj_hdr_read(&vol, file.parent, &parent));
+	assert(!dir_add(&vol, &parent, existing, &file.name));
+	assert(!sieffs_unmount(&vol));
+	mount_volume();
+	verify_replay(existing, 1, 2);
+	assert(!sieffs_unmount(&vol) && !nor.failed);
+	sim_free(&nor);
+
+	enum { PLAIN, CONFLICT, RECORD2, OPEN_WRITER, MISSING_DATA, BAD_JOURNAL, GAP, DOT, DOTDOT, SLASH, SURROGATE };
+	static const struct {
+		unsigned op, reason;
+		sieffs_layout_t layout;
+	} defer[] = {
+		{7, PLAIN, SIEFFS_LAYOUT_ELKA}, {10, PLAIN, SIEFFS_LAYOUT_ELKA},
+		{99, PLAIN, SIEFFS_LAYOUT_ELKA}, {4, PLAIN, SIEFFS_LAYOUT_SGOLD2},
+		{4, CONFLICT, SIEFFS_LAYOUT_ELKA}, {4, RECORD2, SIEFFS_LAYOUT_ELKA},
+		{4, OPEN_WRITER, SIEFFS_LAYOUT_ELKA}, {4, MISSING_DATA, SIEFFS_LAYOUT_ELKA},
+		{4, BAD_JOURNAL, SIEFFS_LAYOUT_ELKA}, {4, GAP, SIEFFS_LAYOUT_ELKA},
+		{4, DOT, SIEFFS_LAYOUT_ELKA}, {4, DOTDOT, SIEFFS_LAYOUT_ELKA},
+		{4, SLASH, SIEFFS_LAYOUT_ELKA}, {4, SURROGATE, SIEFFS_LAYOUT_ELKA}
+	};
+	for (unsigned i = 0; i < sizeof(defer) / sizeof(defer[0]); i++) {
+		unsigned reason = defer[i].reason;
+		int after = defer[i].op == 4;
+		setup(defer[i].layout);
+		if (reason == CONFLICT)
+			put(names[1], "conflict");
+		uint32_t id = stage(2, defer[i].op, after);
+		if (reason == RECORD2)
+			assert(!st_write_record(&vol, 2, "data", 4));
+		if (reason == OPEN_WRITER) {
+			uint8_t list[100];
+			memset(list, 0xff, sizeof(list));
+			for (unsigned b = 0; b < 4; b++)
+				list[b] = id >> (8 * b);
+			assert(!st_write_record(&vol, 4, list, sizeof(list)));
+		}
+		if (reason == MISSING_DATA) {
+			rec_loc_t loc;
+			assert(!st_locate(&vol, id + 1, &loc));
+			assert(!st_delete_record(&vol, &loc));
+		}
+		if (reason >= DOT) {
+			assert(!obj_hdr_read(&vol, id, &file));
+			file.name.len = reason == DOTDOT ? 2 : 1;
+			file.name.units[0] = reason == SLASH ? '/' : reason == SURROGATE ? 0xD800 : '.';
+			file.name.units[1] = '.';
+			assert(!obj_hdr_write(&vol, &file));
+		}
+		if (reason == BAD_JOURNAL || reason == GAP) {
+			uint8_t journal[160];
+			get_record(1, journal, sizeof(journal));
+			if (reason == GAP)
+				memset(journal + 8, 0xFF, 8);
+			else
+				journal[3 * 8] = 0;  /* activity after the pending slot */
+			assert(!st_write_record(&vol, 1, journal, sizeof(journal)));
+		}
+		assert(!sieffs_unmount(&vol));
+		protected_mount(after);
+		sim_free(&nor);
+	}
+	puts("Stock journal tests passed");
+	return 0;
+}

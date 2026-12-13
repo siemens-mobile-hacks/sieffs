@@ -109,7 +109,7 @@ static int holds_objects(const sieffs_volume_t *vol) {
 /* Stock J1 scans to the first nonzero state. Only an erased next slot is
  * idle. A torn begin, malformed record, or unknown operation belongs to
  * stock. A volume formatted only as far as the block headers has no journal. */
-static int journal_pending(sieffs_volume_t *vol) {
+static int journal_pending(sieffs_volume_t *vol, uint32_t *rename, unsigned *offset) {
 	rec_loc_t loc;
 	uint8_t buf[160];
 	int r = st_locate(vol, 1, &loc);
@@ -121,12 +121,45 @@ static int journal_pending(sieffs_volume_t *vol) {
 		uint32_t word = get32(buf + i);
 		if (!(word & 0xFFFF))
 			continue;
-		for (; i < sizeof(buf); i++)
-			if (buf[i] != 0xFF)
+		for (unsigned j = i + 8; j < sizeof(buf); j++)
+			if (buf[j] != 0xFF)
 				return 1;
-		return 0;
+		if (word == 0x00043333u && rename) {
+			*rename = get32(buf + i + 4);
+			*offset = i;
+		}
+		return word != ID_NONE || get32(buf + i + 4) != ID_NONE;
 	}
 	return 1; /* stock rewrites the journal instead of clearing slot 19 */
+}
+
+/* Only op 4 on ELKA is confirmed. Record 2 would describe another
+ * operation, and any writer in record 4 needs stock's size replay. */
+static int replay_rename(sieffs_volume_t *vol, uint32_t id, unsigned offset) {
+	rec_loc_t loc;
+	uint8_t b[160];
+	uint32_t check_id = 0;
+	unsigned check_offset = 0;
+	if (st_index_get(vol, 2, &loc) || st_locate(vol, 4, &loc) || loc.size != 100 ||
+	    st_read_record(vol, &loc, 0, b, 100))
+		return 0;
+	for (unsigned i = 0; i < 100; i += 4)
+		if (get32(b + i) && get32(b + i) != ID_NONE)
+			return 0;
+	if (st_locate(vol, CONFIG_ID, &loc) || loc.size < 8 || st_read_record(vol, &loc, 0, b, 8) ||
+	    get32(b + 4) != vol->chunk_size || !journal_pending(vol, &check_id, &check_offset) ||
+	    check_id != id || check_offset != offset || !obj_replay_rename(vol, id))
+		return 0;
+	/* Publish and verify the entry before ending the journal. Re-locate
+	 * record 1 since allocation can move it. Slot 19 wraps by replacement. */
+	if (offset == 19 * 8) {
+		for (unsigned i = 0; i < sizeof(b); i++)
+			b[i] = 0xFF;
+		if (st_write_record(vol, 1, b, sizeof(b)))
+			return 0;
+	} else if (st_locate(vol, 1, &loc) || st_patch_record(vol, &loc, offset, (const uint8_t[]){0, 0}, 2))
+		return 0;
+	return !journal_pending(vol, NULL, NULL);
 }
 
 /* A false end of chain makes a whole file tail appear unreachable. Only repeat
@@ -142,7 +175,7 @@ static int check_objects(sieffs_volume_t *vol) {
 		int r = st_scan(vol, 0);
 		if (r || vol->repairs || vol->nrecords != records || vol->nformatted != formatted ||
 		    st_locate(vol, CONFIG_ID, &loc) || st_read_record(vol, &loc, 0, config, sizeof(config)) ||
-		    get32(config + 4) != vol->chunk_size || journal_pending(vol) ||
+		    get32(config + 4) != vol->chunk_size || journal_pending(vol, NULL, NULL) ||
 		    obj_check(vol, 0) != n || vol->readonly || vol->read_errors) {
 			vol->readonly = 1;
 			/* A failed scan may have discarded the index. Recover it read only.
@@ -164,7 +197,8 @@ int sieffs_mount(sieffs_volume_t *vol, const sieffs_flash_t *flash, const sieffs
 	sieffs_hdr_t root;
 	uint8_t b[8];
 	rec_loc_t loc;
-	uint32_t gen;
+	uint32_t gen, rename = 0;
+	unsigned offset = 0;
 	int r, damaged = 0, scan_damaged, refused = 0, pending = 0;
 
 	if (!vol)
@@ -211,9 +245,9 @@ int sieffs_mount(sieffs_volume_t *vol, const sieffs_flash_t *flash, const sieffs
 	r = st_scan(vol, 0);
 	/* Before even FIT repairs. A pending stock operation can own an
 	 * unlisted file, so ordinary writes could reuse its name or id. */
-	if (!r && vol->nformatted && vol->layout != SIEFFS_LAYOUT_SGOLD) {
+	if ((!r || r == SIEFFS_ERR_ROFS) && vol->nformatted && vol->layout != SIEFFS_LAYOUT_SGOLD) {
 		vol->verify_reads = 1;
-		pending = journal_pending(vol);
+		pending = journal_pending(vol, &rename, &offset);
 		vol->verify_reads = 0;
 		if (pending)
 			vol->cfg.readonly = 1; /* also guard explicit format */
@@ -228,7 +262,7 @@ int sieffs_mount(sieffs_volume_t *vol, const sieffs_flash_t *flash, const sieffs
 		/* The fix scan can read past an interrupted FIT entry. */
 		if (!r && vol->nformatted) {
 			vol->verify_reads = 1;
-			pending = journal_pending(vol);
+			pending = journal_pending(vol, NULL, NULL);
 			vol->verify_reads = 0;
 			if (pending)
 				vol->cfg.readonly = 1;
@@ -284,7 +318,7 @@ int sieffs_mount(sieffs_volume_t *vol, const sieffs_flash_t *flash, const sieffs
 	r = obj_hdr_read(vol, ROOT_ID, &root);
 	if (r || !is_dir(&root)) {
 		vol->readonly = 1;
-		if (!scan_damaged && !vol->read_errors && !holds_objects(vol))
+		if (!scan_damaged && !pending && !vol->read_errors && !holds_objects(vol))
 			vol->nformatted = 0;
 		return SIEFFS_OK;
 	}
@@ -292,6 +326,26 @@ int sieffs_mount(sieffs_volume_t *vol, const sieffs_flash_t *flash, const sieffs
 	/* A read that failed may have hidden what a repair needs: nothing more is written. */
 	if (vol->read_errors)
 		vol->readonly = 1;
+	/* Resume only on a clean, independently confirmed index. On any
+	 * failure leave the stock operation in charge, with no object repair. */
+	if (pending && rename && !cfg->readonly && !damaged && !refused && !vol->read_errors &&
+	    vol->layout == SIEFFS_LAYOUT_ELKA && !vol->repairs && vol->resume == 0xFFFF) {
+		uint32_t records = vol->nrecords, formatted = vol->nformatted;
+		vol->verify_reads = 1;
+		vol->readonly = 0;
+		r = st_scan(vol, 0);
+		if (!r && !vol->repairs && vol->resume == 0xFFFF && vol->nrecords == records &&
+		    vol->nformatted == formatted && replay_rename(vol, rename, offset)) {
+			pending = 0;
+			vol->cfg.readonly = 0;
+		} else {
+			vol->readonly = 1;
+			vol->verify_reads = 0;
+			if (st_scan(vol, 0) || !vol->nformatted)
+				return mount_failed(vol, SIEFFS_ERR_IO);
+		}
+		vol->verify_reads = 0;
+	}
 	/* A repair the flash or the space refuses is left for later and the volume mounts: failing
 	 * the mount would fail every boot, with nothing to delete to make room. A block that does not
 	 * format stays out of the volume (its erase failed: it leaves no block being reclaimed);

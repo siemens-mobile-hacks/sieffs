@@ -325,6 +325,9 @@ void sieffs_set_clock(sieffs_volume_t *vol, uint32_t fat_time);
  * or a file chain ending before its declared length leaves the volume read only,
  * as do multiple disconnected file headers. Stable corruption which resembles a
  * single interrupted operation cannot always be distinguished.
+ * With writes requested, an ELKA op 4 file rename can be completed from
+ * its current header on a verified volume without conflicting names,
+ * missing pieces, other outstanding repairs or open stock writers.
  * An unresolved or malformed stock journal keeps the volume read only,
  * including format. No FIT or object repairs precede the journal check.
  * SGOLD requires an intact formatted volume. It never repairs or writes, even
