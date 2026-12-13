@@ -275,6 +275,8 @@ typedef struct sieffs_dir {
 	uint32_t data_id;   /* the record of entries being read */
 	uint32_t next_part; /* the part after it */
 	uint32_t entry;     /* the next entry of the record */
+	uint32_t seen;      /* volume changes when the entries were read */
+	uint8_t entries[256];
 	uint8_t open;
 	uint32_t gen;       /* the volume's when it was opened */
 } sieffs_dir_t;

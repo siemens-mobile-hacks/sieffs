@@ -655,7 +655,7 @@ int sieffs_opendir(sieffs_volume_t *vol, const char *path, sieffs_dir_t *dir) {
 		return r;
 	if (!is_dir(&hdr))
 		return SIEFFS_ERR_NOTDIR;
-	/* Validate the record here. readdir reads each entry on demand. */
+	/* Validate the record here. readdir loads the entries on demand. */
 	if ((r = st_locate(vol, hdr.id + 1, &loc)))
 		return r;
 	if (loc.size != DIR_RECORD)
@@ -670,16 +670,17 @@ int sieffs_opendir(sieffs_volume_t *vol, const char *path, sieffs_dir_t *dir) {
 	return SIEFFS_OK;
 }
 
-/* The entries one by one, each read by itself: an entry costs a read, not its record's. */
+/* A record holds 32 entries. Read it once, refreshing after a mutation
+ * even when the caller has only consumed part of the record. */
+_Static_assert(sizeof(((sieffs_dir_t *)0)->entries) == DIR_RECORD, "directory buffer size");
 int sieffs_readdir(sieffs_dir_t *dir, sieffs_dirent_t *entry) {
 	sieffs_hdr_t hdr;
 	rec_loc_t loc;
-	uint32_t located = ID_NONE;
 	int r;
 	if (!dir || dir->open != 1 || !entry || !handle_live(dir->vol, dir->gen))
 		return SIEFFS_ERR_INVAL;
 	for (uint32_t records = 0;;) {
-		uint8_t e[ENTRY_SIZE];
+		const uint8_t *e;
 		uint32_t id;
 		if (dir->entry >= DIR_ENTRIES) {
 			uint8_t part[PART_SIZE];
@@ -693,13 +694,13 @@ int sieffs_readdir(sieffs_dir_t *dir, sieffs_dirent_t *entry) {
 			dir->next_part = get32(part + 8);
 			dir->entry = 0;
 		}
-		if (located != dir->data_id) {
-			if (st_locate(dir->vol, dir->data_id, &loc) || loc.size != DIR_RECORD)
+		if (!dir->entry || dir->seen != dir->vol->changes) {
+			if (st_locate(dir->vol, dir->data_id, &loc) || loc.size != DIR_RECORD ||
+			    st_read_record(dir->vol, &loc, 0, dir->entries, DIR_RECORD))
 				return SIEFFS_ERR_IO;
-			located = dir->data_id;
+			dir->seen = dir->vol->changes;
 		}
-		if (st_read_record(dir->vol, &loc, dir->entry * ENTRY_SIZE, e, ENTRY_SIZE))
-			return SIEFFS_ERR_IO;
+		e = dir->entries + dir->entry * ENTRY_SIZE;
 		dir->entry++;
 		id = get32(e);
 		/* A hash cleared to 0 is a free slot to the firmware (D3): a clear that stopped half way. */

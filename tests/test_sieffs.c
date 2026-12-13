@@ -2184,7 +2184,7 @@ static int t_perf(void) {
 			c.ops++;
 		OK(sieffs_closedir(&d));
 		EQ(c.ops, 700);
-		cost_ok("an entry listed", &c, 20, 6);
+		cost_ok("an entry listed", &c, elka ? 5 : 3, 3);
 	}
 	/* A reclaim: its blocks and moves, not every id. */
 	for (uint32_t i = 0; i < 300; i++) {
