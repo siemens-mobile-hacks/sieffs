@@ -103,9 +103,11 @@ the stock firmware and node-sie-ffs read a volume the driver wrote.
   `sieffs_obex_space` and `sieffsimg obex-info` reproduce the stock firmware's OBEX figures
   (F13), including its larger reserve. The EL71 dump gives 17,573,880 bytes total and
   6,435,064 free, and the S75 gives 27,085,295 and 8,747,819.
-- **A file is rewritten piece by piece.** A write into the middle of a file rewrites every piece
-  it touches as new records, as the firmware does (W1, state 0x10). A write past the end writes
-  the pieces in between as zeros first, a record and a part each, as a file's chain has a part
+- **A file is rewritten piece by piece.** A changed piece gets a new record (W1, state
+  0x10). The driver can keep an identical record. For a full replacement it compares
+  up to 16 bytes first and checks the rest only on a match. For a patch it can compare
+  just the requested range before reading the surrounding bytes. A changed timestamp still updates the header.
+  A write past the end writes the pieces in between as zeros first, a record and a part each, as a file's chain has a part
   for every piece: a byte written 200 KiB into an empty file writes 200 KiB of zeros. A
   `truncate` that grows a file writes the added bytes as zeros. A write or a growing `truncate`
   refused part way (`SIEFFS_ERR_NOSPC`, `SIEFFS_ERR_IO`) leaves the whole pieces it wrote: the
@@ -121,8 +123,11 @@ the stock firmware and node-sie-ffs read a volume the driver wrote.
   writer's own reads take the waiting bytes from the buffer and write nothing. A file
   opened with `SIEFFS_O_TRUNC` is cut when its first piece is written, or at its close when
   nothing is written to it; one rewritten to the same length in a single piece keeps its header,
-  as the firmware replaces a small file, and costs the piece's record and the header. A cut of
-  power still leaves the old file, an empty one, or the new one. The piece buffer is two pieces
+  including when the write exactly fills the piece. Only a change to the header, such as
+  a new timestamp, requires a header record. When one write supplies an entire multi-piece
+  replacement of the same size, the driver can retain the old chain after checking every
+  byte. A difference or a split replacement takes the usual truncation path. A power cut
+  can leave the old file, an empty file or committed new data. The piece buffer is two pieces
   (`sieffs_piece_size()`).
 - **Names with a NUL unit.** A name is stored without a terminator (F6), so it can hold a NUL
   unit; the firmware has no API to make one, but one such file is in a stock S75 dump. The

@@ -179,6 +179,11 @@ typedef struct sieffs_volume {
 		uint32_t id, piece, part, cuts;   /* a file's header id, and a piece's part a walk found */
 	} hints[4];           /* so that a file opened again does not walk its chain again */
 	uint32_t hint_next;
+	/* Recent positive lookups. Recheck the name in the current header on every hit. */
+	struct sieffs_name_hint {
+		uint16_t parent, hash, child, data, slot;
+	} names[4];
+	uint32_t name_next;
 	uint8_t *scratch;
 	/* The handles open for writing: a file has one at most. */
 	struct sieffs_file *writers[SIEFFS_WRITERS];
@@ -209,8 +214,8 @@ typedef struct sieffs_dirent {
  * is truncated, flushed or closed (the writer's reads take it from the buffer); and the header
  * is written by sieffs_flush() and sieffs_truncate(), not after every write. Until then the
  * header on the flash is the file's as it was opened: another handle, and stat(), see that one.
- * A handle open for reading takes the size and chain from the header at every read and at a
- * seek from the end. A handle open for writing opened again without a close is closed first.
+ * A reader uses the size and chain from open until a volume change requires a refresh
+ * on read or seek from the end. A handle open for writing opened again without a close is closed first.
  * A file created by a writing open is written as the firmware writes one, its data, then its
  * header, then its entry, at its first flush, truncate or close: until then no path leads to
  * it, and its name is taken.
@@ -253,6 +258,11 @@ typedef struct sieffs_file {
 	uint32_t seen;
 	uint32_t seen_piece;   /* a piece read then, ID_NONE for none, and where its data record is */
 	uint32_t seen_data, seen_block, seen_fit, seen_size, seen_off;
+	/* Unlisted writers and readers never need these hints at the same time. */
+	union {
+		struct { uint32_t data, slot; } free_entry;
+		uint32_t next_part;
+	} hint;
 } sieffs_file_t;
 
 /* A directory being read: the caller allocates it. */
@@ -318,7 +328,7 @@ int sieffs_close(sieffs_file_t *file);
 /* Writes what waits in an open file, its truncation, its pieces and its header (W3). */
 int sieffs_flush(sieffs_file_t *file);
 int sieffs_read(sieffs_file_t *file, void *buf, uint32_t len);
-/* Writes at the file's position; every piece it touches becomes a new record (W1), a piece
+/* Writes at the file's position; every changed piece becomes a new record (W1), a piece
  * that is not complete yet once it is (W3). Returns len, or an error: then the whole pieces
  * written before it stay, the file may be longer, the position is where it was, and the same
  * call made again writes the same bytes. */

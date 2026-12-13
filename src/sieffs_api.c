@@ -83,6 +83,7 @@ static void new_generation(sieffs_volume_t *vol) {
 		vol->gen = 1;
 	for (uint32_t i = 0; i < 4; i++)
 		vol->hints[i].id = 0;
+	vol->name_next = 0;
 }
 
 /* A mount that fails leaves the volume unmounted: no call takes it for one. */
@@ -340,6 +341,7 @@ static void writer_remove(sieffs_file_t *file) {
 int sieffs_open(sieffs_volume_t *vol, const char *path, int flags, uint8_t *piece, sieffs_file_t *file) {
 	path_t p;
 	sieffs_hdr_t hdr;
+	dir_spot_t spot;
 	int r, found, writing, unlisted = 0;
 	const int access = SIEFFS_O_RDONLY | SIEFFS_O_WRONLY | SIEFFS_O_RDWR;
 	if (!vol || !vol->flash || !file)
@@ -364,7 +366,7 @@ int sieffs_open(sieffs_volume_t *vol, const char *path, int flags, uint8_t *piec
 	r = resolve(vol, path, &p);
 	if (r)
 		return r;
-	r = lookup(vol, &p, &hdr, NULL, NULL, NULL);
+	r = lookup(vol, &p, &hdr, NULL, NULL, writing && (flags & SIEFFS_O_CREAT) ? &spot : NULL);
 	found = r == SIEFFS_OK;
 	if (found) {
 		if (is_dir(&hdr))
@@ -406,12 +408,19 @@ int sieffs_open(sieffs_volume_t *vol, const char *path, int flags, uint8_t *piec
 	file->piece = piece;
 	file->open = 1;
 	file->gen = vol->gen;
-	file->seen_ok = 0;
+	/* Lookup just validated this reader's header. */
+	file->seen_ok = !writing;
+	file->seen = vol->changes;
 	file->seen_piece = ID_NONE;
 	file->dirty = 0;
 	file->pend_len = 0;
 	obj_hint_get(file);
 	file->unlisted = (uint8_t)unlisted;
+	if (unlisted) {
+		file->hint.free_entry.data = spot.free_data;
+		if (spot.free_data != ID_NONE)
+			file->hint.free_entry.slot = spot.free_slot;
+	}
 	file->parent = p.dir;
 	file->name_len = p.name.len;
 	for (uint32_t i = 0; i < p.name.len; i++)

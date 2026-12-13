@@ -23,7 +23,17 @@ wanted.
 
     make            lib/libsieffs.a
     make test       the host tests (tests/, with the NOR simulator tests/nor_sim.c), ASan/UBSan
+    make bench      readable tables of CPU time, flash traffic and erases for each layout
+    make bench-csv  raw benchmark results, with CPU ns per run and total flash counters
     make img        build/sieffsimg, the driver on an image of a volume (tools/sieffsimg.c)
+
+`make bench` also compares flash traffic with recorded EL71 and S75 firmware runs.
+With `EL71v41lg91.bin` or `S75v40lg1.bin` in `../fullflashes` (override with
+`SIEFFS_STOCK_FULLFLASHES`), it replays the operations on RAM copies using the current
+driver. For each missing dump it labels and uses the saved Sieffs results from
+[`io.csv`](tests/stock/io.csv). Negative percentages mean fewer bytes than stock.
+CPU times are host measurements. See [the benchmark procedure](tests/stock/README.md#read-and-write-benchmarks)
+to measure stock firmware again.
 
 ## Use
 
@@ -97,6 +107,8 @@ What was checked this way, against node-sie-ffs over flash dumps (the host tests
   into, renames in and deletes from, read back by node-sie-ffs with identical files.
 
 ## The stock firmware
+
+[Read and write benchmarks](tests/stock/performance.md) compare flash traffic on the EL71 and S75.
 
 The stock EL71 and S75 firmware, run in the emulator over volumes the driver wrote, keeps what
 the driver wrote: files added to the phone's own volumes, and a volume the driver formatted. The

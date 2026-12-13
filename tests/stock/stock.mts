@@ -530,11 +530,106 @@ async function order(v: Volume, key: string): Promise<void> {
 
 // ----------------------------------------------------------------
 
+// Performance measurements
+type Sample = { op: string; n: number; file: string; start: number[]; end: number[] };
+
+function compareIO(v: Volume, dir: string, rows: Sample[]): void {
+    const [offset, bs, blocks] = v.args.map(Number);
+    const inside = (a: string) => parseInt(a, 16) >= offset && parseInt(a, 16) < offset + bs * blocks;
+    const driver = path.join(dir, "driver.bin"), host = path.join(dir, "payload");
+    const fd = fs.openSync(path.join(dir, "trace"), "r");
+    const csv = ["op,size,stock_read_B,sieffs_read_B,stock_program_B,sieffs_program_B,stock_erases,sieffs_erases"];
+    try {
+        for (const {op, n, file, start, end} of rows) {
+            const buf = Buffer.alloc(end[1] - start[1]);
+            if (fs.readSync(fd, buf, 0, buf.length, start[1]) !== buf.length) throw new Error("short trace");
+            const trace = buf.toString();
+            let programmed = 0, erases = 0;
+            for (const m of trace.matchAll(/program (?:single )?word \[(\d+)\]: [\dA-F]+ to ([\dA-F]+)/g)) {
+                if (inside(m[2])) programmed += Number(m[1]);
+            }
+            for (const m of trace.matchAll(/confirm erase block ([\dA-F]+)/g)) {
+                if (inside(m[1])) erases++;
+            }
+            const loads = end[0] - start[0];
+            if (op === "read" ? loads < n : programmed < n) throw new Error(`missing stock traffic for ${op} ${file}`);
+            const data = bytes(op === "read" ? "r" : op, n);
+            if (op !== "read") fs.writeFileSync(host, data);
+            const res = tool(v, driver, [op === "read" ? "get" : "put", file, host], { SIEFFSIMG_IO: "1" });
+            must(res, file);
+            if (op !== "read") must(tool(v, driver, ["get", file, host]), "readback");
+            if (!data.equals(fs.readFileSync(host))) throw new Error("driver mismatch " + file);
+            const [r, p, e] = res.out.trim().split(" ").map(Number);
+            if (!(op === "read" ? r >= n : p >= n)) throw new Error("missing driver traffic " + file);
+            csv.push([op, n, loads, r, programmed, p, erases, e].join(","));
+        }
+    } finally {
+        fs.closeSync(fd);
+    }
+    fs.writeFileSync(path.join(dir, "io.csv"), csv.join("\n") + "\n");
+    console.log(csv.join("\n"));
+}
+
+
+async function perf(v: Volume): Promise<void> {
+    const image = fresh(v, "perf"), dir = path.dirname(image);
+    const [offset, bs, blocks] = v.args.map(Number);
+    const lo = 0xa0000000 + offset, hi = lo + bs * blocks;
+    const counter = path.join(dir, "loads"), trace = path.join(dir, "trace");
+    fs.writeFileSync(counter, Buffer.alloc(8));
+    process.env.BENCH_PLUGIN = `${WORK}/loads.so,lo=${lo},hi=${hi},out=${counter}`;
+    process.env.BENCH_TRACE = trace;
+    const profiles: Record<string, number[]> = {
+        basic: [300, 2048, 2049, 16384],
+        small: [1, 31, 32, 33, 255, 256, 257, 512],
+        boundary: [1023, 1024, 1025, 2047, 4095, 4096, 4097],
+    };
+    const sizes = profiles[process.env.SIEFFS_PROFILE ?? "basic"];
+    if (!sizes) throw new Error("Expected basic, small or boundary");
+    const input = path.join(dir, "in");
+    for (const n of sizes) {
+        fs.writeFileSync(input, bytes("r", n));
+        must(tool(v, image, ["put", `/r${n}.bin`, input]), "seed");
+    }
+    fs.copyFileSync(image, path.join(dir, "driver.bin"));
+    const {session, panic} = await boot(v, image);
+    if (!session) throw new Error(panic);
+    const mark = () => [Number(fs.readFileSync(counter).readBigUInt64LE()), fs.statSync(trace).size];
+    const rows: Sample[] = [];
+    try {
+        for (const op of ["read", "create", "replace"]) {
+            for (const n of sizes) {
+                const file = `/${op === "read" ? "r" : "w"}${n}.bin`;
+                const data = bytes(op === "read" ? "r" : op, n);
+                const start = mark();
+                if (op === "read") {
+                    if (!data.equals(await session.obex.getFile("/Data" + file))) throw new Error(file);
+                } else {
+                    await session.obex.putFile("/Data" + file, data);
+                }
+                await new Promise(r => setTimeout(r, 100));
+                const end = mark();
+                if (op !== "read" && !data.equals(await session.obex.getFile("/Data" + file))) throw new Error("readback " + file);
+                rows.push({op, n, file, start, end});
+                checks++;
+                fs.writeFileSync(path.join(dir, "rows.json"), JSON.stringify(rows));
+            }
+        }
+    } finally {
+        await endSession(session);
+    }
+    compareIO(v, dir, rows);
+}
+
 const [suite = "all", which = "both"] = process.argv.slice(2);
 console.log(`work in ${WORK}, ${JOBS} emulators at most`);
 const SUITES: Record<string, (v: Volume, key: string) => Promise<void>> = {
     "driver-cuts": driverCuts, "phone-cuts": phoneCuts, roundtrip, order,
 };
+if (suite === "perf") {
+    if (!VOLUMES[which] || !process.env.BENCH_QEMU) throw new Error("Use perf.sh el71 or perf.sh s75");
+    SUITES.perf = perf;
+}
 const runs: Promise<void>[] = [];
 for (const key of which === "both" ? ["el71", "s75"] : [which]) {
     for (const [name, fn] of Object.entries(SUITES)) {

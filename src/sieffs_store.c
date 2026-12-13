@@ -306,6 +306,7 @@ static void index_remove(sieffs_volume_t *vol, uint32_t id) {
 	uint32_t nslots = vol->nslots, s = slot_of(id, nslots), hole = 0, i;
 	/* The id may be given out again: a walk that found it is no longer sure. */
 	vol->cuts++;
+	vol->name_next = 0;
 	for (i = 0; i < nslots; i++) {
 		uint32_t k = (s + i) & (nslots - 1);
 		WORK(1);
@@ -692,40 +693,23 @@ int st_read_record(const sieffs_volume_t *vol, const rec_loc_t *loc, uint32_t of
 		off += n;
 		len -= n;
 	}
-	/* The inline runs, as many as one read of the span they lie in takes: the erased halves of
-	 * the slots between them are read and passed over. */
-	while (len) {
-		uint8_t span[256];
-		uint32_t from = 0, to = 0;
-		for (uint32_t o = off - head, left = len; left;) {
-			run_t run;
-			uint32_t at, n;
-			run_of(vol, loc->fit, loc->size, o, &run);
-			at = run.addr + (o - run.off);
-			n = run.len - (o - run.off) < left ? run.len - (o - run.off) : left;
-			if (!to)
-				from = at;
-			else if (at + n - from > sizeof(span))
-				break;
-			to = at + n;
-			o += n;
-			left -= n;
-		}
-		r = st_read(vol, base + from, span, to - from);
-		if (r)
-			return r;
+	/* Read only the occupied halves of the ELKA slots. After the first
+	 * partial run the rest are aligned at 32-byte intervals. */
+	if (len) {
+		run_t run;
+		run_of(vol, loc->fit, loc->size, off - head, &run);
+		uint32_t skip = off - head - run.off, addr = run.addr + skip;
+		uint32_t n = run.len - skip;
 		while (len) {
-			run_t run;
-			uint32_t o = off - head, at, n;
-			run_of(vol, loc->fit, loc->size, o, &run);
-			at = run.addr + (o - run.off);
-			if (at >= to)
-				break;
-			n = run.len - (o - run.off) < len ? run.len - (o - run.off) : len;
-			memcpy(out, span + (at - from), n);
+			if (n > len)
+				n = len;
+			r = st_read(vol, base + addr, out, n);
+			if (r)
+				return r;
 			out += n;
-			off += n;
 			len -= n;
+			addr += n + ELKA_UNIT - ELKA_DATA;
+			n = ELKA_DATA;
 		}
 	}
 	return SIEFFS_OK;
@@ -1298,6 +1282,7 @@ int st_write_record(sieffs_volume_t *vol, uint32_t id, const void *data, uint32_
 	if (r)
 		return r;
 	vol->changes++;
+	uint32_t before_place = vol->changes;
 	/* The bytes are often composed in the scratch, which a reclaim uses to move records with:
 	 * they wait in their own part of it until the record is written. A reclaim's own records
 	 * are not staged: placing them runs no reclaim, and they would wait where the record that
@@ -1346,10 +1331,13 @@ int st_write_record(sieffs_volume_t *vol, uint32_t id, const void *data, uint32_
 			break;
 		b->fit_next = b->data_end;
 	}
-	/* The reclaim the placing may have run moved the old record. */
-	have_old = index_get(vol, id, &old);
-	if (have_old && st_locate(vol, id, &old))
-		return SIEFFS_ERR_IO;
+	/* Only a reclaim can move the old record while placing this one. A
+	 * reclaim's own writes skipped the capacity check and its locate above. */
+	if (vol->in_gc || vol->changes != before_place) {
+		have_old = index_get(vol, id, &old);
+		if (have_old && st_locate(vol, id, &old))
+			return SIEFFS_ERR_IO;
+	}
 	put32(ent, F_WRITING);
 	put32(ent + 4, id);
 	put32(ent + 8, len);

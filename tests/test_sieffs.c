@@ -1074,6 +1074,9 @@ static int t_cost(void) {
 	 * marked deleted in each, one operation for each of its 151. Then whole, in pieces of 4096,
 	 * of 512, and of 7 bytes. */
 	for (int pass = 0; pass < 5; pass++) {
+		/* Compare real replacements even when the whole file fits in one call. */
+		if (pass)
+			data[0] ^= 1;
 		uint32_t step = pass <= 1 ? sizeof(data) : pass == 2 ? 4096 : pass == 3 ? 512 : 7;
 		long before = sim.programs;
 		OK(sieffs_open(&vol, "/wall", SIEFFS_O_WRONLY | SIEFFS_O_CREAT | SIEFFS_O_TRUNC, piece, &f));
@@ -3534,6 +3537,8 @@ static int t_review3_mount(void) {
 	for (int i = 0; i < 8; i++) {
 		char path[32];
 		snprintf(path, sizeof(path), "/d/f%d", i);
+		/* Leave stale records for GC even when identical rewrites are skipped. */
+		put(path, NULL, 2999);
 		put(path, NULL, 3000);
 	}
 	EQ(sieffs_gc(&vol, 0) > 0, 1);
@@ -3900,9 +3905,111 @@ static int t_review3_cost(void) {
 	return 0;
 }
 
+/* Repeated writes with a fixed clock, one-piece replacements and lookup hints. */
+static int t_io_cost(void) {
+	sieffs_config_t cfg;
+	nor_sim_t sim;
+	sieffs_file_t f, g;
+	static uint8_t data[CHUNK], got[CHUNK], other[2 * CHUNK];
+	int flags = SIEFFS_O_WRONLY | SIEFFS_O_CREAT | SIEFFS_O_TRUNC;
+	cfg_of(&cfg, layout_under_test, CHUNK);
+	OK(format_sim(&sim, &cfg, RULES));
+	memset(data, 'A', CHUNK);
+	put("/f", data, CHUNK);
+	long start = sim.ops;
+	OK(sieffs_open(&vol, "/f", flags, piece, &f));
+	for (int i = 0; i < 64; i++)
+		EQ(sieffs_write(&f, data + i * 32, 32), 32);
+	OK(sieffs_close(&f));
+	EQ(sim.ops, start);
+	/* A match on the short probe alone must never suppress a change. */
+	data[CHUNK - 1]++;
+	put("/f", data, CHUNK);
+	EQ(sim.ops - start, layout_under_test == SIEFFS_LAYOUT_ELKA ? 7 : 6);
+	start = sim.ops;
+	OK(sieffs_open(&vol, "/f", SIEFFS_O_WRONLY, piece, &f));
+	EQ(sieffs_seek(&f, 20, SIEFFS_SEEK_SET), 20);
+	EQ(sieffs_write(&f, data + 20, 23), 23);
+	OK(sieffs_flush(&f));
+	EQ(sim.ops, start);
+	OK(sieffs_close(&f));
+	sieffs_set_clock(&vol, sieffs_fat_time(2026, 1, 1, 12, 0, 0));
+	put("/f", data, CHUNK);
+	EQ(sim.ops > start, 1);
+	/* Two outstanding creations can have found the same free slot. */
+	OK(sieffs_open(&vol, "/a", flags, piece, &f));
+	OK(sieffs_open(&vol, "/b", flags, other, &g));
+	EQ(sieffs_write(&f, "a", 1), 1);
+	EQ(sieffs_write(&g, "b", 1), 1);
+	OK(sieffs_close(&g));
+	OK(sieffs_close(&f));
+	OK(sieffs_mount(&vol, &sim.flash, &cfg));
+	EQ(vol.mended, 0);
+	EQ(exists("/a") && exists("/b"), 1);
+	OK(sieffs_open(&vol, "/f", SIEFFS_O_RDONLY, NULL, &f));
+	EQ(sieffs_read(&f, got, CHUNK), CHUNK);
+	EQ(memcmp(data, got, CHUNK), 0);
+	OK(sieffs_close(&f));
+	/* A truncate followed by a hole and split writes must zero the hole. */
+	OK(sieffs_open(&vol, "/f", flags, piece, &f));
+	EQ(sieffs_seek(&f, 10, SIEFFS_SEEK_SET), 10);
+	EQ(sieffs_write(&f, "B", 1), 1);
+	EQ(sieffs_write(&f, NULL, CHUNK - 11), CHUNK - 11);
+	OK(sieffs_close(&f));
+	OK(sieffs_open(&vol, "/f", SIEFFS_O_RDONLY, NULL, &f));
+	EQ(sieffs_read(&f, got, CHUNK), CHUNK);
+	memset(data, 0, CHUNK);
+	data[10] = 'B';
+	EQ(memcmp(data, got, CHUNK), 0);
+	OK(sieffs_close(&f));
+	FIRMWARE_TAKES(&sim, &cfg, 1);
+	sim_free(&sim);
+	return 0;
+}
+
+static int t_rewrite(void) {
+	sieffs_config_t cfg;
+	nor_sim_t sim;
+	sieffs_file_t f;
+	static uint8_t data[2 * CHUNK + 17], got[sizeof(data)];
+	cfg_of(&cfg, layout_under_test, CHUNK);
+	OK(format_sim(&sim, &cfg, RULES));
+	fill((char *)data, "/large", sizeof(data));
+	put("/large", data, sizeof(data));
+	long start = sim.ops;
+	put("/large", data, sizeof(data));
+	EQ(sim.ops, start);
+	data[sizeof(data) - 1]++;
+	put("/large", data, sizeof(data));
+	EQ(sim.ops > start, 1);
+	OK(sieffs_mount(&vol, &sim.flash, &cfg));
+	EQ(vol.mended, 0);
+	OK(sieffs_open(&vol, "/large", SIEFFS_O_RDONLY, NULL, &f));
+	EQ(sieffs_read(&f, got, sizeof(got)), sizeof(got));
+	EQ(memcmp(data, got, sizeof(data)), 0);
+	OK(sieffs_close(&f));
+
+	/* Both names hash to the same value. A hint must check the full name. */
+	put("/name191", "A", 1);
+	put("/name119", "B", 1);
+	for (int i = 0; i < 4; i++) {
+		OK(sieffs_open(&vol, i % 2 ? "/name119" : "/name191", SIEFFS_O_RDONLY, NULL, &f));
+		EQ(sieffs_read(&f, got, 1), 1);
+		EQ(got[0], 'A' + i % 2);
+		OK(sieffs_close(&f));
+	}
+	OK(sieffs_unlink(&vol, "/name191"));
+	OK(sieffs_rename(&vol, "/name119", "/name191"));
+	EQ(exists("/name119"), 0);
+	EQ(exists("/name191"), 1);
+	FIRMWARE_TAKES(&sim, &cfg, 1);
+	sim_free(&sim);
+	return 0;
+}
+
 typedef int (*test_fn)(void);
 static const struct { const char *name; test_fn fn; } tests[] = {
-	{"empty", t_empty}, {"files", t_files}, {"dirs", t_dirs}, {"many", t_many},
+	{"rewrite", t_rewrite}, {"io_cost", t_io_cost}, {"empty", t_empty}, {"files", t_files}, {"dirs", t_dirs}, {"many", t_many},
 	{"writable_space", t_writable_space},
 	{"full", t_full}, {"used", t_used}, {"tiny", t_tiny}, {"small", t_small}, {"space", t_space}, {"cost", t_cost}, {"walk", t_walk}, {"perf", t_perf}, {"power", t_power},
 	{"mount", t_mount}, {"order", t_order}, {"fill", t_fill}, {"index", t_index}, {"ids", t_ids}, {"shrink", t_shrink}, {"check", t_check},

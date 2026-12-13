@@ -40,6 +40,14 @@ typedef struct image {
 	uint32_t *blocks;   /* where each block is in the image: SIEFFSIMG_MAP, else one run from OFFSET */
 } image_t;
 
+/* SIEFFSIMG_IO reports flash bytes for get/put, excluding the mount. */
+static unsigned long long read_bytes, programmed_bytes, erases;
+
+static void report_io(void) {
+	if (getenv("SIEFFSIMG_IO"))
+		printf("%llu %llu %llu\n", read_bytes, programmed_bytes, erases);
+}
+
 /* SIEFFSIMG_CUT: the flash operations (programs and erases) that may run before the power is
  * cut; from then on each fails, and the image is saved as the cut left it. */
 static long cut_at = -1, flash_ops;
@@ -66,6 +74,7 @@ static int img_read(sieffs_flash_t *f, uint32_t off, void *buf, uint32_t len) {
 	off = at(f, off);
 	if (off + len > (uint32_t)im->size)
 		return -1;
+	read_bytes += len;
 	memcpy(buf, im->data + off, len);
 	return 0;
 }
@@ -88,6 +97,7 @@ static int img_program(sieffs_flash_t *f, uint32_t off, const void *buf, uint32_
 			fprintf(stderr, "sieffsimg: a program would set a bit at 0x%x\n", off + i);
 			return -1;
 		}
+	programmed_bytes += len;
 	memcpy(im->data + off, b, len);
 	return 0;
 }
@@ -99,6 +109,7 @@ static int img_erase(sieffs_flash_t *f, uint32_t block) {
 	uint32_t off = im->blocks[block];
 	if (off + f->block_size > (uint32_t)im->size)
 		return -1;
+	erases++;
 	memset(im->data + off, 0xFF, f->block_size);
 	return 0;
 }
@@ -340,6 +351,7 @@ int main(int argc, char **argv) {
 			return 1;
 		return save(&im);
 	}
+	read_bytes = programmed_bytes = erases = 0;
 	if (!strcmp(argv[8], "get") && argc == 11) {
 		r = sieffs_open(&vol, argv[9], SIEFFS_O_RDONLY, NULL, &f);
 		if (r)
@@ -354,11 +366,13 @@ int main(int argc, char **argv) {
 			fwrite(buf, 1, (size_t)n, other);
 		sieffs_close(&f);
 		fclose(other);
+		report_io();
 		return n < 0 ? fail("read", (int)n) : 0;
 	}
 	if (!strcmp(argv[8], "put") && argc == 11) {
 		if (put_file(argv[9], argv[10]))
 			return 1;
+		report_io();
 	} else if (!strcmp(argv[8], "mkdir") && argc == 10) {
 		if ((r = sieffs_mkdir(&vol, argv[9])))
 			return fail("mkdir", r);

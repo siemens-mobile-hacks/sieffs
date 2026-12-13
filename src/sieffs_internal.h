@@ -119,7 +119,7 @@ typedef struct dir_spot {
 
 /* The last name of a path, and the directory it is in. */
 typedef struct path {
-	uint32_t dir;
+	uint32_t dir, next; /* the resolved directory and its first link, valid until a mutation */
 	sieffs_name_t name;
 } path_t;
 
@@ -171,8 +171,6 @@ int dir_start(const sieffs_volume_t *vol, const sieffs_hdr_t *dir, dir_it_t *it)
 int dir_next(dir_it_t *it, uint32_t *data_id, uint32_t *slot);
 int entry_taken(const dir_it_t *it, uint32_t slot);
 int entry_stale(const sieffs_volume_t *vol, uint32_t dir_id, uint32_t word, const sieffs_hdr_t *hdr);
-int dir_find(const sieffs_volume_t *vol, const sieffs_hdr_t *dir, const sieffs_name_t *name, uint32_t *data_id,
-             uint32_t *slot, uint32_t *child, dir_spot_t *spot);
 int dir_empty(const sieffs_volume_t *vol, const sieffs_hdr_t *dir);
 int dir_add(sieffs_volume_t *vol, sieffs_hdr_t *dir, uint32_t child, const sieffs_name_t *name);
 int dir_add_at(sieffs_volume_t *vol, sieffs_hdr_t *dir, const dir_spot_t *spot, uint32_t child, const sieffs_name_t *name);

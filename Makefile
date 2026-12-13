@@ -48,3 +48,14 @@ img: build/sieffsimg
 clean:
 	rm -rf build lib
 .PHONY: test img clean bbtest soak
+
+build/bench: $(SRC) tests/bench.c include/sieffs.h src/sieffs_internal.h
+	@mkdir -p build
+	@$(CC) $(CFLAGS) $(SRC) tests/bench.c -o $@
+
+.PHONY: bench bench-csv
+bench: build/bench
+	@build/bench --human
+
+bench-csv: build/bench
+	@build/bench
