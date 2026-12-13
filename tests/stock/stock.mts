@@ -148,10 +148,14 @@ function local(name: string, data: Buffer): string {
 }
 
 // What the driver reads under dir, without writing anything
+class TornDirectory extends Error {}
+
 function driverView(v: Volume, image: string, dir: string): View {
     const view: View = new Map();
     const result = tool(v, image, ["hash", dir], { SIEFFSIMG_RO: "1" });
     if (dir === "/c" && result.status === 1 && /open directory -> -(3|5)\b/.test(result.err)) return view;
+    if (v.offsets && result.status === 1 && /read directory -> -2\b/.test(result.err))
+        throw new TornDirectory("invalid SGOLD directory " + dir);
     must(result, "read " + dir);
     for (const line of result.out.split("\n")) {
         const [p, size, hash, err] = line.split("\t");
@@ -331,7 +335,14 @@ function cutView(v: Volume, image: string, dirs: string[]): View | undefined {
         if (result.status === 1 && /mount -> -(2|9)\b/.test(result.err)) return undefined;
         must(result, "read cut");
     }
-    return new Map(dirs.flatMap(dir => [...driverView(v, image, dir)]));
+    try {
+        return new Map(dirs.flatMap(dir => [...driverView(v, image, dir)]));
+    } catch (error) {
+        // A move interrupted between the two directory updates can mount
+        // read-only yet fail traversal. The post-boot view must still work.
+        if (error instanceof TornDirectory) return undefined;
+        throw error;
+    }
 }
 
 async function driverCuts(v: Volume): Promise<void> {
@@ -366,6 +377,7 @@ async function driverCuts(v: Volume): Promise<void> {
                 console.log(op + " cut " + j + ": SGOLD refused further writes");
                 continue;
             }
+            check(asCut !== undefined, op + " accepted an edit on an unreadable directory");
             must(after, "put /t/after");
             const written = new Map([...driverView(v, cut, "/t"), ...driverView(v, cut, "/c")]);
             check(written.get("/t/after") === `100 ${fnv(bytes("after", 100)).toString(16).padStart(8, "0")}`, `${op} cut after ${j}: the driver wrote /t/after`);
