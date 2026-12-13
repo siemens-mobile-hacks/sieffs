@@ -102,25 +102,10 @@ static uint8_t *extend(uint8_t *last, unsigned *id, unsigned parent, unsigned at
 
 static unsigned encode(const char *name, char encoded[130]) {
 	sieffs_name_t units;
-	unsigned len = strlen(name);
-	int utf8 = 0;
-	for (unsigned i = 0; i < len; i++)
-		utf8 |= (unsigned char)name[i] >= 128;
-	if (len + utf8 > 128 || nm_from_utf8_n(name, len, &units) || !obj_valid_name(&units))
+	if (nm_from_utf8(name, &units) || !obj_valid_name(&units) ||
+	    sg_encode(&units, (uint8_t *)encoded) < 0)
 		fail("invalid or overlong filename");
-	if (utf8)
-		encoded[0] = 0x1f;
-	memcpy(encoded + utf8, name, len + 1);
-	unsigned sum = 0, prev = 0;
-	for (unsigned i = 0; encoded[i]; i++) {
-		unsigned c = (unsigned char)encoded[i];
-		if (c >= 'a' && c <= 'z')
-			c -= 'a' - 'A';
-		sum += sieffs_hash_table[c & 63] ^ (c << (prev & 7));
-		prev = c;
-	}
-	unsigned hash = sum % 64567;
-	return hash ? hash : 1;
+	return sg_stored_hash((const uint8_t *)encoded);
 }
 
 static void regular(const char *path, const char *name, unsigned parent, unsigned id) {

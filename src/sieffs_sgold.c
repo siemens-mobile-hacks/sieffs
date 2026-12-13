@@ -34,13 +34,14 @@ int sg_config(const sieffs_volume_t *v, uint32_t *chunk) {
 	return SIEFFS_OK;
 }
 
+static const uint16_t cp1252[] = {
+	0x20ac, 0x81, 0x201a, 0x192, 0x201e, 0x2026, 0x2020, 0x2021,
+	0x2c6, 0x2030, 0x160, 0x2039, 0x152, 0x8d, 0x17d, 0x8f,
+	0x90, 0x2018, 0x2019, 0x201c, 0x201d, 0x2022, 0x2013, 0x2014,
+	0x2dc, 0x2122, 0x161, 0x203a, 0x153, 0x9d, 0x17e, 0x178
+};
+
 static int decode_name(sieffs_name_t *name, const uint8_t *bytes, uint32_t len) {
-	static const uint16_t cp1252[] = {
-		0x20ac, 0x81, 0x201a, 0x192, 0x201e, 0x2026, 0x2020, 0x2021,
-		0x2c6, 0x2030, 0x160, 0x2039, 0x152, 0x8d, 0x17d, 0x8f,
-		0x90, 0x2018, 0x2019, 0x201c, 0x201d, 0x2022, 0x2013, 0x2014,
-		0x2dc, 0x2122, 0x161, 0x203a, 0x153, 0x9d, 0x17e, 0x178
-	};
 	const uint8_t *end = memchr(bytes, 0, len);
 	if (!end)
 		return SIEFFS_ERR_INVAL;
@@ -411,7 +412,7 @@ int sg_equal(const uint16_t *units, uint32_t len, const sieffs_name_t *name) {
 	return 1;
 }
 
-static uint16_t stored_hash(const uint8_t *name) {
+uint16_t sg_stored_hash(const uint8_t *name) {
 	uint32_t sum = 0, prev = 0;
 	while (*name) {
 		uint32_t c = fold(*name++);
@@ -422,21 +423,48 @@ static uint16_t stored_hash(const uint8_t *name) {
 	return sum ? (uint16_t)sum : 1;
 }
 
-/* A new name uses ASCII or 1F-prefixed UTF-8. Measure before conversion
- * because nm_to_utf8 terminates even when the destination is too small. */
-int sg_name_ok(const sieffs_name_t *name) {
-	uint32_t n = 0, prefix = 0;
+/* Stock looks up the hash of the encoded bytes. Prefer CP1252 whenever
+ * the complete name fits it, otherwise use a single UTF-8 prefix. */
+static int cp_byte(uint16_t c) {
+	if (c < 128 || (c >= 0xa0 && c <= 0xff))
+		return c;
+	for (unsigned i = 0; i < 32; i++)
+		if (cp1252[i] == c && c >= 0xa0)
+			return (int)i + 0x80;
+	return -1;
+}
+
+/* Count the NUL in the result. Call with NULL to validate before create. */
+int sg_encode(const sieffs_name_t *name, uint8_t *bytes) {
+	if (name->len > 128)
+		return SIEFFS_ERR_NAMETOOLONG;
 	for (uint32_t i = 0; i < name->len; i++) {
-		uint16_t c = name->units[i];
-		prefix |= c >= 128;
-		if (c < 128)
-			n++;
-		else if (c < 2048 || (c >= 0xd800 && c < 0xe000))
-			n += 2; /* each half of a valid pair contributes two bytes */
-		else
-			n += 3;
+		int b = cp_byte(name->units[i]);
+		if (b < 0) {
+			uint32_t n = 1;
+			for (uint32_t k = 0; k < name->len; k++) {
+				uint16_t c = name->units[k];
+				if (c < 128)
+					n++;
+				else if (c < 2048 || (c >= 0xd800 && c < 0xe000))
+					n += 2; /* each half of a valid pair contributes two bytes */
+				else
+					n += 3;
+			}
+			if (n > 128)
+				return SIEFFS_ERR_NAMETOOLONG;
+			if (bytes) {
+				bytes[0] = 0x1f;
+				nm_to_utf8(name->units, name->len, (char *)bytes + 1, 128);
+			}
+			return (int)n + 1;
+		}
+		if (bytes)
+			bytes[i] = (uint8_t)b;
 	}
-	return n + prefix <= 128;
+	if (bytes)
+		bytes[name->len] = 0;
+	return name->len + 1;
 }
 
 int sg_hdr_write(sieffs_volume_t *v, const sieffs_hdr_t *h) {
@@ -459,16 +487,10 @@ int sg_hdr_write(sieffs_volume_t *v, const sieffs_hdr_t *h) {
 		return r;
 	}
 	if (!len) {
-		if (!sg_name_ok(&h->name))
-			return SIEFFS_ERR_NAMETOOLONG;
-		uint32_t n = 16;
-		for (uint32_t i = 0; i < h->name.len; i++)
-			if (h->name.units[i] >= 128) {
-				b[n++] = 0x1f;
-				break;
-			}
-		nm_to_utf8(h->name.units, h->name.len, (char *)b + n, sizeof(b) - n);
-		len = n + (uint32_t)strlen((char *)b + n) + 1;
+		int n = sg_encode(&h->name, b + 16);
+		if (n < 0)
+			return n;
+		len = 16 + (uint32_t)n;
 	}
 	fields(b, h->id, h->parent, h->time, h->attr, SG_END, h->next);
 	return st_write_record(v, h->id, b, len);
@@ -488,7 +510,7 @@ static int hash_of(const sieffs_volume_t *v, uint32_t id, uint16_t *hash) {
 		return r;
 	if (!memchr(b, 0, loc.size - 16))
 		return SIEFFS_ERR_INVAL;
-	*hash = stored_hash(b);
+	*hash = sg_stored_hash(b);
 	return SIEFFS_OK;
 }
 

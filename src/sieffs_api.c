@@ -547,7 +547,7 @@ int sieffs_open(sieffs_volume_t *vol, const char *path, int flags, uint8_t *piec
 			return r;
 		if (!(flags & SIEFFS_O_CREAT))
 			return SIEFFS_ERR_NOENT;
-		if (vol->layout == SIEFFS_LAYOUT_SGOLD && !sg_name_ok(&p.name))
+		if (vol->layout == SIEFFS_LAYOUT_SGOLD && sg_encode(&p.name, NULL) < 0)
 			return SIEFFS_ERR_NAMETOOLONG;
 		if (writing) {
 			/* Written at the first flush or close: data, header, entry (sieffs_file_t). */

@@ -138,7 +138,8 @@ int sg_hdr_read(const sieffs_volume_t *, uint32_t, sieffs_hdr_t *);
 int sg_hdr_write(sieffs_volume_t *, const sieffs_hdr_t *);
 int sg_part_read(const sieffs_volume_t *, uint32_t, uint32_t *, uint32_t *);
 int sg_part_write(sieffs_volume_t *, uint32_t, uint32_t, uint32_t, uint16_t);
-int sg_name_ok(const sieffs_name_t *);
+int sg_encode(const sieffs_name_t *, uint8_t *);
+uint16_t sg_stored_hash(const uint8_t *);
 int sg_equal(const uint16_t *, uint32_t, const sieffs_name_t *);
 int sg_find(const sieffs_volume_t *, uint32_t, uint32_t, const sieffs_name_t *, uint32_t *, uint32_t *,
             sieffs_hdr_t *, dir_spot_t *);

@@ -59,8 +59,9 @@ corruption of file contents.
 On a blank image an opted-in caller can use `sieffs_format` with 1024-
 or 2048-byte pieces. The usual create, write, seek, truncate, flush, close,
 mkdir, rename, unlink, rmdir, timestamp and attribute operations apply.
-Metadata changes retain the original name bytes. New names use ASCII or
-1F-prefixed UTF-8 and must fit 128 bytes before the NUL. Directory changes
+Metadata changes retain the original name bytes. New names use CP1252 when
+all characters are representable, otherwise 1F-prefixed UTF-8. The encoded
+name must fit 128 bytes before the NUL. Directory changes
 replace the 128-byte record. Unlike ELKA, file size comes from the linked
 pieces, so completed piece writes may be visible before close. Keep a
 separate original and discard the edited copy on any failed operation.
@@ -71,6 +72,15 @@ unsafe edits. The tests verify that an interrupted move does not trigger
 automatic repairs and that a writable remount sees the file under exactly
 one name. A damaged copy can instead mount read-only or fail to mount.
 This does not establish stock power-loss recovery or safe writes on a phone.
+
+## Interoperability with stock firmware
+
+Stock CX70 v56 in pmb887x-emu booted a disposable image edited by this
+driver and served all four new files byte for byte over OBEX. These included
+a renamed 1025-byte file, `test.txt`, `файл.txt` and `Ärger.txt`. When
+`Ärger.txt` was instead encoded as prefixed UTF-8, stock reported the file
+missing on three attempts. The encoding matters because the hash is over
+the stored bytes.
 
 ## Format and checks
 
@@ -122,7 +132,7 @@ builder formats RAM with 128 KiB blocks and 1024-byte pieces, reserves a
 spare block, adds regular files and directories, and exclusively creates
 a new image. It accepts FFS, FFS_B or FFS_C and 2 through 1024 blocks.
 Use a static source tree with ordinary filenames. Symlinks and duplicate
-ASCII-folded names fail. Non-ASCII names use prefixed UTF-8. The time is
+ASCII-folded names fail. Names use the same encoding as the writer. The time is
 fixed to 1980-01-01. File permissions and timestamps are not imported.
 
 The builder produces a final logical snapshot for testing readers. It does

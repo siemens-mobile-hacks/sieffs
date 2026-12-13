@@ -640,7 +640,7 @@ int create(sieffs_volume_t *vol, const path_t *p, uint16_t attr, sieffs_hdr_t *h
 		return r;
 	if (r || pending_name(vol, p->dir, &p->name))
 		return SIEFFS_ERR_EXIST;
-	if (vol->layout == SIEFFS_LAYOUT_SGOLD && !sg_name_ok(&p->name))
+	if (vol->layout == SIEFFS_LAYOUT_SGOLD && sg_encode(&p->name, NULL) < 0)
 		return SIEFFS_ERR_NAMETOOLONG;
 	hdr->id = obj_new_id(vol);
 	if (hdr->id == ID_NONE)

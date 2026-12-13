@@ -81,6 +81,15 @@ static void refuse(void) {
 	assert(sim.ops == ops);
 }
 
+static void check_name(const char *text, const char *expected, uint16_t hash) {
+	sieffs_name_t name;
+	uint8_t encoded[129];
+	assert(!nm_from_utf8(text, &name));
+	assert(sg_encode(&name, encoded) == (int)strlen(expected) + 1);
+	assert(!memcmp(encoded, expected, strlen(expected) + 1));
+	assert(sg_stored_hash(encoded) == hash);
+}
+
 static void run(unsigned chunk) {
 	sim_init(&sim, BS, NB, 0);
 	cfg.chunk_size = chunk;
@@ -201,6 +210,11 @@ static void run(unsigned chunk) {
 }
 
 int main(void) {
+	/* Hashes also checked against the independent node-sie-ffs reader.
+	 * A UTF-8 prefix on Ärger.txt makes stock CX70 report Not found. */
+	check_name("Ärger.txt", "\xc4rger.txt", 0x25bf);
+	check_name("€.txt", "\x80.txt", 0xc8a8);
+	check_name("файл.txt", "\x1f" "файл.txt", 0x1dfe);
 	run(1024);
 	run(2048);
 	puts("SGOLD format, edits, reclamation, corruption and journal gates passed");
