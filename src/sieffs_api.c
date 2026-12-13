@@ -665,6 +665,8 @@ int sieffs_opendir(sieffs_volume_t *vol, const char *path, sieffs_dir_t *dir) {
 	dir->data_id = hdr.id + 1;
 	dir->next_part = hdr.next;
 	dir->entry = 0;
+	dir->records = 1;
+	dir->checkpoint = hdr.id;
 	dir->open = 1;
 	dir->gen = vol->gen;
 	return SIEFFS_OK;
@@ -679,17 +681,23 @@ int sieffs_readdir(sieffs_dir_t *dir, sieffs_dirent_t *entry) {
 	int r;
 	if (!dir || dir->open != 1 || !entry || !handle_live(dir->vol, dir->gen))
 		return SIEFFS_ERR_INVAL;
-	for (uint32_t records = 0;;) {
+	for (;;) {
 		const uint8_t *e;
 		uint32_t id;
 		if (dir->entry >= DIR_ENTRIES) {
 			uint8_t part[PART_SIZE];
 			if (dir->next_part == ID_NONE)
 				return 0;
-			if (dir->next_part > ID_MAX || ++records > 0x10000 || st_locate(dir->vol, dir->next_part, &loc) ||
+			if (dir->next_part > ID_MAX || dir->next_part == dir->checkpoint || dir->records >= 0x10000 ||
+			    st_locate(dir->vol, dir->next_part, &loc) ||
 			    loc.size != PART_SIZE || st_read_record(dir->vol, &loc, 0, part, PART_SIZE) ||
 			    get32(part) != dir->next_part)
 				return SIEFFS_ERR_IO;
+			/* Check against a part saved at powers of two. A cycle
+			 * eventually returns to it before the next checkpoint. */
+			dir->records++;
+			if (!(dir->records & (dir->records - 1)))
+				dir->checkpoint = dir->next_part;
 			dir->data_id = dir->next_part + 1;
 			dir->next_part = get32(part + 8);
 			dir->entry = 0;
