@@ -106,6 +106,29 @@ static int holds_objects(const sieffs_volume_t *vol) {
 	return 0;
 }
 
+/* Stock J1 scans to the first nonzero state. Only an erased next slot is
+ * idle. A torn begin, malformed record, or unknown operation belongs to
+ * stock. A volume formatted only as far as the block headers has no journal. */
+static int journal_pending(sieffs_volume_t *vol) {
+	rec_loc_t loc;
+	uint8_t buf[160];
+	int r = st_locate(vol, 1, &loc);
+	if (r == SIEFFS_ERR_NOENT)
+		return holds_objects(vol) || st_index_get(vol, ROOT_ID, &loc);
+	if (r || loc.size != sizeof(buf) || st_read_record(vol, &loc, 0, buf, sizeof(buf)))
+		return 1;
+	for (unsigned i = 0; i < sizeof(buf); i += 8) {
+		uint32_t word = get32(buf + i);
+		if (!(word & 0xFFFF))
+			continue;
+		for (; i < sizeof(buf); i++)
+			if (buf[i] != 0xFF)
+				return 1;
+		return 0;
+	}
+	return 1; /* stock rewrites the journal instead of clearing slot 19 */
+}
+
 /* A false end of chain makes a whole file tail appear unreachable. Only repeat
  * the scan when object work is pending. Rebuild the index so a silently missed
  * FIT entry cannot give the same false answer twice through a cached lookup. */
@@ -119,7 +142,8 @@ static int check_objects(sieffs_volume_t *vol) {
 		int r = st_scan(vol, 0);
 		if (r || vol->repairs || vol->nrecords != records || vol->nformatted != formatted ||
 		    st_locate(vol, CONFIG_ID, &loc) || st_read_record(vol, &loc, 0, config, sizeof(config)) ||
-		    get32(config + 4) != vol->chunk_size || obj_check(vol, 0) != n || vol->readonly || vol->read_errors) {
+		    get32(config + 4) != vol->chunk_size || journal_pending(vol) ||
+		    obj_check(vol, 0) != n || vol->readonly || vol->read_errors) {
 			vol->readonly = 1;
 			/* A failed scan may have discarded the index. Recover it read only.
 			 * Never present a previously formatted volume as empty. */
@@ -141,7 +165,7 @@ int sieffs_mount(sieffs_volume_t *vol, const sieffs_flash_t *flash, const sieffs
 	uint8_t b[8];
 	rec_loc_t loc;
 	uint32_t gen;
-	int r, damaged = 0, scan_damaged, refused = 0;
+	int r, damaged = 0, scan_damaged, refused = 0, pending = 0;
 
 	if (!vol)
 		return SIEFFS_ERR_INVAL;
@@ -185,12 +209,29 @@ int sieffs_mount(sieffs_volume_t *vol, const sieffs_flash_t *flash, const sieffs
 	 * (a read it refused is not one) leaves the volume read as it is, and read only: failing the
 	 * mount would fail every boot. */
 	r = st_scan(vol, 0);
-	if (!r && vol->repairs && !cfg->readonly) {
+	/* Before even FIT repairs. A pending stock operation can own an
+	 * unlisted file, so ordinary writes could reuse its name or id. */
+	if (!r && vol->nformatted && vol->layout != SIEFFS_LAYOUT_SGOLD) {
+		vol->verify_reads = 1;
+		pending = journal_pending(vol);
+		vol->verify_reads = 0;
+		if (pending)
+			vol->cfg.readonly = 1; /* also guard explicit format */
+	}
+	if (!r && vol->repairs && !vol->cfg.readonly) {
 		uint32_t errors = vol->read_errors;
 		r = st_scan(vol, 1);
 		if (r == SIEFFS_ERR_IO && vol->read_errors == errors) {
 			refused = 1;
 			r = st_scan(vol, 0);
+		}
+		/* The fix scan can read past an interrupted FIT entry. */
+		if (!r && vol->nformatted) {
+			vol->verify_reads = 1;
+			pending = journal_pending(vol);
+			vol->verify_reads = 0;
+			if (pending)
+				vol->cfg.readonly = 1;
 		}
 	}
 	if (r == SIEFFS_ERR_OVERFLOW || r == SIEFFS_ERR_IO)
@@ -247,7 +288,7 @@ int sieffs_mount(sieffs_volume_t *vol, const sieffs_flash_t *flash, const sieffs
 			vol->nformatted = 0;
 		return SIEFFS_OK;
 	}
-	vol->readonly = (uint8_t)(damaged || refused || cfg->readonly);
+	vol->readonly = (uint8_t)(damaged || refused || vol->cfg.readonly);
 	/* A read that failed may have hidden what a repair needs: nothing more is written. */
 	if (vol->read_errors)
 		vol->readonly = 1;
@@ -263,7 +304,7 @@ int sieffs_mount(sieffs_volume_t *vol, const sieffs_flash_t *flash, const sieffs
 	}
 	/* What a cut of power left of an operation of more records than one (obj_check): counted on
 	 * any volume, mended on one the mount may write to. */
-	if (!damaged && check_objects(vol))
+	if (!damaged && !pending && check_objects(vol))
 		return mount_failed(vol, SIEFFS_ERR_IO);
 	if (vol->read_errors)
 		vol->readonly = 1;

@@ -4131,7 +4131,7 @@ static int t_review4_files(void) {
 static uint32_t bad_off;
 static int bad_kind, bad_reads, flipped_scan;
 static int silent_read(sieffs_flash_t *f, uint32_t off, void *buf, uint32_t len) {
-	if (bad_kind == 5 && vol.verify_reads) {
+	if (bad_kind == 5 && bad_reads && vol.verify_reads) {
 		memset(buf, 0xFF, len); /* the whole repeat scan looks erased */
 		return 0;
 	}
@@ -4142,7 +4142,7 @@ static int silent_read(sieffs_flash_t *f, uint32_t off, void *buf, uint32_t len)
 		return 0;
 	}
 	int r = real_read(f, off, buf, len);
-	if (!r && bad_kind == 4 && vol.verify_reads && !flipped_scan && len) {
+	if (!r && bad_kind == 4 && bad_reads && vol.verify_reads && !flipped_scan && len) {
 		((uint8_t *)buf)[0] ^= 1;
 		flipped_scan = 1;
 	}

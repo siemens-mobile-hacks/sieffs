@@ -325,6 +325,8 @@ void sieffs_set_clock(sieffs_volume_t *vol, uint32_t fat_time);
  * or a file chain ending before its declared length leaves the volume read only,
  * as do multiple disconnected file headers. Stable corruption which resembles a
  * single interrupted operation cannot always be distinguished.
+ * An unresolved or malformed stock journal keeps the volume read only,
+ * including format. No FIT or object repairs precede the journal check.
  * SGOLD requires an intact formatted volume. It never repairs or writes, even
  * when cfg->readonly is zero. See doc/sgold.md for the supported object format.
  */

@@ -1607,22 +1607,6 @@ int sieffs_truncate(sieffs_file_t *file, uint32_t size) {
 
 /* ---------------------------------------------------------------- the mount's check */
 
-/* Whether the firmware's journal has an operation in progress (J1): its next boot completes it or
- * rolls it back from what is on the flash, which the check then leaves as it is. */
-static int journal_busy(const sieffs_volume_t *vol) {
-	rec_loc_t loc;
-	uint8_t e[2];
-	if (st_locate(vol, 1, &loc) || loc.size != 160)
-		return 0;
-	for (uint32_t i = 0; i < 20; i++) {
-		if (st_read_record(vol, &loc, 8 * i, e, 2))
-			return 1;
-		if (get16(e))
-			return get16(e) == 0x3333;
-	}
-	return 0;
-}
-
 /* The files the firmware's record 4 lists as open for writing (J1): ids up to the first FFFFFFFF.
  * Returns how many are in list, none when the record is not there or does not read. */
 static uint32_t open_files(const sieffs_volume_t *vol, uint32_t list[25]) {
@@ -1997,7 +1981,7 @@ int obj_check(sieffs_volume_t *vol, int fix) {
 	int n = 0, r, more, unsure = 0;
 	uint32_t errors = vol->read_errors, list[25], nlist;
 	vol->by_name = 1;
-	if (journal_busy(vol) || obj_hdr_read(vol, ROOT_ID, &hdr))
+	if (obj_hdr_read(vol, ROOT_ID, &hdr))
 		return 0;
 	/* The files the firmware was writing take the size the firmware's next boot gives them, and
 	 * keep the chain they have. */
