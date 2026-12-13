@@ -920,11 +920,11 @@ static int put_piece(sieffs_file_t *file, const sieffs_hdr_t *hdr, uint32_t piec
 		/* Check just the patch first. Identical patches need no surrounding
 		 * bytes. A changed patch only needs the prefix and suffix preserved. */
 		if (have && keep == plen && loc.size == plen && src) {
-			r = st_read_record(vol, &loc, begin, dst + begin, end - begin);
+			r = st_read_record(vol, &loc, begin, b, end - begin);
 			if (r)
 				return r;
-			if (!memcmp(dst + in_piece, src, n) &&
-			    (!pending || !memcmp(dst + begin, dst + vol->chunk_size, pending))) {
+			if (!memcmp(b + pending, src, n) &&
+			    (!pending || !memcmp(b, dst + begin, pending))) {
 				file->trunc = 0;
 				return SIEFFS_OK;
 			}
@@ -934,14 +934,18 @@ static int put_piece(sieffs_file_t *file, const sieffs_hdr_t *hdr, uint32_t piec
 			return r;
 		if (end < keep && (r = st_read_record(vol, &loc, end, dst + end, keep - end)))
 			return r;
-		memset(dst + keep, 0, plen - keep);
+		/* Pending bytes are already at their final offsets. Zero only
+		 * the gaps outside the patch, never the buffered range itself. */
+		if (keep < begin)
+			memset(dst + keep, 0, begin - keep);
+		uint32_t tail = keep > end ? keep : end;
+		if (tail < plen)
+			memset(dst + tail, 0, plen - tail);
 	}
-	if (pending)
-		memcpy(dst + begin, dst + vol->chunk_size, pending);
-	if (src)
-		memmove(dst + in_piece, src, n);
-	else
+	if (!src)
 		memset(dst + in_piece, 0, n);
+	else if (src != dst + in_piece)
+		memmove(dst + in_piece, src, n);
 	if (!partial && have) {
 		r = record_equal(vol, &loc, dst, plen);
 		if (r < 0)
@@ -1153,7 +1157,7 @@ int sieffs_read(sieffs_file_t *file, void *buf, uint32_t len) {
 			for (uint32_t i = 0; i < n; i++) {
 				uint32_t at = in + i;
 				if (at >= file->pend_off && at < file->pend_off + file->pend_len)
-					out[i] = file->piece[vol->chunk_size + at - file->pend_off];
+					out[i] = file->piece[at];
 				else if (piece * vol->chunk_size + at >= file->pend_old)
 					out[i] = 0;
 			}
@@ -1195,7 +1199,7 @@ int sieffs_write(sieffs_file_t *file, const void *buf, uint32_t len) {
 	/* Extending the same buffered range changes no links or on-flash state. */
 	if (file->pend_len && file->pos == file->pend_piece * vol->chunk_size + file->pend_off + file->pend_len &&
 	    len < vol->chunk_size - file->pend_off - file->pend_len) {
-		uint8_t *at = file->piece + vol->chunk_size + file->pend_len;
+		uint8_t *at = file->piece + file->pend_off + file->pend_len;
 		if (in)
 			memmove(at, in, len);
 		else
@@ -1296,7 +1300,7 @@ int sieffs_write(sieffs_file_t *file, const void *buf, uint32_t len) {
 				 * that wait already when the write goes on where they ended. */
 				if (!file->pend_len)
 					file->pend_old = old_size;
-				uint8_t *at = file->piece + vol->chunk_size + file->pend_len;
+				uint8_t *at = file->piece + in_piece;
 				if (in)
 					memmove(at, in + written, n);
 				else
@@ -1380,12 +1384,11 @@ static void drop_piece(sieffs_file_t *file) {
 
 /* Writes the piece waiting in the buffer, not the header. Refused, the piece is dropped. */
 static int flush_piece(sieffs_file_t *file, const sieffs_hdr_t *hdr) {
-	sieffs_volume_t *vol = file->vol;
 	uint32_t np;
 	int r;
 	if (!file->pend_len)
 		return SIEFFS_OK;
-	r = put_piece(file, hdr, file->pend_piece, file->pend_size, file->pend_off, file->piece + vol->chunk_size, file->pend_len,
+	r = put_piece(file, hdr, file->pend_piece, file->pend_size, file->pend_off, file->piece + file->pend_off, file->pend_len,
 	              file->pend_link, file->pend_link_next, file->pend_part, file->pend_data, file->pend_have, file->pend_old, &np);
 	if (r) {
 		drop_piece(file);

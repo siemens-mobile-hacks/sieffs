@@ -127,8 +127,8 @@ the stock firmware and node-sie-ffs read a volume the driver wrote.
   a new timestamp, requires a header record. When one write supplies an entire multi-piece
   replacement of the same size, the driver can retain the old chain after checking every
   byte. A difference or a split replacement takes the usual truncation path. A power cut
-  can leave the old file, an empty file or committed new data. The piece buffer is two pieces
-  (`sieffs_piece_size()`).
+  can leave the old file, an empty file or committed new data. Each writer buffers one
+  piece. Bytes waiting for a later write stay at their final offsets in that buffer.
 - **Names with a NUL unit.** A name is stored without a terminator (F6), so it can hold a NUL
   unit; the firmware has no API to make one, but one such file is in a stock S75 dump. The
   driver lists such a name cut at the NUL and cannot open it by path. It is left alone.

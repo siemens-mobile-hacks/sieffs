@@ -12,7 +12,7 @@
 #define NB     8u
 #define NSLOTS 4096u
 #define CHUNK  2048u
-#define SIEFFS_PIECE_MAX (2 * 4096u)   /* what sieffs_piece_size() asks of the largest piece */
+#define SIEFFS_PIECE_MAX 4096u   /* what sieffs_piece_size() asks of the largest piece */
 
 static int failures, checks, layout_under_test;
 static int script_failures(void);
@@ -3977,6 +3977,7 @@ static int t_scratch(void) {
 	char path[32];
 	cfg_of(&cfg, layout_under_test, 4096);
 	EQ(sieffs_scratch_size(), sizeof(scratch));
+	EQ(sieffs_piece_size(4096), sizeof(piece));
 	OK(format_sim(&sim, &cfg, RULES));
 	for (unsigned i = 0; i < sizeof(sizes) / sizeof(*sizes); i++) {
 		snprintf(path, sizeof(path), "/item%u", i);

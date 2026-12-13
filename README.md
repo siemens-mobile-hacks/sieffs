@@ -61,7 +61,7 @@ sieffs_mount(&vol, &flash, &cfg);          /* a volume that was never formatted 
 sieffs_set_clock(&vol, sieffs_fat_time(year, month, day, hour, min, sec));
 sieffs_mkdir(&vol, "/dir");
 sieffs_file_t f;
-uint8_t piece[sieffs_piece_size(cfg.chunk_size)];  /* two pieces: one a write composes in, one for a piece not complete yet */
+uint8_t piece[sieffs_piece_size(cfg.chunk_size)];  /* one piece per writer */
 sieffs_open(&vol, "/dir/file", SIEFFS_O_WRONLY | SIEFFS_O_CREAT, piece, &f);
 sieffs_write(&f, data, sizeof(data));
 sieffs_close(&f);

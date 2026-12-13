@@ -22,7 +22,7 @@ size_t sieffs_scratch_size(void) {
 }
 
 size_t sieffs_piece_size(uint32_t chunk_size) {
-	return 2 * chunk_size;   /* a piece to compose in, and one for the bytes waiting (W3) */
+	return chunk_size;
 }
 
 uint32_t sieffs_fat_time(uint32_t year, uint8_t month, uint8_t day, uint8_t hour, uint8_t min, uint8_t sec) {

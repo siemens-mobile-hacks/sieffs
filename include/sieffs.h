@@ -233,8 +233,7 @@ typedef struct sieffs_file {
 	uint8_t writing;
 	uint8_t trunc;      /* opened with SIEFFS_O_TRUNC over a file not truncated yet */
 	uint8_t dirty;      /* the header on the flash is not the file's */
-	uint8_t *piece;     /* sieffs_piece_size() bytes: the first piece's size is where a piece
-	                     * is composed, the second where the waiting bytes are kept; the caller's */
+	uint8_t *piece;     /* caller's buffer, waiting bytes at their final offsets */
 	uint32_t pend_piece;   /* the piece the waiting bytes belong to, */
 	uint32_t pend_off;     /* where they start in it, */
 	uint32_t pend_len;     /* and how many there are: none when 0 */
@@ -278,8 +277,7 @@ typedef struct sieffs_dir {
 	uint32_t gen;       /* the volume's when it was opened */
 } sieffs_dir_t;
 
-/* The scratch a configuration needs, and the piece buffer an open writing file needs: two
- * pieces, one to compose in and one for the bytes waiting for their piece to be complete. */
+/* Scratch per volume and one piece per open writer. */
 size_t sieffs_scratch_size(void);
 size_t sieffs_piece_size(uint32_t chunk_size);
 
