@@ -340,6 +340,36 @@ int main(int argc, char **argv) {
 		       sieffs_formatted(&vol), vol.readonly, vol.nrecords, vol.chunk_size, total, freeb, vol.repairs, vol.mended);
 		return 0;
 	}
+	if (!strcmp(argv[8], "stat") && argc == 10) {
+		if ((r = sieffs_stat(&vol, argv[9], &st)))
+			return fail("stat", r);
+		printf("size %u attributes %04x time %08x\n", st.size, st.attributes, st.time);
+		return 0;
+	}
+	read_bytes = programmed_bytes = erases = 0;
+	if (!strcmp(argv[8], "get") && argc == 11) {
+		r = sieffs_open(&vol, argv[9], SIEFFS_O_RDONLY, NULL, &f);
+		if (r)
+			return fail("open", r);
+		other = fopen(argv[10], ro ? "wbx" : "wb");
+		if (!other)
+			return fail("create the output file", -1);
+		buf = malloc(65536);
+		if (!buf)
+			return fail("allocate", -1);
+		while ((n = sieffs_read(&f, buf, 65536)) > 0) {
+			if (fwrite(buf, 1, (size_t)n, other) != (size_t)n) {
+				n = SIEFFS_ERR_IO;
+				break;
+			}
+		}
+		free(buf);
+		sieffs_close(&f);
+		if (fclose(other))
+			return fail("close output", -1);
+		report_io();
+		return n < 0 ? fail("read", (int)n) : 0;
+	}
 	if (ro) {
 		fprintf(stderr, "sieffsimg: image opened read-only\n");
 		return 1;
@@ -355,24 +385,6 @@ int main(int argc, char **argv) {
 		if (put_tree("/", argv[9]))
 			return 1;
 		return save(&im);
-	}
-	read_bytes = programmed_bytes = erases = 0;
-	if (!strcmp(argv[8], "get") && argc == 11) {
-		r = sieffs_open(&vol, argv[9], SIEFFS_O_RDONLY, NULL, &f);
-		if (r)
-			return fail("open", r);
-		other = fopen(argv[10], "wb");
-		if (!other)
-			return fail("create the output file", -1);
-		buf = malloc(65536);
-		if (!buf)
-			return fail("allocate", -1);
-		while ((n = sieffs_read(&f, buf, 65536)) > 0)
-			fwrite(buf, 1, (size_t)n, other);
-		sieffs_close(&f);
-		fclose(other);
-		report_io();
-		return n < 0 ? fail("read", (int)n) : 0;
 	}
 	if (!strcmp(argv[8], "put") && argc == 11) {
 		if (put_file(argv[9], argv[10]))
@@ -391,11 +403,6 @@ int main(int argc, char **argv) {
 		if ((r = sieffs_gc(&vol, 0)) < 0)
 			return fail("gc", r);
 		printf("reclaimed %d\n", r);
-	} else if (!strcmp(argv[8], "stat") && argc == 10) {
-		if ((r = sieffs_stat(&vol, argv[9], &st)))
-			return fail("stat", r);
-		printf("size %u attributes %04x time %08x\n", st.size, st.attributes, st.time);
-		return 0;
 	} else {
 		fprintf(stderr, "sieffsimg: unknown command\n");
 		return 2;

@@ -25,6 +25,10 @@ build/sieffsimg copy.bin 0x260000 0x20000 4 SGOLD FFS_B 1024 info
 build/sieffsimg copy.bin 0x260000 0x20000 4 SGOLD FFS_B 1024 ls
 ```
 
+The read commands are `info`, `obex-info`, `ls [PATH]`, `hash [PATH]`,
+`stat PATH` and `get PATH NEW_FILE`. Extraction from a read-only volume
+requires an unused output name and never replaces an existing file.
+
 For a split volume set `SIEFFSIMG_MAP` to a text file with the image offset of
 each block, in hexadecimal, one per line. The first column of the partition
 table is a NOR address, so subtract the device's mapped base first. Pass zero
