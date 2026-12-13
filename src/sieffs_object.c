@@ -870,20 +870,18 @@ static int truncate_first(sieffs_file_t *file, uint32_t target, const uint8_t *w
  * what waits in the file (SRC NULL: zeros): what is composed is its whole new content, plen
  * bytes. A piece beyond the chain's end gets its data record, then its part, then the link from
  * the record before, and
- * NEW_PART is its part's id. HDR is the file's header as far as its id goes; LINK and LINK_NEXT
- * are the chain where the piece hangs: the record whose next points to the part, and the part's
+ * NEW_PART is its part's id. LINK and PART are the record whose next points to the part and the part's
  * id when there is one, with its data record DATA_ID when it has one (HAVE). A truncation the
  * file was opened with has been ended before the chain was walked.
  */
-static int put_piece(sieffs_file_t *file, const sieffs_hdr_t *hdr, uint32_t piece, uint32_t plen, uint32_t in_piece,
-                     const uint8_t *src, uint32_t n, uint32_t link, uint32_t link_next, uint32_t part,
+static int put_piece(sieffs_file_t *file, uint32_t piece, uint32_t plen, uint32_t in_piece,
+                     const uint8_t *src, uint32_t n, uint32_t link, uint32_t part,
                      uint32_t data_id, int have, uint32_t old_size, uint32_t *new_part) {
 	sieffs_volume_t *vol = file->vol;
 	uint8_t *b = vol->scratch;
 	rec_loc_t loc;
 	int r;
 	*new_part = ID_NONE;
-	(void)link_next;
 	/* A piece of a file that is one piece long ends the file's truncation here, at its final
 	 * size; what the piece held is gone from the flash if it was cut away. */
 	if (file->trunc) {
@@ -958,7 +956,7 @@ static int put_piece(sieffs_file_t *file, const sieffs_hdr_t *hdr, uint32_t piec
 	if (have) {
 		r = st_write_record(vol, data_id, file->piece, plen);
 	} else if (!piece) {
-		r = st_write_record(vol, hdr->id + 1, file->piece, plen);
+		r = st_write_record(vol, file->id + 1, file->piece, plen);
 	} else {
 		/* A new piece: its data, then its part, then the link from the record before. */
 		part = obj_new_id(vol);
@@ -973,9 +971,9 @@ static int put_piece(sieffs_file_t *file, const sieffs_hdr_t *hdr, uint32_t piec
 			r = st_write_record(vol, part, b, PART_SIZE);
 		}
 		/* A file's header not written yet is written with its chain. */
-		if (!r && !(file->unlisted && link == hdr->id))
+		if (!r && !(file->unlisted && link == file->id))
 			r = st_locate(vol, link, &loc);
-		if (!r && !(file->unlisted && link == hdr->id))
+		if (!r && !(file->unlisted && link == file->id))
 			r = patch_link(vol, &loc, part);
 		/* Not linked, the piece goes again: nothing would lead to it. */
 		if (r) {
@@ -1032,12 +1030,12 @@ void obj_hint_get(sieffs_file_t *file) {
  * was freed or a chain cut (vol->cuts), or a part found there no more, sends the walk back to the
  * start. The piece found becomes the file's.
  */
-static uint32_t file_piece_record(sieffs_file_t *file, const sieffs_hdr_t *hdr, uint32_t piece, rec_loc_t *loc) {
+static uint32_t file_piece_record(sieffs_file_t *file, uint32_t piece, rec_loc_t *loc) {
 	sieffs_volume_t *vol = file->vol;
-	uint32_t k = 0, part = ID_NONE, next = hdr->next;
+	uint32_t k = 0, part = ID_NONE, next = file->next;
 	part_t p;
 	if (!piece)
-		return st_locate(vol, hdr->id + 1, loc) == SIEFFS_OK ? hdr->id + 1 : ID_NONE;
+		return st_locate(vol, file->id + 1, loc) == SIEFFS_OK ? file->id + 1 : ID_NONE;
 	/* The previous read already decoded this link. A write invalidates
 	 * seen_piece before we get here, even when it only grew the chain. */
 	if (!file->writing && file->seen_piece == file->walk_piece && file->walk_piece && file->walk_piece < piece) {
@@ -1103,8 +1101,6 @@ int sieffs_read(sieffs_file_t *file, void *buf, uint32_t len) {
 		}
 		file->seen_piece = ID_NONE;
 	}
-	hdr.id = file->id;
-	hdr.next = file->next;
 	if (!len || file->pos >= file->size)
 		return 0;
 	left = file->size - file->pos < len ? file->size - file->pos : len;
@@ -1121,7 +1117,7 @@ int sieffs_read(sieffs_file_t *file, void *buf, uint32_t len) {
 			loc.id = data_id;
 		} else {
 			uint32_t errors = vol->read_errors;
-			data_id = file_piece_record(file, &hdr, piece, &loc);
+			data_id = file_piece_record(file, piece, &loc);
 			/* Not found because something could not be read is not a piece that is not there. */
 			if (data_id == ID_NONE && vol->read_errors != errors)
 				return SIEFFS_ERR_IO;
@@ -1178,11 +1174,10 @@ int sieffs_read(sieffs_file_t *file, void *buf, uint32_t len) {
  * header is written by obj_flush().
  */
 static int grow(sieffs_file_t *file, uint32_t size);
-static int flush_piece(sieffs_file_t *file, const sieffs_hdr_t *hdr);
+static int flush_piece(sieffs_file_t *file);
 
 int sieffs_write(sieffs_file_t *file, const void *buf, uint32_t len) {
 	sieffs_volume_t *vol;
-	sieffs_hdr_t hdr;
 	uint32_t first, last, newsize, written = 0, part_of_1, link, link_next, np, start, old_size;
 	uint32_t walk_piece = 0, walk_part = ID_NONE, cuts;
 	const uint8_t *in = buf;
@@ -1213,11 +1208,10 @@ int sieffs_write(sieffs_file_t *file, const void *buf, uint32_t len) {
 	}
 	/* The writer owns the chain. Only truncate_first and flush need the
 	 * on-flash header, which can lag the handle by several pieces. */
-	hdr.id = file->id;
 	/* What waits goes to the flash first when the write does not go on where the waiting ended;
 	 * the header waits for the flush. */
 	if (file->pend_len && file->pos != file->pend_piece * vol->chunk_size + file->pend_off + file->pend_len) {
-		r = flush_piece(file, &hdr);
+		r = flush_piece(file);
 		if (r)
 			return r;
 	}
@@ -1242,13 +1236,11 @@ int sieffs_write(sieffs_file_t *file, const void *buf, uint32_t len) {
 	first = file->pos >> vol->chunk_shift;
 	last = (file->pos + len - 1) >> vol->chunk_shift;
 	/* The chain as the file has it now: the header on the flash is older where it is dirty. */
-	hdr.size = file->size;
-	hdr.next = file->next;
-	part_of_1 = hdr.next <= ID_MAX ? hdr.next : ID_NONE;
+	part_of_1 = file->next <= ID_MAX ? file->next : ID_NONE;
 	/* The record whose next links to a piece's part: the header for the first, else the part
 	 * of the piece before. */
-	link = hdr.id;
-	link_next = hdr.next;
+	link = file->id;
+	link_next = file->next;
 	/* The walk goes on from the piece the last read or write found, when that is before the first
 	 * piece written. Afterwards the file keeps the part of the piece before the last written,
 	 * which is there whether the last is written or waits. */
@@ -1261,7 +1253,7 @@ int sieffs_write(sieffs_file_t *file, const void *buf, uint32_t len) {
 				start = file->walk_piece + 1;
 				link = file->walk_part;
 				link_next = at.next;
-			} else if (first == 1 ? at.prev == hdr.id : at.prev >= FIRST_ID && at.prev <= ID_MAX && !(at.prev & 1)) {
+			} else if (first == 1 ? at.prev == file->id : at.prev >= FIRST_ID && at.prev <= ID_MAX && !(at.prev & 1)) {
 				/* The walk found the first piece written: the record before is its part's prev. */
 				start = first;
 				link = at.prev;
@@ -1280,7 +1272,7 @@ int sieffs_write(sieffs_file_t *file, const void *buf, uint32_t len) {
 			walk_part = link;
 		}
 		if (!piece) {
-			data_id = hdr.id + 1;
+			data_id = file->id + 1;
 		} else if (link_next <= ID_MAX) {
 			if (part_read(vol, link_next, &p))
 				return SIEFFS_ERR_IO;
@@ -1312,7 +1304,6 @@ int sieffs_write(sieffs_file_t *file, const void *buf, uint32_t len) {
 				file->pend_part = part;
 				file->pend_data = data_id;
 				file->pend_link = link;
-				file->pend_link_next = link_next;
 				file->pend_have = (uint8_t)have;
 				file->pos += len;
 				file->size = newsize;
@@ -1324,7 +1315,7 @@ int sieffs_write(sieffs_file_t *file, const void *buf, uint32_t len) {
 				hint_put(file);
 				return (int)len;   /* written needs no counting: the last piece takes the rest */
 			}
-			r = put_piece(file, &hdr, piece, plen, in_piece, in ? in + written : NULL, n, link, link_next, part, data_id, have,
+			r = put_piece(file, piece, plen, in_piece, in ? in + written : NULL, n, link, part, data_id, have,
 			              old_size, &np);
 			if (r) {
 				/* The file is what was written of it: its pieces up to this one, linked. */
@@ -1342,8 +1333,8 @@ int sieffs_write(sieffs_file_t *file, const void *buf, uint32_t len) {
 				part_of_1 = part;
 		}
 		if (!piece) {
-			link = hdr.id;
-			link_next = hdr.next;
+			link = file->id;
+			link_next = file->next;
 		} else {
 			/* A part just created ends the chain; an old one leads on. */
 			link = part;
@@ -1383,13 +1374,13 @@ static void drop_piece(sieffs_file_t *file) {
 }
 
 /* Writes the piece waiting in the buffer, not the header. Refused, the piece is dropped. */
-static int flush_piece(sieffs_file_t *file, const sieffs_hdr_t *hdr) {
+static int flush_piece(sieffs_file_t *file) {
 	uint32_t np;
 	int r;
 	if (!file->pend_len)
 		return SIEFFS_OK;
-	r = put_piece(file, hdr, file->pend_piece, file->pend_size, file->pend_off, file->piece + file->pend_off, file->pend_len,
-	              file->pend_link, file->pend_link_next, file->pend_part, file->pend_data, file->pend_have, file->pend_old, &np);
+	r = put_piece(file, file->pend_piece, file->pend_size, file->pend_off, file->piece + file->pend_off, file->pend_len,
+	              file->pend_link, file->pend_part, file->pend_data, file->pend_have, file->pend_old, &np);
 	if (r) {
 		drop_piece(file);
 		return r;
@@ -1414,7 +1405,7 @@ int obj_flush(sieffs_file_t *file) {
 	/* Between this check and inserting the entry only this file and GC
 	 * can write. A reclaim moves the record but preserves its id and slots. */
 	int use_slot = file->unlisted && file->seen == file->vol->changes && file->hint.free_entry.data != ID_NONE;
-	refused = flush_piece(file, &hdr);
+	refused = flush_piece(file);
 	if (file->trunc) {
 		if (refused)
 			return refused;

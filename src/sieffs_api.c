@@ -639,7 +639,7 @@ int sieffs_set_attr(sieffs_volume_t *vol, const char *path, uint16_t attributes)
 int sieffs_opendir(sieffs_volume_t *vol, const char *path, sieffs_dir_t *dir) {
 	path_t p;
 	sieffs_hdr_t hdr;
-	dir_it_t it;
+	rec_loc_t loc;
 	int r;
 	if (!vol || !vol->flash || !dir)
 		return SIEFFS_ERR_INVAL;
@@ -654,13 +654,16 @@ int sieffs_opendir(sieffs_volume_t *vol, const char *path, sieffs_dir_t *dir) {
 		return r;
 	if (!is_dir(&hdr))
 		return SIEFFS_ERR_NOTDIR;
-	if ((r = dir_start(vol, &hdr, &it)))
+	/* Validate the record here. readdir reads each entry on demand. */
+	if ((r = st_locate(vol, hdr.id + 1, &loc)))
 		return r;
+	if (loc.size != DIR_RECORD)
+		return SIEFFS_ERR_INVAL;
 	dir->vol = vol;
 	dir->id = hdr.id;
-	dir->data_id = it.data_id;
-	dir->next_part = it.next_part;
-	dir->entry = it.entry;
+	dir->data_id = hdr.id + 1;
+	dir->next_part = hdr.next;
+	dir->entry = 0;
 	dir->open = 1;
 	dir->gen = vol->gen;
 	return SIEFFS_OK;

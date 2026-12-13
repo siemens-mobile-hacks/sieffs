@@ -240,7 +240,6 @@ typedef struct sieffs_file {
 	                        * records around them, as the write that left them found them */
 	uint32_t pend_data;
 	uint32_t pend_link;
-	uint32_t pend_link_next;
 	uint32_t pend_size;    /* the piece's length */
 	uint8_t pend_have;
 	uint32_t walk_piece;   /* a piece of the chain and its part, where the last read or write found
