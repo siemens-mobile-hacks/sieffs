@@ -956,9 +956,10 @@ static int reclaim(sieffs_volume_t *vol, uint32_t src, uint32_t mode) {
 						r = SIEFFS_ERR_TOOBIG;
 						break;
 					}
-					r = st_read_record(vol, &loc, 0, vol->scratch, size);
+					uint8_t *move = vol->scratch + SCRATCH_IMAGE;
+					r = st_read_record(vol, &loc, 0, move, size);
 					if (!r)
-						r = st_write_record(vol, id, vol->scratch, size);
+						r = st_write_record(vol, id, move, size);
 				}
 			}
 			if (step > off)
@@ -1216,8 +1217,9 @@ static int program_data(sieffs_volume_t *vol, uint32_t bi, uint32_t fit, uint32_
 			len = step;
 		if (len & 1) {
 			/* An odd tail is programmed with one erased byte more: the flash takes words. */
-			for (uint32_t i = 0; i < len; i++)
-				image[i] = src[i];
+			/* During GC the source is already in image. Only this final
+			 * fragment remains, so the preceding bytes can be reused. */
+			memmove(image, src, len);
 			image[len] = 0xFF;
 			src = image;
 			len++;
@@ -1236,8 +1238,12 @@ static int program_data(sieffs_volume_t *vol, uint32_t bi, uint32_t fit, uint32_
 		 * that every program has an even address and length, as the flash takes them. */
 		start = run.addr & ~1u;
 		span = fit - start;
-		for (uint32_t i = 0; i < span; i++)
-			image[i] = 0xFF;
+		/* A reclaim also holds its input in image. The inline tail
+		 * occupies at most 512 bytes. Build its padded slots in an
+		 * unused 1 KiB region, before the tail if there was a head. */
+		if (!head)
+			image += ELKA_REGION;
+		memset(image, 0xFF, span);
 		for (uint32_t o = 0; o < n; o += ELKA_DATA) {
 			run_of(vol, fit, size, o, &run);
 			for (uint32_t i = 0; i < run.len; i++)
@@ -1276,6 +1282,8 @@ int st_write_record(sieffs_volume_t *vol, uint32_t id, const void *data, uint32_
 	uint8_t ent[16];
 	sieffs_block_t *b;
 
+	if (len > REC_MAX)
+		return SIEFFS_ERR_TOOBIG;
 	if (id > ID_MAX || !size_ok(vol, len))
 		return SIEFFS_ERR_INVAL;
 	r = st_writable(vol);
@@ -1283,14 +1291,6 @@ int st_write_record(sieffs_volume_t *vol, uint32_t id, const void *data, uint32_
 		return r;
 	vol->changes++;
 	uint32_t before_place = vol->changes;
-	/* The bytes are often composed in the scratch, which a reclaim uses to move records with:
-	 * they wait in their own part of it until the record is written. A reclaim's own records
-	 * are not staged: placing them runs no reclaim, and they would wait where the record that
-	 * ran the reclaim waits. */
-	if (!vol->in_gc && (const uint8_t *)data >= vol->scratch && (const uint8_t *)data < vol->scratch + SCRATCH_IN) {
-		memcpy(vol->scratch + SCRATCH_IN, data, len);
-		data = vol->scratch + SCRATCH_IN;
-	}
 	have_old = index_get(vol, id, &old);
 	/* A new id needs a slot of the index: refused before anything is written, or the volume
 	 * would hold more records than the next mount can index. */
@@ -1503,7 +1503,7 @@ int st_patch_record(sieffs_volume_t *vol, const rec_loc_t *loc, uint32_t off, co
 	int r = st_writable(vol);
 	if (r)
 		return r;
-	if (off > loc->size || len > loc->size - off)
+	if (off > loc->size || len > loc->size - off || len > REC_MAX)
 		return SIEFFS_ERR_INVAL;
 	vol->changes++;
 	r = st_read_record(vol, loc, off, image, len);

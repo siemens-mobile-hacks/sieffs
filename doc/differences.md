@@ -139,10 +139,9 @@ the stock firmware and node-sie-ffs read a volume the driver wrote.
 - **Sizes.** A record is at most 4096 bytes, so a piece size of at most 4096, and a name at most
   126 UTF-16 units, as the firmware's. A file is at most 2 GiB less one byte, and its chain
   needs two ids per piece it has, of the 65536 ids a volume has. The driver's scratch is
-  `sieffs_scratch_size()` bytes, 12,352: a record being composed or moved, a header or image,
-  and the bytes a write was given, kept apart so that a reclaim the write's own placing runs
-  does not overwrite them. A fixed buffer of 8 KiB is too small; a smaller scratch is refused at
-  the mount (`SIEFFS_ERR_OVERFLOW`).
+  `sieffs_scratch_size()` bytes (8 KiB). One 4 KiB record holds pending data while
+  the second holds a record being reclaimed or a program image. Mount refuses a smaller
+  buffer (`SIEFFS_ERR_OVERFLOW`).
 - **A file's data stops a little before the volume's limit.** A data record is refused
   (`SIEFFS_ERR_NOSPC`) when it would leave less than the room of two headers and four parts
   below `vol->capacity_usable`: the writes that end a file, its header and its last parts, and a

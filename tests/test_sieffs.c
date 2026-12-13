@@ -28,7 +28,7 @@ static const char *group;
 
 static uint32_t keys[NSLOTS], vals[NSLOTS];
 static sieffs_block_t blocks[NB];
-static uint8_t scratch[16384], piece[SIEFFS_PIECE_MAX];
+static uint8_t scratch[SCRATCH_SIZE], piece[SIEFFS_PIECE_MAX];
 static sieffs_volume_t vol;
 
 static void cfg_of(sieffs_config_t *cfg, sieffs_layout_t layout, uint32_t chunk) {
@@ -3968,6 +3968,34 @@ static int t_io_cost(void) {
 	return 0;
 }
 
+/* Reclaim uses the same buffer for the source record and the program image.
+ * Exercise inline-only, mixed and odd-sized records with the exact allocation. */
+static int t_scratch(void) {
+	sieffs_config_t cfg;
+	nor_sim_t sim;
+	static const uint32_t sizes[] = {1, 511, 512, 513, 1025, 1536, 3584, 4095, 4096};
+	char path[32];
+	cfg_of(&cfg, layout_under_test, 4096);
+	EQ(sieffs_scratch_size(), sizeof(scratch));
+	OK(format_sim(&sim, &cfg, RULES));
+	for (unsigned i = 0; i < sizeof(sizes) / sizeof(*sizes); i++) {
+		snprintf(path, sizeof(path), "/item%u", i);
+		put(path, NULL, sizes[i]);
+	}
+	put("/dead", NULL, 4096);
+	OK(sieffs_unlink(&vol, "/dead"));
+	EQ(sieffs_gc(&vol, 0) > 0, 1);
+	OK(sieffs_mount(&vol, &sim.flash, &cfg));
+	EQ(vol.mended, 0);
+	for (unsigned i = 0; i < sizeof(sizes) / sizeof(*sizes); i++) {
+		snprintf(path, sizeof(path), "/item%u", i);
+		EQ(verify(path, sizes[i]), 1);
+	}
+	FIRMWARE_TAKES(&sim, &cfg, 1);
+	sim_free(&sim);
+	return 0;
+}
+
 static int t_rewrite(void) {
 	sieffs_config_t cfg;
 	nor_sim_t sim;
@@ -4010,7 +4038,7 @@ static int t_rewrite(void) {
 
 typedef int (*test_fn)(void);
 static const struct { const char *name; test_fn fn; } tests[] = {
-	{"rewrite", t_rewrite}, {"io_cost", t_io_cost}, {"empty", t_empty}, {"files", t_files}, {"dirs", t_dirs}, {"many", t_many},
+	{"scratch", t_scratch}, {"rewrite", t_rewrite}, {"io_cost", t_io_cost}, {"empty", t_empty}, {"files", t_files}, {"dirs", t_dirs}, {"many", t_many},
 	{"writable_space", t_writable_space},
 	{"full", t_full}, {"used", t_used}, {"tiny", t_tiny}, {"small", t_small}, {"space", t_space}, {"cost", t_cost}, {"walk", t_walk}, {"perf", t_perf}, {"power", t_power},
 	{"mount", t_mount}, {"order", t_order}, {"fill", t_fill}, {"index", t_index}, {"ids", t_ids}, {"shrink", t_shrink}, {"check", t_check},
