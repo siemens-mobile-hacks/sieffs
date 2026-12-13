@@ -2468,10 +2468,32 @@ static int t_fold(void) {
 	nor_sim_t sim;
 	sieffs_name_t a, b;
 	group = "fold";
-	/* Every run of the table folds its first unit by its delta. */
+	/* Compare every code unit with the firmware table, including
+	 * gaps between runs. Check the hash reduction against division. */
+	uint32_t run = 0;
+	for (uint32_t c = 0; c <= 0xffff; c++) {
+		while (run < sieffs_case_folding_n && c > (uint16_t)sieffs_case_folding[run][1])
+			run++;
+		uint16_t folded = (uint16_t)c;
+		if (run < sieffs_case_folding_n) {
+			const int16_t *row = sieffs_case_folding[run];
+			if (c >= (uint16_t)row[0] && (c - (uint16_t)row[0]) % row[2] == 0)
+				folded = (uint16_t)(c + row[3]);
+		}
+		EQ(nm_fold((uint16_t)c), folded);
+	}
 	for (uint32_t i = 0; i < sieffs_case_folding_n; i++) {
-		uint16_t first = (uint16_t)sieffs_case_folding[i][0];
-		EQ(nm_fold(first), (uint16_t)(first + sieffs_case_folding[i][3]));
+		int step = sieffs_case_folding[i][2];
+		EQ(step == 1 || step == 2, 1);
+	}
+	uint32_t sum = 0, prev = 0;
+	for (uint32_t i = 0; i < SIEFFS_NAME_MAX; i++) {
+		a.units[i] = (uint16_t)(i * 65497u);
+		uint32_t c = nm_fold(a.units[i]);
+		sum += sieffs_hash_table[c & 63] ^ (c << (prev & 7));
+		prev = c;
+		uint32_t hash = sum % 64567;
+		EQ(nm_hash(a.units, i + 1), hash ? hash : 1);
 	}
 	EQ(nm_fold(0xFF21), 0xFF41);
 	EQ(nm_fold(0xFF3A), 0xFF5A);

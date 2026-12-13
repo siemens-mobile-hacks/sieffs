@@ -6,11 +6,12 @@
 #include "sieffs_internal.h"
 
 static int forbidden(uint16_t c) {
-	static const uint16_t bad[] = {'\\', '/', ':', '*', '?', '"', '<', '>', '|'};
-	for (uint32_t i = 0; i < sizeof(bad) / sizeof(bad[0]); i++)
-		if (c == bad[i])
-			return 1;
-	return 0;
+	switch (c) {
+	case '\\': case '/': case ':': case '*': case '?': case '"': case '<': case '>': case '|':
+		return 1;
+	default:
+		return 0;
+	}
 }
 
 /* Whether a name is one the firmware takes: not empty, not too long (F5), no control character
@@ -33,9 +34,10 @@ int nm_from_utf8_n(const char *utf8, uint32_t len, sieffs_name_t *name) {
 	for (uint32_t i = 0; i < size;) {
 		uint32_t c, rest, min;
 		if (s[i] < 0x80) {
-			c = s[i++];
-			rest = 0;
-			min = 0;
+			if (n == SIEFFS_NAME_MAX)
+				return SIEFFS_ERR_NAMETOOLONG;
+			name->units[n++] = s[i++];
+			continue;
 		} else if ((s[i] & 0xE0) == 0xC0) {
 			c = s[i] & 0x1F;
 			rest = 1;
@@ -117,6 +119,9 @@ void nm_to_utf8(const uint16_t *units, uint32_t len, char *utf8, uint32_t cap) {
 
 /* The last run from or below c: binary search over the runs, which are in order. */
 uint16_t nm_fold(uint16_t c) {
+	/* The only ASCII run in the firmware table is A through Z. */
+	if (c < 128)
+		return c >= 'A' && c <= 'Z' ? c + ('a' - 'A') : c;
 	uint32_t low = 0, high = sieffs_case_folding_n;
 	const int16_t *run;
 	while (low < high) {
@@ -129,8 +134,9 @@ uint16_t nm_fold(uint16_t c) {
 	if (!low)
 		return c;
 	run = sieffs_case_folding[low - 1];
+	/* All firmware runs have step one or two, checked by t_fold. */
 	/* The bounds are code units: the table keeps them in its signed type, beside the deltas. */
-	if (c > (uint16_t)run[1] || (c - (uint16_t)run[0]) % run[2])
+	if (c > (uint16_t)run[1] || ((c - (uint16_t)run[0]) & (run[2] - 1)))
 		return c;
 	return (uint16_t)(c + run[3]);
 }
@@ -143,7 +149,13 @@ uint16_t nm_hash(const uint16_t *units, uint32_t len) {
 		sum += sieffs_hash_table[c & 0x3F] ^ (c << (previous & 7));
 		previous = c;
 	}
-	sum %= 64567;
+	/* ARM926 has a widening multiply but no divide. Rounding the
+	 * reciprocal down underestimates the quotient by at most one. */
+	const uint32_t divisor = 64567;
+	uint32_t q = (uint32_t)((uint64_t)sum * ((1ULL << 32) / divisor) >> 32);
+	sum -= q * divisor;
+	if (sum >= divisor)
+		sum -= divisor;
 	return (uint16_t)(sum ? sum : 1);
 }
 
@@ -162,7 +174,7 @@ int nm_equal(const uint16_t *a, uint32_t alen, const uint16_t *b, uint32_t blen)
 	if (alen != blen)
 		return 0;
 	for (uint32_t i = 0; i < alen; i++)
-		if (nm_fold(a[i]) != nm_fold(b[i]))
+		if (a[i] != b[i] && nm_fold(a[i]) != nm_fold(b[i]))
 			return 0;
 	return 1;
 }
