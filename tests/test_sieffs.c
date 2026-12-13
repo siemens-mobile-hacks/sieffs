@@ -4125,6 +4125,13 @@ static const struct { const char *name; test_fn fn; } tests[] = {
 int main(int argc, char **argv) {
 	const char *only = argc > 1 ? argv[1] : NULL;
 	int layouts = getenv("SIEFFS_TEST_ELKA_ONLY") ? 1 << SIEFFS_LAYOUT_ELKA : 3;
+	if (getenv("SIEFFS_TEST_SGOLD2_ONLY")) {
+		if (getenv("SIEFFS_TEST_ELKA_ONLY")) {
+			fprintf(stderr, "Choose at most one test layout\n");
+			return 2;
+		}
+		layouts = 1 << SIEFFS_LAYOUT_SGOLD2;
+	}
 	setvbuf(stdout, NULL, _IONBF, 0);
 	for (sieffs_layout_t layout = SIEFFS_LAYOUT_ELKA; layout <= SIEFFS_LAYOUT_SGOLD2; layout++) {
 		if (!(layouts & 1 << layout))
