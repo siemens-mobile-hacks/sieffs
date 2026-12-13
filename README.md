@@ -25,6 +25,7 @@ wanted.
     make test       the host tests (tests/, with the NOR simulator tests/nor_sim.c), ASan/UBSan
     make bench      readable tables of CPU time, flash traffic and erases for each layout
     make bench-csv  raw benchmark results, with CPU ns per run and total flash counters
+    make bench-arm  ARM926EJ-S object, RAM and stack sizes (arm-none-eabi GCC and binutils)
     make img        build/sieffsimg, the driver on an image of a volume (tools/sieffsimg.c)
 
 `make bench` also compares flash traffic with recorded EL71 and S75 firmware runs.
@@ -34,6 +35,10 @@ driver. For each missing dump it labels and uses the saved Sieffs results from
 [`io.csv`](tests/stock/io.csv). Negative percentages mean fewer bytes than stock.
 CPU times are host measurements. See [the benchmark procedure](tests/stock/README.md#read-and-write-benchmarks)
 to measure stock firmware again.
+
+`make bench-arm` uses ARM state and `-Os`. Override the tool prefix with `CROSS_COMPILE`.
+Stack numbers are per function and exclude callees and interrupt handlers. See the
+[embedded results](tests/stock/embedded.md) for FW89 measurements and allocation changes.
 
 ## Use
 

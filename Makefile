@@ -59,3 +59,7 @@ bench: build/bench
 
 bench-csv: build/bench
 	@build/bench
+
+.PHONY: bench-arm
+bench-arm:
+	@sh tests/arm-size.sh
