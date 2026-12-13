@@ -2103,7 +2103,7 @@ static int t_perf(void) {
 			OK(perf_put(path, 300 + (i * 997u) % 6000u, seed++));
 		}
 	}
-	cost_ok("a file written to an empty volume", &c, 300, 40 * nb);
+	cost_ok("a file written to an empty volume", &c, 300, 10 * nb);
 
 	/* Filled to a tenth free with files of 20 KiB, then rewritten, deleted and written anew. */
 	cost_start(&c);
@@ -2114,7 +2114,7 @@ static int t_perf(void) {
 		snprintf(path, sizeof path, "/d%u/big%u", i % 30, i);
 		OK(perf_put(path, 20000, seed++));
 	}
-	cost_ok("a file of 20 KiB written to fill the volume", &c, 500, 150 * nb);
+	cost_ok("a file of 20 KiB written to fill the volume", &c, 500, 35 * nb);
 	cost_start(&c);
 	for (uint32_t i = 0; i < 600; i++, c.ops++) {
 		uint32_t d = (i * 7u) % 30, k = (i * 13u) % 50;
@@ -2124,7 +2124,7 @@ static int t_perf(void) {
 		else
 			OK(perf_put(path, 300 + (i * 991u) % 6000u, seed++));
 	}
-	cost_ok("a file rewritten or deleted in a full volume", &c, 300, 40 * nb);
+	cost_ok("a file rewritten or deleted in a full volume", &c, 300, 10 * nb);
 
 	/* The mount of what is there now, per record. */
 	sieffs_unmount(&vol);
@@ -2159,7 +2159,7 @@ static int t_perf(void) {
 		snprintf(path, sizeof path, "/many/new%u", i);
 		OK(perf_put(path, 10, seed++));
 	}
-	cost_ok("a file created in a directory of 600", &c, PERF_CREATE_READS, 40 * nb);
+	cost_ok("a file created in a directory of 600", &c, PERF_CREATE_READS, 7 * nb);
 	/* Listed: an entry, its header. */
 	{
 		sieffs_dir_t d;

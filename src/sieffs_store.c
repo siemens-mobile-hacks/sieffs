@@ -809,17 +809,10 @@ static int format_block_as(sieffs_volume_t *vol, uint32_t bi, uint32_t count) {
 
 /* ---------------------------------------------------------------- place and reclaim */
 
-/* Whether a record of the size fits in what a block has between its data and its FIT. */
-static int fits(const sieffs_volume_t *vol, const sieffs_block_t *b, uint32_t size) {
-	/* The record's entry and data slots must stay above the data area, with one entry's
-	 * place left free: the firmware never fills a block to its last slot (every block of the
-	 * stock dumps keeps one slot, 0x20 bytes on the EL71 and 0x10 on the S75), and a block
-	 * without it stalls it. */
-	/* The entry alone can be more than what is left of the block's index: then the difference
-	 * below would wrap, and say the block fits. */
-	if (b->fit_next < st_fit_size(vol, size) + unit(vol))
-		return 0;
-	return b->fit_next - st_fit_size(vol, size) - unit(vol) >= b->data_end + data_size(vol, size);
+/* NEED includes the unused slot the firmware requires below the FIT.
+ * Check the order before subtracting, even on a damaged block. */
+static int fits(const sieffs_block_t *b, uint32_t need) {
+	return b->fit_next >= b->data_end && b->fit_next - b->data_end >= need;
 }
 
 /* The block a reclaim takes (B2): the one with the most to gain, the least erased first of equals;
@@ -1020,26 +1013,25 @@ static int fw_counts(const sieffs_volume_t *vol, uint32_t x, uint32_t bi, uint32
  * firmware's choice of the block to reclaim, can make it fail.
  */
 static int fw_room_kept(const sieffs_volume_t *vol, uint32_t bi, uint32_t size) {
-	uint32_t n = vol->flash->nblocks, best = n, best_free = 0, free, live, ties = 0;
-	for (uint32_t x = 0; x < n; x++) {
+	/* Only a unique freest block can exclude its own live bytes.
+	 * When the leader changes, include the previous leader again. */
+	uint32_t best_free = 0, leader = 0, largest = 0;
+	for (uint32_t x = 0; x < vol->flash->nblocks; x++) {
+		uint32_t free, live;
 		if (!fw_counts(vol, x, bi, size, &free, &live))
 			continue;
-		if (best == n || free > best_free) {
-			best = x;
+		if (free > best_free) {
 			best_free = free;
-			ties = 0;
-		} else if (free == best_free) {
-			ties++;
+			uint32_t old = leader;
+			leader = live;
+			live = old;
+		} else if (free == best_free && leader > live) {
+			live = leader;
 		}
+		if (live > largest)
+			largest = live;
 	}
-	/* Of blocks with equal room the firmware takes the first in its own order. */
-	for (uint32_t x = 0; x < n; x++) {
-		if ((x == best && !ties) || !fw_counts(vol, x, bi, size, &free, &live))
-			continue;
-		if (live > best_free)
-			return 0;
-	}
-	return 1;
+	return largest <= best_free;
 }
 
 /* The room an empty block has for records, as fits() counts it. */
@@ -1057,9 +1049,9 @@ static uint32_t room_needed(const sieffs_volume_t *vol, uint32_t size) {
  * as wear levelling wants; else the fullest block that fits it, the least erased of equals, as the
  * firmware's moves find theirs (B1), and the empty block only when no other fits.
  */
-static int place_moved(const sieffs_volume_t *vol, uint32_t size, uint32_t *block) {
+static int place_moved(const sieffs_volume_t *vol, uint32_t need, uint32_t *block) {
 	uint32_t n = vol->flash->nblocks, best = n, best_free = 0;
-	int spare_fits = vol->spare != 0xFFFF && fits(vol, &vol->blocks[vol->spare], size);
+	int spare_fits = vol->spare != 0xFFFF && fits(&vol->blocks[vol->spare], need);
 	if (vol->in_gc == GC_TO_SPARE && spare_fits) {
 		*block = vol->spare;
 		return SIEFFS_OK;
@@ -1068,7 +1060,7 @@ static int place_moved(const sieffs_volume_t *vol, uint32_t size, uint32_t *bloc
 	for (uint32_t bi = 0; bi < n; bi++) {
 		const sieffs_block_t *b = &vol->blocks[bi];
 		uint32_t free;
-		if (!(b->flags & SIEFFS_BF_FORMATTED) || (b->flags & SIEFFS_BF_GC) || bi == vol->spare || !fits(vol, b, size))
+		if (!(b->flags & SIEFFS_BF_FORMATTED) || (b->flags & SIEFFS_BF_GC) || bi == vol->spare || !fits(b, need))
 			continue;
 		free = b->fit_next - b->data_end;
 		if (best == n || free < best_free || (free == best_free && b->erase_count < vol->blocks[best].erase_count)) {
@@ -1128,59 +1120,58 @@ static int reclaim_helps(const sieffs_volume_t *vol, uint32_t size) {
  */
 static int place(sieffs_volume_t *vol, uint32_t size, uint32_t *block) {
 	uint32_t n = vol->flash->nblocks;
+	uint32_t need = room_needed(vol, size);
 	if (vol->in_gc)
-		return place_moved(vol, size, block);
+		return place_moved(vol, need, block);
 	/* Two reclaims may be needed before a block other than the empty one has room: the first
 	 * makes a block empty, the second moves the next block's live records into it and erases
 	 * that block, which is the empty one from then on. */
 	for (int pass = 0; pass < 3; pass++) {
-		uint32_t best = n, best_free = 0, empty = 0, dead = 0;
-		sieffs_block_t *spare = NULL;
+		uint32_t best = n, best_free = 0, empty = 0, dead = 0, largest = 0;
 		int r;
-		WORK(n);
-		for (uint32_t bi = 0; bi < n; bi++) {
-			sieffs_block_t *b = &vol->blocks[bi];
-			if (!(b->flags & SIEFFS_BF_FORMATTED))
-				continue;
-			if (b->nentries)
-				dead |= b->dead_bytes ? 1u : 0u;
-			else {
-				empty++;
-				spare = b;
-			}
-		}
-		/* The one empty block of the volume is kept while another block has dead records to
-		 * reclaim: it is where a reclaim puts what it moves. */
-		dead &= empty == 1u;
-		/* The fullest block is chosen first and then checked, as the firmware checks the block it
-		 * chose (W6): when it keeps the room, it is the one the check of every block would choose
-		 * too, the first of the least free room among those that keep it; only when it does not
-		 * are the others checked. */
+		/* Count the spares while choosing the fullest block. Only retry
+		 * with per-candidate checks if the first choice cannot be used. */
 		for (int checked = 0; checked < 2; checked++) {
 			best = n;
 			WORK(n);
 			for (uint32_t bi = 0; bi < n; bi++) {
-				sieffs_block_t *b = &vol->blocks[bi];
-				uint32_t free;
-				if (!(b->flags & SIEFFS_BF_FORMATTED) || (b->flags & SIEFFS_BF_GC) || !fits(vol, b, size))
+				const sieffs_block_t *b = &vol->blocks[bi];
+				if (!(b->flags & SIEFFS_BF_FORMATTED))
 					continue;
-				if (dead && b == spare)
-					continue;
-				if (checked && !fw_room_kept(vol, bi, size))
-					continue;
-				free = b->fit_next - b->data_end;
-				if (best == n || free < best_free ||
-				    (free == best_free && b->erase_count < vol->blocks[best].erase_count)) {
-					best = bi;
-					best_free = free;
+				if (!checked) {
+					empty += !b->nentries;
+					dead |= b->dead_bytes;
+					if (b->valid_bytes > largest)
+						largest = b->valid_bytes;
 				}
-			}
-			if (best != n && (checked || fw_room_kept(vol, best, size))) {
-				*block = best;
-				return SIEFFS_OK;
+				if ((b->flags & SIEFFS_BF_GC) || !fits(b, need))
+					continue;
+				uint32_t free = b->fit_next - b->data_end;
+				if (best != n && (free > best_free ||
+				    (free == best_free && b->erase_count >= vol->blocks[best].erase_count)))
+					continue;
+				if (checked && ((dead && empty == 1 && !b->nentries) || !fw_room_kept(vol, bi, size)))
+					continue;
+				best = bi;
+				best_free = free;
 			}
 			if (best == n)
 				break;
+			const sieffs_block_t *chosen = &vol->blocks[best];
+			if (!checked) {
+				/* Leave the last empty block for a reclaim (B2). Any
+				 * remaining empty block can hold all live bytes of any
+				 * other block if both bounds below hold (W6). */
+				int taking_empty = !chosen->nentries;
+				if (dead && empty == 1 && taking_empty)
+					continue;
+				uint32_t room = empty_room(vol);
+				if ((empty == (uint32_t)taking_empty || largest > room ||
+				     chosen->valid_bytes + st_cost(vol, size) > room) && !fw_room_kept(vol, best, size))
+					continue;
+			}
+			*block = best;
+			return SIEFFS_OK;
 		}
 		if (!reclaim_helps(vol, size))
 			return SIEFFS_ERR_NOSPC;
