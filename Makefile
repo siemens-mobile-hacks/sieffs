@@ -100,6 +100,7 @@ build/sgold-pack: tools/sgold_pack.c $(SRC) include/sieffs.h src/sieffs_internal
 .PHONY: test-sgold-pack
 test-sgold-pack: build/sgold-pack build/sieffsimg
 	python3 tests/test_sgold_pack.py
+	python3 tests/sgold_edit.py
 
 .PHONY: test-journal
 test-journal:

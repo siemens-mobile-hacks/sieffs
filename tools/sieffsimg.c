@@ -15,11 +15,13 @@
  * write; with SIEFFSIMG_RO set, nothing is, and the mount repairs nothing. SIEFFSIMG_SCAN_FIRST
  * is the block the phone's block table lists first (sieffs_config_t.scan_first);
  * SIEFFSIMG_ID_LIMIT the ids the firmware's index holds for the volume (sieffs_config_t.id_limit).
+ * SGOLD edits require SIEFFSIMG_SGOLD_OUT naming a new image. The source always stays read-only.
  * SIEFFSIMG_CUT=N cuts the power after N flash operations (programs and erases, the mount's
  * included): every one after fails, and the image is written back as the cut left it; the tool
  * tells how many operations ran.
  */
 #include <dirent.h>
+#include <errno.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -36,6 +38,7 @@ static sieffs_volume_t vol;
 typedef struct image {
 	uint8_t *data;
 	FILE *file;
+	const char *output;
 	long size;
 	uint32_t *blocks;   /* where each block is in the image: SIEFFSIMG_MAP, else one run from OFFSET */
 } image_t;
@@ -250,6 +253,17 @@ static int put_tree(const char *path, const char *host) {
 static int save(image_t *im) {
 	if (getenv("SIEFFSIMG_RO"))
 		return 0;
+	if (im->output) {
+		FILE *out = fopen(im->output, "wbx");
+		if (!out)
+			return fail("create new SGOLD image", -1);
+		int bad = fwrite(im->data, 1, (size_t)im->size, out) != (size_t)im->size;
+		if (fclose(out) || bad) {
+			remove(im->output);
+			return fail("write SGOLD image", -1);
+		}
+		return 0;
+	}
 	if (fseek(im->file, 0, SEEK_SET) || fwrite(im->data, 1, (size_t)im->size, im->file) != (size_t)im->size)
 		return fail("write the image", -1);
 	return 0;
@@ -263,12 +277,17 @@ static void at_exit(void) {
 		save(saved_im);
 }
 
-static int number(const char *s) {
-	return (int)strtoul(s, NULL, 0);
+static uint32_t number(const char *s) {
+	char *end;
+	errno = 0;
+	unsigned long long value = strtoull(s, &end, 0);
+	if (errno || end == s || *end || value > UINT32_MAX || *s < '0' || *s > '9')
+		exit(fail("invalid numeric argument", -1));
+	return (uint32_t)value;
 }
 
 int main(int argc, char **argv) {
-	image_t im;
+	static image_t im;
 	sieffs_flash_t flash;
 	sieffs_config_t cfg;
 	sieffs_stat_t st;
@@ -282,14 +301,18 @@ int main(int argc, char **argv) {
 		fprintf(stderr, "usage: sieffsimg IMAGE OFFSET BLOCK_SIZE NBLOCKS ELKA|SGOLD2|SGOLD NAME CHUNK COMMAND [ARGS]\n");
 		return 2;
 	}
+	const char *output = getenv("SIEFFSIMG_SGOLD_OUT");
+	if (output && (!*output || strcmp(argv[5], "SGOLD") || ro || getenv("SIEFFSIMG_CUT")))
+		return fail("SGOLD output requires SGOLD without RO or CUT", -1);
 	if (!strcmp(argv[5], "SGOLD"))
-		ro = 1;
+		ro = !output;
 	else if (strcmp(argv[5], "ELKA") && strcmp(argv[5], "SGOLD2"))
 		return fail("unknown layout", -1);
 	memset(&im, 0, sizeof(im));
 	memset(&flash, 0, sizeof(flash));
 	memset(&cfg, 0, sizeof(cfg));
-	im.file = fopen(argv[1], ro ? "rb" : "r+b");
+	im.output = output;
+	im.file = fopen(argv[1], ro || output ? "rb" : "r+b");
 	if (!im.file || fseek(im.file, 0, SEEK_END) || (im.size = ftell(im.file)) < 0)
 		return fail("open the image", -1);
 	im.data = malloc((size_t)im.size);
@@ -302,29 +325,41 @@ int main(int argc, char **argv) {
 	flash.read = img_read;
 	flash.program = img_program;
 	flash.erase = img_erase;
-	flash.base = (uint32_t)strtoul(argv[2], NULL, 0);
-	flash.block_size = (uint32_t)strtoul(argv[3], NULL, 0);
-	flash.nblocks = (uint32_t)number(argv[4]);
-	/* SIEFFSIMG_MAP names a file with the image offset of every block, one a line. */
-	{
-		const char *map = getenv("SIEFFSIMG_MAP");
-		FILE *mf = map ? fopen(map, "r") : NULL;
-		im.blocks = malloc(flash.nblocks * sizeof(uint32_t) + 4);
-		for (uint32_t i = 0; i < flash.nblocks; i++)
-			im.blocks[i] = flash.base + i * flash.block_size;
-		if (map && !mf)
-			return fail("open the block map", -1);
-		if (mf) {
-			unsigned long v;
-			for (uint32_t i = 0; i < flash.nblocks && fscanf(mf, "%lx", &v) == 1; i++)
-				im.blocks[i] = (uint32_t)v;
-			fclose(mf);
-		}
+	flash.base = number(argv[2]);
+	flash.block_size = number(argv[3]);
+	flash.nblocks = number(argv[4]);
+	if (!flash.nblocks || flash.nblocks > BLOCKS || !flash.block_size || im.size > UINT32_MAX ||
+	    (uint64_t)flash.nblocks * flash.block_size > (uint64_t)im.size)
+		return fail("invalid volume geometry", -1);
+	/* Reject short maps instead of silently assuming a contiguous tail. */
+	const char *map = getenv("SIEFFSIMG_MAP");
+	FILE *mf = map ? fopen(map, "r") : NULL;
+	if (map && !mf)
+		return fail("open the block map", -1);
+	im.blocks = malloc(flash.nblocks * sizeof(uint32_t));
+	if (!im.blocks)
+		return fail("allocate block map", -1);
+	for (uint32_t i = 0; i < flash.nblocks; i++) {
+		unsigned long long pos = (uint64_t)flash.base + i * flash.block_size;
+		if (mf && fscanf(mf, "%llx", &pos) != 1)
+			return fail("incomplete block map", -1);
+		if (pos > (uint64_t)im.size - flash.block_size)
+			return fail("block outside image", -1);
+		for (uint32_t k = 0; k < i; k++)
+			if (pos < im.blocks[k] + flash.block_size && im.blocks[k] < pos + flash.block_size)
+				return fail("overlapping blocks", -1);
+		im.blocks[i] = (uint32_t)pos;
+	}
+	if (mf) {
+		char extra;
+		if (output && fscanf(mf, " %c", &extra) != EOF)
+			return fail("extra map entries", -1);
+		fclose(mf);
 	}
 	cfg.layout = !strcmp(argv[5], "ELKA") ? SIEFFS_LAYOUT_ELKA :
 	             !strcmp(argv[5], "SGOLD") ? SIEFFS_LAYOUT_SGOLD : SIEFFS_LAYOUT_SGOLD2;
 	cfg.name = argv[6];
-	cfg.chunk_size = (uint32_t)strtoul(argv[7], NULL, 0);
+	cfg.chunk_size = number(argv[7]);
 	cfg.index.keys = keys;
 	cfg.index.vals = vals;
 	cfg.index.n = SLOTS;
@@ -335,8 +370,7 @@ int main(int argc, char **argv) {
 	cfg.scan_first = getenv("SIEFFSIMG_SCAN_FIRST") ? (uint32_t)strtoul(getenv("SIEFFSIMG_SCAN_FIRST"), NULL, 0) : 0;
 	cfg.readonly = (uint8_t)(ro != 0);
 	cfg.id_limit = getenv("SIEFFSIMG_ID_LIMIT") ? (uint32_t)strtoul(getenv("SIEFFSIMG_ID_LIMIT"), NULL, 0) : 0;
-	if (flash.nblocks > BLOCKS)
-		return fail("too many blocks for this tool", -1);
+	cfg.sgold_write = output != NULL;
 	r = sieffs_mount(&vol, &flash, &cfg);
 	if (r)
 		return fail("mount", r);
@@ -369,7 +403,7 @@ int main(int argc, char **argv) {
 		r = sieffs_open(&vol, argv[9], SIEFFS_O_RDONLY, NULL, &f);
 		if (r)
 			return fail("open", r);
-		other = fopen(argv[10], ro ? "wbx" : "wb");
+		other = fopen(argv[10], ro || output ? "wbx" : "wb");
 		if (!other)
 			return fail("create the output file", -1);
 		buf = malloc(65536);
