@@ -83,7 +83,7 @@ static void new_generation(sieffs_volume_t *vol) {
 		vol->gen = 1;
 	for (uint32_t i = 0; i < 4; i++)
 		vol->hints[i].id = 0;
-	vol->chain_count = 0;
+	vol->chain_id = ID_NONE;
 	vol->name_next = 0;
 }
 

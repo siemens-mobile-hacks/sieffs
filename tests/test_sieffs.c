@@ -2041,6 +2041,24 @@ static int t_walk(void) {
 		}
 		OK(sieffs_close(&f));
 	}
+	/* At 1 KiB per piece this same payload spans 600 pieces. Warm the
+	 * sparse checkpoints, then seek far apart near both ends. */
+	sim_free(&sim);
+	cfg_of(&cfg, (sieffs_layout_t)layout_under_test, 1024);
+	OK(format_sim(&sim, &cfg, RULES));
+	put("/large", want, sizeof(want));
+	OK(sieffs_open(&vol, "/large", SIEFFS_O_RDONLY, NULL, &f));
+	EQ(sieffs_read(&f, got, sizeof(got)), (int)sizeof(got));
+	EQ(memcmp(got, want, sizeof(want)), 0);
+	before = sim.reads;
+	for (uint32_t i = 0; i < 100; i++) {
+		uint32_t off = ((i * 317) % 600) * 1024 + 7;
+		EQ(sieffs_seek(&f, off, SIEFFS_SEEK_SET), (int)off);
+		EQ(sieffs_read(&f, got, 32), 32);
+		EQ(memcmp(got, want + off, 32), 0);
+	}
+	EQ(sim.reads - before <= 600, 1);
+	OK(sieffs_close(&f));
 	sim_free(&sim);
 	return 0;
 }

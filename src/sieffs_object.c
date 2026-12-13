@@ -1033,16 +1033,23 @@ static uint32_t file_piece_record(sieffs_file_t *file, uint32_t piece, rec_loc_t
 	part_t p;
 	if (!piece)
 		return st_locate(vol, file->id + 1, loc) == SIEFFS_OK ? file->id + 1 : ID_NONE;
-	/* Cache only links decoded by a forward walk. chain[0] is the
-	 * header link and chain[count] the first unverified part. Keep
-	 * the full link width so a malformed next id stays out of range. */
+	/* Store one forward link per power-of-two stride. Small files
+	 * keep every link. Larger files distribute the same space over
+	 * the full chain. chain[0] is always the header link. */
+	uint32_t shift = 0;
 	if (!file->writing) {
-		if (!vol->chain_count || vol->chain_id != file->id || vol->chain_changes != vol->changes) {
+		if (vol->chain_id != file->id || vol->chain_changes != vol->changes) {
+			uint32_t last = (file->size - 1) >> vol->chunk_shift;
+			while ((last >> shift) >= sizeof(vol->chain) / sizeof(vol->chain[0]))
+				shift++;
+			vol->chain_shift = shift;
 			vol->chain_id = file->id;
 			vol->chain_changes = vol->changes;
 			vol->chain_count = 0;
 			vol->chain[0] = next;
-		} else if (piece <= vol->chain_count) {
+		}
+		shift = vol->chain_shift;
+		if (!shift && piece <= vol->chain_count) {
 			/* The next read may continue from this piece, including
 			 * when a reopened handle inherited the same walk_piece. */
 			file->walk_piece = piece;
@@ -1052,18 +1059,24 @@ static uint32_t file_piece_record(sieffs_file_t *file, uint32_t piece, rec_loc_t
 			uint32_t data = file->walk_part + 1;
 			return st_locate(vol, data, loc) == SIEFFS_OK ? data : ID_NONE;
 		}
+		uint32_t checkpoint = (piece - 1) >> shift;
+		if (checkpoint > vol->chain_count)
+			checkpoint = vol->chain_count;
+		k = checkpoint << shift;
+		next = vol->chain[checkpoint];
 	}
 	/* The previous read already decoded this link. A write invalidates
 	 * seen_piece before we get here, even when it only grew the chain. */
-	if (!file->writing && file->seen_piece == file->walk_piece && file->walk_piece && file->walk_piece < piece) {
+	if (!file->writing && file->seen_piece == file->walk_piece && file->walk_piece > k && file->walk_piece < piece) {
 		k = file->walk_piece;
 		next = file->hint.next_part;
-	} else if (file->walk_piece && file->walk_cuts == vol->cuts && !part_read(vol, file->walk_part, &p)) {
+	} else if (file->walk_piece > k && file->walk_cuts == vol->cuts &&
+	           file->walk_piece - k < 2 * (piece - k) && !part_read(vol, file->walk_part, &p)) {
 		if (file->walk_piece <= piece) {
 			k = file->walk_piece;
 			part = file->walk_part;
 			next = p.next;
-		} else if (file->walk_piece - piece < piece) {
+		} else {
 			/* Each part on the way back must lead to the one it was reached from. */
 			uint32_t at = file->walk_piece, cur = file->walk_part;
 			part_t back;
@@ -1079,20 +1092,14 @@ static uint32_t file_piece_record(sieffs_file_t *file, uint32_t piece, rec_loc_t
 			}
 		}
 	}
-	if (!file->writing && k < vol->chain_count) {
-		k = vol->chain_count;
-		next = vol->chain[k];
-	}
 	while (k < piece) {
 		if (next > ID_MAX || part_read(vol, next, &p))
 			return ID_NONE;
 		part = next;
 		next = p.next;
 		k++;
-		if (!file->writing && k == vol->chain_count + 1 && k < sizeof(vol->chain) / sizeof(vol->chain[0])) {
-			vol->chain[k] = next;
-			vol->chain_count = k;
-		}
+		if (!file->writing && k == ((vol->chain_count + 1) << shift))
+			vol->chain[++vol->chain_count] = next;
 	}
 	if (!file->writing)
 		file->hint.next_part = next;

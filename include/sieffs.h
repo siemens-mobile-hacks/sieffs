@@ -179,9 +179,9 @@ typedef struct sieffs_volume {
 		uint32_t id, piece, part, cuts;   /* a file's header id, and a piece's part a walk found */
 	} hints[4];           /* so that a file opened again does not walk its chain again */
 	uint32_t hint_next;
-	/* A prefix of one reader's part chain, shared across opens. */
+	/* Checkpoints in one reader's part chain, shared across opens. */
 	uint32_t chain_id, chain_changes, chain_count;
-	uint32_t chain[65];
+	uint32_t chain_shift;
 	/* Recent positive lookups. Recheck the name in the current header on every hit. */
 	struct sieffs_name_hint {
 		uint16_t parent, hash, child, data, slot;
@@ -201,6 +201,7 @@ typedef struct sieffs_volume {
 	struct sieffs_fit_hint {
 		uint32_t block, fit, size, data;
 	} fits[256];
+	uint32_t chain[512];
 } sieffs_volume_t;
 
 typedef struct sieffs_stat {
