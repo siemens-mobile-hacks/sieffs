@@ -90,6 +90,8 @@ test-sgold:
 	@mkdir -p build
 	$(COMPILE) -fsanitize=address,undefined -fno-omit-frame-pointer -Itests $(SRC) tests/nor_sim.c tests/test_sgold.c -o build/test_sgold
 	ASAN_OPTIONS=detect_leaks=0 build/test_sgold
+	$(COMPILE) -fsanitize=address,undefined -fno-omit-frame-pointer -Itests $(SRC) tests/nor_sim.c tests/test_sgold_write.c -o build/test_sgold_write
+	ASAN_OPTIONS=detect_leaks=0 build/test_sgold_write
 
 build/sgold-pack: tools/sgold_pack.c $(SRC) include/sieffs.h src/sieffs_internal.h
 	@mkdir -p build

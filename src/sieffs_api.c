@@ -215,7 +215,7 @@ int sieffs_mount(sieffs_volume_t *vol, const sieffs_flash_t *flash, const sieffs
 	vol->flash = flash;
 	vol->cfg = *cfg;
 	if (cfg->layout == SIEFFS_LAYOUT_SGOLD) {
-		vol->cfg.readonly = 1;
+		vol->cfg.readonly = cfg->readonly || !cfg->sgold_write || !flash->program || !flash->erase;
 		cfg = &vol->cfg;
 	}
 	/* The name is read again at every block's format: the volume keeps its own copy. */
@@ -242,7 +242,9 @@ int sieffs_mount(sieffs_volume_t *vol, const sieffs_flash_t *flash, const sieffs
 	 * whole: the repairs are what the firmware's boot writes (W2, W4). A repair the flash refuses
 	 * (a read it refused is not one) leaves the volume read as it is, and read only: failing the
 	 * mount would fail every boot. */
+	vol->verify_reads = vol->layout == SIEFFS_LAYOUT_SGOLD && !cfg->readonly;
 	r = st_scan(vol, 0);
+	vol->verify_reads = 0;
 	/* Before even FIT repairs. A pending stock operation can own an
 	 * unlisted file, so ordinary writes could reuse its name or id. */
 	if ((!r || r == SIEFFS_ERR_ROFS) && vol->nformatted && vol->layout != SIEFFS_LAYOUT_SGOLD) {
@@ -252,7 +254,7 @@ int sieffs_mount(sieffs_volume_t *vol, const sieffs_flash_t *flash, const sieffs
 		if (pending)
 			vol->cfg.readonly = 1; /* also guard explicit format */
 	}
-	if (!r && vol->repairs && !vol->cfg.readonly) {
+	if (!r && vol->repairs && !vol->cfg.readonly && vol->layout != SIEFFS_LAYOUT_SGOLD) {
 		uint32_t errors = vol->read_errors;
 		r = st_scan(vol, 1);
 		if (r == SIEFFS_ERR_IO && vol->read_errors == errors) {
@@ -274,6 +276,13 @@ int sieffs_mount(sieffs_volume_t *vol, const sieffs_flash_t *flash, const sieffs
 		uint32_t data;
 		sieffs_dir_t dir;
 		vol->readonly = 1;
+		/* Only an explicit writer may format an uninitialised volume. */
+		if (!r && !vol->nformatted && !cfg->readonly && !vol->repairs) {
+			for (uint32_t i = 0; i < flash->nblocks; ++i)
+				if (vol->blocks[i].flags != SIEFFS_BF_FORMAT)
+					return mount_failed(vol, SIEFFS_ERR_INVAL);
+			return SIEFFS_OK;
+		}
 		if (r || vol->repairs || !vol->nformatted)
 			return mount_failed(vol, r ? r : SIEFFS_ERR_INVAL);
 		uint32_t chunk;
@@ -285,6 +294,13 @@ int sieffs_mount(sieffs_volume_t *vol, const sieffs_flash_t *flash, const sieffs
 		vol->chunk_shift = st_top_bit(chunk);
 		if ((r = sg_lookup(vol, "/", &root, &data)) || (r = sg_dir(vol, &root, data, &dir)))
 			return mount_failed(vol, r);
+		if (!cfg->readonly) {
+			vol->verify_reads = 1;
+			int clean = vol->resume == 0xffff && vol->nformatted == flash->nblocks &&
+			            sg_check(vol) && !vol->read_errors;
+			vol->verify_reads = 0;
+			vol->cfg.readonly = vol->readonly = !clean;
+		}
 		return SIEFFS_OK;
 	}
 	scan_damaged = r != SIEFFS_OK;
@@ -404,6 +420,8 @@ int sieffs_format(sieffs_volume_t *vol) {
 		return SIEFFS_ERR_INVAL;
 	if (vol->cfg.readonly)
 		return SIEFFS_ERR_ROFS;
+	if (vol->layout == SIEFFS_LAYOUT_SGOLD && vol->chunk_size != 1024 && vol->chunk_size != 2048)
+		return SIEFFS_ERR_INVAL;
 	b = vol->scratch;
 	vol->readonly = 0;
 	vol->by_name = 0;
@@ -414,6 +432,12 @@ int sieffs_format(sieffs_volume_t *vol) {
 	r = st_format_all(vol);
 	if (r)
 		return r;
+	if (vol->layout == SIEFFS_LAYOUT_SGOLD) {
+		r = sg_format(vol);
+		if (r)
+			vol->readonly = 1;
+		return r;
+	}
 	/* Record 0: what the firmware writes after a format (F11): the stock dumps' volumes all hold
 	 * these words, the last two those of a volume of 2048 byte pieces, or of 4096 byte ones. */
 	put32(b, 0x00000400u);
@@ -491,7 +515,7 @@ int sieffs_open(sieffs_volume_t *vol, const char *path, int flags, uint8_t *piec
 		return SIEFFS_ERR_INVAL;
 	if (flags & ~(access | SIEFFS_O_CREAT | SIEFFS_O_TRUNC | SIEFFS_O_EXCL) || (flags & access) == access)
 		return SIEFFS_ERR_INVAL;
-	if (vol->layout == SIEFFS_LAYOUT_SGOLD)
+	if (vol->layout == SIEFFS_LAYOUT_SGOLD && vol->cfg.readonly)
 		return sg_open(vol, path, flags, file);
 	/* A handle open for writing, opened again without a close, is closed first: what it has goes
 	 * to the flash, and its file is free for another writer. */
@@ -523,6 +547,8 @@ int sieffs_open(sieffs_volume_t *vol, const char *path, int flags, uint8_t *piec
 			return r;
 		if (!(flags & SIEFFS_O_CREAT))
 			return SIEFFS_ERR_NOENT;
+		if (vol->layout == SIEFFS_LAYOUT_SGOLD && !sg_name_ok(&p.name))
+			return SIEFFS_ERR_NAMETOOLONG;
 		if (writing) {
 			/* Written at the first flush or close: data, header, entry (sieffs_file_t). */
 			/* The lookup found no entry of the name: only a file being created may have it. */
@@ -645,7 +671,7 @@ int sieffs_rmdir(sieffs_volume_t *vol, const char *path) {
 		return r;
 	if (!is_dir(&hdr))
 		return SIEFFS_ERR_NOTDIR;
-	if (hdr.id == ROOT_ID)
+	if (hdr.id == root_id(vol))
 		return SIEFFS_ERR_INVAL;
 	/* An entry that did not read may be a file's: the directory is not taken for empty. */
 	r = dir_empty(vol, &hdr);
@@ -672,11 +698,11 @@ int sieffs_rename(sieffs_volume_t *vol, const char *from, const char *to) {
 		if ((r = lookup(vol, &pf, &hdr, &data_id, &slot, NULL)))
 			return r;
 	}
-	if (hdr.id == ROOT_ID)
+	if (hdr.id == root_id(vol))
 		return SIEFFS_ERR_INVAL;
 	/* Nothing moves into itself or into one of its own directories. */
 	if (is_dir(&hdr)) {
-		for (ancestor = pt.dir; ancestor != ROOT_ID;) {
+		for (ancestor = pt.dir; ancestor != root_id(vol);) {
 			sieffs_hdr_t cur;
 			if (ancestor == hdr.id)
 				return SIEFFS_ERR_INVAL;
@@ -700,8 +726,15 @@ int sieffs_rename(sieffs_volume_t *vol, const char *from, const char *to) {
 	if (r == SIEFFS_OK && target.id == hdr.id) {
 		if (nm_identical(&hdr.name, &pt.name))
 			return SIEFFS_OK;
-		hdr.name = pt.name;
-		return obj_hdr_write(vol, &hdr);
+		target = hdr;
+		target.name = pt.name;
+		if ((r = obj_hdr_write(vol, &target)))
+			return r;
+		if (vol->layout == SIEFFS_LAYOUT_SGOLD && (r = sg_entry(vol, data_id, slot, hdr.id, &pt.name))) {
+			if (obj_hdr_write(vol, &hdr))
+				vol->readonly = 1;
+		}
+		return r;
 	}
 	if (r == SIEFFS_OK) {
 		if (is_dir(&hdr) != is_dir(&target))
@@ -713,7 +746,8 @@ int sieffs_rename(sieffs_volume_t *vol, const char *from, const char *to) {
 		return SIEFFS_ERR_EXIST;
 	}
 	/* A hash collision leaves the existing slot exactly right for the new name. */
-	if (hdr.parent == pt.dir && nm_hash(hdr.name.units, hdr.name.len) == nm_hash(pt.name.units, pt.name.len)) {
+	if (vol->layout != SIEFFS_LAYOUT_SGOLD && hdr.parent == pt.dir &&
+	    nm_hash(hdr.name.units, hdr.name.len) == nm_hash(pt.name.units, pt.name.len)) {
 		hdr.name = pt.name;
 		return obj_hdr_write(vol, &hdr);
 	}
@@ -729,15 +763,27 @@ int sieffs_rename(sieffs_volume_t *vol, const char *from, const char *to) {
 	 * its new name by now. Stopped between them, the file is found by its header's name until
 	 * a mount mends its entries. A destination entry that is refused puts the old header back:
 	 * the file is where it was, under its old name. */
+	if (vol->layout == SIEFFS_LAYOUT_SGOLD && hdr.parent == pt.dir) {
+		r = sg_entry(vol, data_id, slot, hdr.id, &pt.name);
+		if (r && obj_hdr_write(vol, &hdr))
+			vol->readonly = 1;
+		return r;
+	}
 	r = dir_add_at(vol, pt.dir, &spot, hdr.id, &pt.name);
 	if (r) {
-		if (obj_hdr_write(vol, &hdr))
+		if (obj_hdr_write(vol, &hdr)) {
 			vol->by_name = 1;
+			if (vol->layout == SIEFFS_LAYOUT_SGOLD)
+				vol->readonly = 1;
+		}
 		return r;
 	}
 	r = remove_entry(vol, data_id, slot);
-	if (r)
+	if (r) {
 		vol->by_name = 1;
+		if (vol->layout == SIEFFS_LAYOUT_SGOLD)
+			vol->readonly = 1;
+	}
 	return r;
 }
 

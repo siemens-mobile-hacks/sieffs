@@ -29,6 +29,8 @@ static void put16(uint8_t *b, uint16_t v) {
 /* ---------------------------------------------------------------- headers */
 
 int obj_hdr_read(const sieffs_volume_t *vol, uint32_t id, sieffs_hdr_t *hdr) {
+	if (vol->layout == SIEFFS_LAYOUT_SGOLD)
+		return sg_hdr_read(vol, id, hdr);
 	rec_loc_t loc;
 	uint8_t *b = vol->scratch + SCRATCH_IMAGE;
 	int r = st_locate(vol, id, &loc);
@@ -58,6 +60,8 @@ int obj_hdr_read(const sieffs_volume_t *vol, uint32_t id, sieffs_hdr_t *hdr) {
 
 /* Writes the header as a new record; the old one's entry is marked deleted with it (W1). */
 int obj_hdr_write(sieffs_volume_t *vol, const sieffs_hdr_t *hdr) {
+	if (vol->layout == SIEFFS_LAYOUT_SGOLD)
+		return sg_hdr_write(vol, hdr);
 	uint8_t *b = vol->scratch;
 	put32(b, hdr->id);
 	put32(b + 4, ID_NONE);
@@ -107,6 +111,10 @@ typedef struct part {
 } part_t;
 
 static int part_read(const sieffs_volume_t *vol, uint32_t id, part_t *p) {
+	if (vol->layout == SIEFFS_LAYOUT_SGOLD) {
+		p->id = id;
+		return sg_part_read(vol, id, &p->prev, &p->next);
+	}
 	rec_loc_t loc;
 	uint8_t b[PART_SIZE];
 	int r = st_locate(vol, id, &loc);
@@ -151,6 +159,11 @@ uint32_t obj_piece_record(const sieffs_volume_t *vol, const sieffs_hdr_t *hdr, u
 
 /* Patches the next of a header or a part, at the same offset in both (F5, F6), to a part's id. */
 static int patch_link(sieffs_volume_t *vol, const rec_loc_t *loc, uint32_t part) {
+	if (vol->layout == SIEFFS_LAYOUT_SGOLD) {
+		uint8_t link[2];
+		put16(link, (uint16_t)part);
+		return st_patch_record(vol, loc, 14, link, sizeof(link));
+	}
 #if HDR_SIZE + 2 * SIEFFS_NAME_MAX > ELKA_INLINE_MAX
 	/* At 243 units the ELKA header moves into a single-program
 	 * region. Publish its first link by replacing the entire header. */
@@ -267,6 +280,8 @@ static int entry_torn(const dir_it_t *it, uint32_t slot) {
 
 /* Writes or clears an entry where it is: 8 bytes that may only clear bits. */
 int entry_write(sieffs_volume_t *vol, uint32_t data_id, uint32_t slot, uint32_t id, const sieffs_name_t *name) {
+	if (vol->layout == SIEFFS_LAYOUT_SGOLD)
+		return sg_entry(vol, data_id, slot, id, name);
 	rec_loc_t loc;
 	uint8_t e[ENTRY_SIZE];
 	/* Even a failed patch may have changed an entry. */
@@ -377,6 +392,8 @@ static int dir_walk(const sieffs_volume_t *vol, uint32_t parent, uint32_t next, 
  */
 static int dir_find(sieffs_volume_t *vol, uint32_t parent, uint32_t next, const sieffs_name_t *name, uint32_t *data_id,
                     uint32_t *slot, sieffs_hdr_t *child, dir_spot_t *spot) {
+	if (vol->layout == SIEFFS_LAYOUT_SGOLD)
+		return sg_find(vol, parent, next, name, data_id, slot, child, spot);
 	uint16_t hash = nm_hash(name->units, name->len);
 	/* Record ids survive GC. Entry changes, id removal, format and mount
 	 * discard the hints. Never shortcut recovery's search for stale entries. */
@@ -409,6 +426,8 @@ static int dir_find(sieffs_volume_t *vol, uint32_t parent, uint32_t next, const 
 /* Whether a directory holds nothing but free and deleted entries: 1 or 0, or an error when an entry
  * or a record of entries did not read, which may be a file's. */
 int dir_empty(const sieffs_volume_t *vol, const sieffs_hdr_t *dir) {
+	if (vol->layout == SIEFFS_LAYOUT_SGOLD)
+		return sg_find(vol, dir->id, dir->next, NULL, NULL, NULL, NULL, NULL);
 	dir_it_t it;
 	uint32_t d, s, errors = vol->read_errors;
 	int r = dir_start(vol, dir, &it);
@@ -508,6 +527,8 @@ int dir_add_at(sieffs_volume_t *vol, uint32_t parent, const dir_spot_t *spot, ui
 	/* A chain that does not read to its end: where it ends is not known. */
 	if (!spot->whole)
 		return SIEFFS_ERR_IO;
+	if (vol->layout == SIEFFS_LAYOUT_SGOLD)
+		return sg_extend(vol, parent, spot->last, child);
 	/* Only growing the chain can require a new parent header. */
 	sieffs_hdr_t dir;
 	r = obj_hdr_read(vol, parent, &dir);
@@ -517,7 +538,9 @@ int dir_add_at(sieffs_volume_t *vol, uint32_t parent, const dir_spot_t *spot, ui
 int dir_add(sieffs_volume_t *vol, sieffs_hdr_t *dir, uint32_t child, const sieffs_name_t *name) {
 	dir_spot_t spot;
 	uint32_t d, s;
-	int r = dir_walk(vol, dir->id, dir->next, NULL, -1, &d, &s, NULL, &spot);
+	int r = vol->layout == SIEFFS_LAYOUT_SGOLD ?
+	        sg_find(vol, dir->id, dir->next, NULL, NULL, NULL, NULL, &spot) :
+	        dir_walk(vol, dir->id, dir->next, NULL, -1, &d, &s, NULL, &spot);
 	if (r < 0)
 		return r;
 	return dir_add_at(vol, dir->id, &spot, child, name);
@@ -544,7 +567,7 @@ int resolve(sieffs_volume_t *vol, const char *path, path_t *p) {
 			return SIEFFS_ERR_NAMETOOLONG;
 	while (*s == '/')
 		s++;
-	r = obj_hdr_read(vol, ROOT_ID, &hdr);
+	r = obj_hdr_read(vol, root_id(vol), &hdr);
 	if (r)
 		return r;
 	if (!is_dir(&hdr))
@@ -598,7 +621,9 @@ int lookup(sieffs_volume_t *vol, const path_t *p, sieffs_hdr_t *hdr, uint32_t *d
 int pending_name(const sieffs_volume_t *vol, uint32_t dir, const sieffs_name_t *name) {
 	for (uint32_t i = 0; i < SIEFFS_WRITERS; i++) {
 		const sieffs_file_t *f = vol->writers[i];
-		if (f && f->unlisted && f->parent == dir && nm_equal(f->name, f->name_len, name->units, name->len))
+		if (f && f->unlisted && f->parent == dir &&
+		    (vol->layout == SIEFFS_LAYOUT_SGOLD ? sg_equal(f->name, f->name_len, name) :
+		     nm_equal(f->name, f->name_len, name->units, name->len)))
 			return 1;
 	}
 	return 0;
@@ -615,6 +640,8 @@ int create(sieffs_volume_t *vol, const path_t *p, uint16_t attr, sieffs_hdr_t *h
 		return r;
 	if (r || pending_name(vol, p->dir, &p->name))
 		return SIEFFS_ERR_EXIST;
+	if (vol->layout == SIEFFS_LAYOUT_SGOLD && !sg_name_ok(&p->name))
+		return SIEFFS_ERR_NAMETOOLONG;
 	hdr->id = obj_new_id(vol);
 	if (hdr->id == ID_NONE)
 		return SIEFFS_ERR_NOSPC;
@@ -628,7 +655,7 @@ int create(sieffs_volume_t *vol, const path_t *p, uint16_t attr, sieffs_hdr_t *h
 		/* A directory always has a record of entries, all free. */
 		for (uint32_t i = 0; i < DIR_RECORD; i++)
 			vol->scratch[i] = 0xFF;
-		r = st_write_record(vol, hdr->id + 1, vol->scratch, DIR_RECORD);
+		r = st_write_record(vol, hdr->id + 1, vol->scratch, vol->layout == SIEFFS_LAYOUT_SGOLD ? 128u : DIR_RECORD);
 		if (r)
 			return r;
 	}
@@ -741,7 +768,8 @@ static int chain_end(sieffs_volume_t *vol, uint32_t hdr_id, uint32_t old_next, u
 			put32(b, last->id);
 			put32(b + 4, last->prev);
 			put32(b + 8, ID_NONE);
-			r = st_write_record(vol, last->id, b, PART_SIZE);
+			r = vol->layout == SIEFFS_LAYOUT_SGOLD ? sg_part_write(vol, last->id, last->prev, 0, 0) :
+			    st_write_record(vol, last->id, b, PART_SIZE);
 			if (r)
 				return r;
 		}
@@ -994,7 +1022,9 @@ static int put_piece(sieffs_file_t *file, uint32_t piece, uint32_t plen, uint32_
 			put32(b, part);
 			put32(b + 4, link);
 			put32(b + 8, ID_NONE);
-			r = st_write_record(vol, part, b, PART_SIZE);
+			r = vol->layout == SIEFFS_LAYOUT_SGOLD ?
+			    sg_part_write(vol, part, link, file->parent, file->attributes) :
+			    st_write_record(vol, part, b, PART_SIZE);
 		}
 		/* A file's header not written yet is written with its chain. */
 		if (!r && !(file->unlisted && link == file->id))
@@ -1148,8 +1178,12 @@ int sieffs_read(sieffs_file_t *file, void *buf, uint32_t len) {
 	if (r)
 		return r;
 	vol = file->vol;
-	if (vol->layout == SIEFFS_LAYOUT_SGOLD)
-		return sg_read(file, out, len);
+	if (vol->layout == SIEFFS_LAYOUT_SGOLD) {
+		if (vol->cfg.readonly)
+			return sg_read(file, out, len);
+		if (!out && len)
+			return SIEFFS_ERR_INVAL;
+	}
 	/* A writer's chain is the handle's, which its header on the flash is behind while it is dirty.
 	 * A reader's is the header's: another handle may have cut the file, and the ids it freed may
 	 * be another file's by now. What a reader read stands while nothing on the volume changes. */

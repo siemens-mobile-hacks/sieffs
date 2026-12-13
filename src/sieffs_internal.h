@@ -127,8 +127,23 @@ int sg_dir(sieffs_volume_t *, const sieffs_hdr_t *, uint32_t, sieffs_dir_t *);
 int sg_config(const sieffs_volume_t *v, uint32_t *chunk);
 int sg_lookup(sieffs_volume_t *, const char *, sieffs_hdr_t *, uint32_t *);
 int sg_readdir(sieffs_dir_t *, sieffs_dirent_t *);
+static inline uint32_t root_id(const sieffs_volume_t *v) {
+	return v->layout == SIEFFS_LAYOUT_SGOLD ? 6u : ROOT_ID;
+}
 int sg_open(sieffs_volume_t *, const char *, int, sieffs_file_t *);
 int sg_read(sieffs_file_t *, uint8_t *, uint32_t);
+int sg_check(sieffs_volume_t *);
+int sg_format(sieffs_volume_t *);
+int sg_hdr_read(const sieffs_volume_t *, uint32_t, sieffs_hdr_t *);
+int sg_hdr_write(sieffs_volume_t *, const sieffs_hdr_t *);
+int sg_part_read(const sieffs_volume_t *, uint32_t, uint32_t *, uint32_t *);
+int sg_part_write(sieffs_volume_t *, uint32_t, uint32_t, uint32_t, uint16_t);
+int sg_name_ok(const sieffs_name_t *);
+int sg_equal(const uint16_t *, uint32_t, const sieffs_name_t *);
+int sg_find(const sieffs_volume_t *, uint32_t, uint32_t, const sieffs_name_t *, uint32_t *, uint32_t *,
+            sieffs_hdr_t *, dir_spot_t *);
+int sg_entry(sieffs_volume_t *, uint32_t, uint32_t, uint32_t, const sieffs_name_t *);
+int sg_extend(sieffs_volume_t *, uint32_t, uint32_t, uint32_t);
 
 /* sieffs_store.c */
 int st_read(const sieffs_volume_t *vol, uint32_t off, void *buf, uint32_t len);

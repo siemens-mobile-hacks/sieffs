@@ -9,10 +9,10 @@ the two object formats interchangeable.
 
 Supply one volume per mount, with blocks in the order of its firmware's
 address/length table. The read callback translates logical offsets to
-physical blocks. Program and erase callbacks may be NULL. Mount always forces
-read-only mode, even if the caller forgot to set `cfg.readonly`. It needs
+physical blocks. Program and erase callbacks may be NULL. By default the mount is
+read-only. It needs
 a readable configuration record, root header, root directory data and no
-pending record repairs. It refuses format, writes and metadata changes.
+pending record repairs. An ordinary mount refuses format, writes and metadata changes.
 Open files with `SIEFFS_O_RDONLY`. Regular stat, directory traversal, file
 reads and seek use the existing public API. The reported capacity and free
 space estimate the stock volume's contents, not permission to write.
@@ -37,6 +37,41 @@ tested S66, FFS has 25 blocks at 4E0000 and 64 at 1800000, both hex. Check
 the exact table on each variant before using a map. SGOLD images open in
 binary read-only mode, and the tool does not infer a platform from its name.
 
+## Edit a disposable volume
+
+See [host image editing](sgold-edit.md) for CLI examples. In the C API,
+zero-initialize the configuration, set `cfg.sgold_write = 1`, leave
+`cfg.readonly = 0`, and supply both program and erase callbacks. Keep
+phone storage read-only. The write option is for copies and private volumes.
+Rebuild clients with the same public header as the library.
+
+A mount never issues writes or repairs. Check `vol.readonly` on return.
+For an existing volume, every block must be accounted for and no reclaim
+or record repair can be outstanding. A four-byte slot in the 80-byte journal
+is treated as completed only with a cleared state byte. The remaining
+suffix must be erased. The driver walks the root tree, checking ownership,
+links, piece lengths, stored name hashes, duplicate names and missing or
+unreachable records. A suspect journal or tree prevents edits and format.
+A record scan requiring repair fails the mount. No SGOLD journal replay is
+implemented. These checks detect structural problems, not arbitrary
+corruption of file contents.
+
+On a blank image an opted-in caller can use `sieffs_format` with 1024-
+or 2048-byte pieces. The usual create, write, seek, truncate, flush, close,
+mkdir, rename, unlink, rmdir, timestamp and attribute operations apply.
+Metadata changes retain the original name bytes. New names use ASCII or
+1F-prefixed UTF-8 and must fit 128 bytes before the NUL. Directory changes
+replace the 128-byte record. Unlike ELKA, file size comes from the linked
+pieces, so completed piece writes may be visible before close. Keep a
+separate original and discard the edited copy on any failed operation.
+
+The simulator tests both piece sizes, multi-record directories, file
+growth and truncation, reclamation, interrupted moves and refusal of
+unsafe edits. The tests verify that an interrupted move does not trigger
+automatic repairs and that a writable remount sees the file under exactly
+one name. A damaged copy can instead mount read-only or fail to mount.
+This does not establish stock power-loss recovery or safe writes on a phone.
+
 ## Format and checks
 
 The S66 firmware was examined in Ghidra as ARM little-endian v5T at
@@ -56,6 +91,8 @@ S66. No image bytes are needed to run the synthetic tests.
   data ID, attributes, previous link and next link. FFFF ends a chain.
   Data ID equals part ID plus one. For an empty file there may be no
   live data record. Multipart files require full-sized non-final pieces.
+  Two S66 continuation records had a trailing NUL after the 16-byte
+  structure. The writer preserves it when shortening a chain.
 * A096D290–A096D3BC tests the directory attribute, reads a data record at
   ID + 1 and searches 32 slots of two halfwords each, ignoring IDs zero
   and FFFF. It compares hashes before names, then follows the next link.

@@ -66,11 +66,11 @@ extern "C" {
 typedef enum {
 	SIEFFS_LAYOUT_ELKA  = 0, /* EL71: records of up to 512 bytes inline under their FIT entry (F3) */
 	SIEFFS_LAYOUT_SGOLD2 = 1, /* S75: the data packed after the block header */
-	SIEFFS_LAYOUT_SGOLD = 2, /* S66: 16-bit object IDs, always mounted read-only */
+	SIEFFS_LAYOUT_SGOLD = 2, /* S66: 16-bit object IDs, read-only unless sgold_write */
 } sieffs_layout_t;
 
 /* The flash of one volume: nblocks erase blocks of block_size bytes from offset base.
- * The read-only SGOLD layout permits NULL program and erase callbacks. */
+ * A read-only SGOLD mount permits NULL program and erase callbacks. */
 typedef struct sieffs_flash {
 	void *ctx;
 	/* Reads len bytes at off. Returns 0 or SIEFFS_ERR_IO. */
@@ -147,6 +147,9 @@ typedef struct sieffs_config {
 	 * joins the blocks being rewritten. 0: SIEFFS_WEAR_SPREAD; 0xFFFF: never.
 	 */
 	uint16_t wear_spread;
+	/* Experimental SGOLD edits on private volumes and disposable copies.
+	 * Zero keeps the original read-only behaviour. readonly takes priority. */
+	uint8_t sgold_write;
 } sieffs_config_t;
 
 #define SIEFFS_WEAR_SPREAD 64
@@ -345,8 +348,9 @@ void sieffs_set_clock(sieffs_volume_t *vol, uint32_t fat_time);
  * missing pieces, other outstanding repairs or open stock writers.
  * An unresolved or malformed stock journal keeps the volume read only,
  * including format. No FIT or object repairs precede the journal check.
- * SGOLD requires an intact formatted volume. It never repairs or writes, even
- * when cfg->readonly is zero. See doc/sgold.md for the supported object format.
+ * SGOLD never repairs on mount. It is read only unless cfg->sgold_write
+ * is set, cfg->readonly is clear and the caller supplies both write callbacks.
+ * See doc/sgold.md for the additional checks before permitting edits.
  */
 int sieffs_mount(sieffs_volume_t *vol, const sieffs_flash_t *flash, const sieffs_config_t *cfg);
 /* Writes what the writers hold and closes every handle. SIEFFS_ERR_ROFS when a volume that went

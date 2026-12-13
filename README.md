@@ -9,7 +9,8 @@ than 126 UTF-16 units can stop Siemens firmware from booting. Keep such a
 volume away from stock firmware. See [build limits](doc/build-limits.md)
 for the optional Symbian profile and ABI requirements.
 
-- [SGOLD](doc/sgold.md) supports read-only access on S66 and related models.
+- [SGOLD](doc/sgold.md) supports S66 and related models. Reads are the default.
+  Enable experimental writes explicitly on disposable copies or private volumes.
   The write and repair behavior below applies to ELKA (EL71) and SGOLD2 (S75).
 - One C library, no operating system dependencies: `src/`, the API in `include/sieffs.h`.
   C17, MIT.
@@ -68,7 +69,7 @@ sieffs_flash_t flash = { my_ctx, my_read, my_program, my_erase, base, block_size
 sieffs_config_t cfg = { 0 };
 sieffs_volume_t vol = {0};
 
-cfg.layout      = SIEFFS_LAYOUT_ELKA;      /* or SIEFFS_LAYOUT_SGOLD2, SIEFFS_LAYOUT_SGOLD (read-only) */
+cfg.layout      = SIEFFS_LAYOUT_ELKA;      /* or SIEFFS_LAYOUT_SGOLD2, SIEFFS_LAYOUT_SGOLD (read-only by default) */
 cfg.name        = "FFS_0";                 /* the name in the blocks' headers */
 cfg.chunk_size  = 2048;                    /* the largest piece size the piece buffers take: 2048 for
                                               FFS_0 and FFS_1, 4096 for FFS_2; a volume of larger

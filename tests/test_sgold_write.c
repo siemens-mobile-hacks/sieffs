@@ -1,0 +1,208 @@
+/* SPDX-License-Identifier: MIT */
+/* Disposable, word-programmed NOR. Exercise the public API, then interrupt
+ * each operation of a rename and verify that mount never writes. */
+#include <assert.h>
+#include <stdio.h>
+#include <string.h>
+#include "nor_sim.h"
+#include "sieffs_internal.h"
+
+enum { BS = 16384, NB = 6 };
+static nor_sim_t sim;
+static sieffs_volume_t v;
+static uint32_t keys[1024], vals[1024];
+static sieffs_block_t blocks[NB];
+static uint8_t scratch[8192], piece[2048], saved[NB * BS];
+static sieffs_config_t cfg = {
+	.layout = SIEFFS_LAYOUT_SGOLD, .name = "FFS", .sgold_write = 1,
+	.index = {.keys = keys, .vals = vals, .n = 1024}, .blocks = blocks,
+	.scratch = scratch, .scratch_size = sizeof(scratch)
+};
+
+static void reopen(void) {
+	assert(!sieffs_unmount(&v));
+	long ops = sim.ops;
+	assert(!sieffs_mount(&v, &sim.flash, &cfg));
+	assert(!v.readonly && sim.ops == ops && !sim.failed);
+}
+
+static void put(const char *path, const void *buf, unsigned n) {
+	sieffs_file_t f;
+	assert(!sieffs_open(&v, path, SIEFFS_O_RDWR | SIEFFS_O_CREAT | SIEFFS_O_TRUNC, piece, &f));
+	assert(sieffs_write(&f, buf, n) == (int)n);
+	assert(!sieffs_close(&f));
+}
+
+static void check(const char *path, const void *buf, unsigned n) {
+	sieffs_file_t f;
+	uint8_t got[8192];
+	assert(!sieffs_open(&v, path, 0, NULL, &f));
+	assert(sieffs_read(&f, got, sizeof(got)) == (int)n && !memcmp(buf, got, n));
+	assert(!sieffs_close(&f));
+}
+
+static void cuts(void) {
+	sieffs_stat_t st;
+	memcpy(saved, sim.data, sim.size);
+	long ops = sim.ops;
+	assert(!sieffs_rename(&v, "keep", "x/moved"));
+	long count = sim.ops - ops;
+	for (long cut = 0; cut <= count; cut++) {
+		memcpy(sim.data, saved, sim.size);
+		assert(!sieffs_mount(&v, &sim.flash, &cfg) && !v.readonly);
+		sim_cut(&sim, sim.ops + cut);
+		int r = sieffs_rename(&v, "keep", "x/moved");
+		assert((cut == count) == !r);
+		sim_cut(&sim, -1);
+		ops = sim.ops;
+		r = sieffs_mount(&v, &sim.flash, &cfg);
+		assert(ops == sim.ops && !sim.failed);
+		if (r)
+			continue;
+		if (v.readonly) {
+			assert(sieffs_format(&v) == SIEFFS_ERR_ROFS);
+			assert(sieffs_mkdir(&v, "z") == SIEFFS_ERR_ROFS && ops == sim.ops);
+		} else {
+			int old = !sieffs_stat(&v, "keep", &st);
+			assert(old != !sieffs_stat(&v, "x/moved", &st));
+			check(old ? "keep" : "x/moved", "contents", 8);
+		}
+	}
+	memcpy(sim.data, saved, sim.size);
+	reopen();
+	printf("SGOLD %u-byte pieces, %ld move cut points passed\n", cfg.chunk_size, count + 1);
+}
+
+static void refuse(void) {
+	long ops = sim.ops;
+	assert(!sieffs_mount(&v, &sim.flash, &cfg) && v.readonly);
+	assert(sieffs_format(&v) == SIEFFS_ERR_ROFS);
+	assert(sieffs_mkdir(&v, "z") == SIEFFS_ERR_ROFS);
+	assert(sim.ops == ops);
+}
+
+static void run(unsigned chunk) {
+	sim_init(&sim, BS, NB, 0);
+	cfg.chunk_size = chunk;
+	assert(!sieffs_mount(&v, &sim.flash, &cfg) && !sieffs_formatted(&v));
+	assert(!sieffs_format(&v));
+	reopen();
+	assert(!sieffs_mkdir(&v, "x"));
+	put("keep", "contents", 8);
+	sieffs_dir_t dir;
+	sieffs_dirent_t entry;
+	assert(!sieffs_mkdir(&v, "temp"));
+	assert(!sieffs_opendir(&v, "temp", &dir));
+	put("temp/new", "123", 3);
+	assert(sieffs_readdir(&dir, &entry) == 1 && !strcmp(entry.name, "new"));
+	assert(!sieffs_unlink(&v, "temp/new"));
+	assert(!sieffs_rmdir(&v, "temp"));
+	assert(sieffs_readdir(&dir, &entry) == SIEFFS_ERR_NOENT);
+	assert(!sieffs_closedir(&dir));
+	char too_long[131];
+	memset(too_long, 'x', 130);
+	too_long[130] = 0;
+	assert(sieffs_mkdir(&v, too_long) == SIEFFS_ERR_NAMETOOLONG);
+	reopen();
+	cuts();
+
+	rec_loc_t loc;
+	assert(!st_locate(&v, 1, &loc));
+	uint8_t *journal = sim.data + loc.block * BS + loc.data;
+	journal[0] = 0x33;
+	refuse();
+	journal[0] = 0;
+	journal[1] = 4;
+	journal[2] = 12;
+	journal[3] = 0;
+	reopen();
+	journal[7] = 0;
+	refuse();
+	journal[7] = 0xff;
+	cfg.readonly = 1;
+	refuse();
+	cfg.readonly = 0;
+	cfg.sgold_write = 0;
+	refuse();
+	cfg.sgold_write = 1;
+	reopen();
+	assert(!st_locate(&v, 7, &loc));
+	uint8_t *entries = sim.data + loc.block * BS + loc.data;
+	entries[2] ^= 1;
+	refuse();
+	entries[2] ^= 1;
+	reopen();
+
+	uint8_t buf[8192];
+	for (unsigned i = 0; i < sizeof(buf); i++)
+		buf[i] = (uint8_t)(i * 11 + i / chunk);
+	unsigned n = chunk * 3 + 17;
+	put("x/Файл", buf, n);
+	reopen();
+	check("x/Файл", buf, n);
+	/* A stock S66 can put a trailing NUL on a non-header part.
+	 * Grow and truncate through that padded link without losing it. */
+	sieffs_hdr_t h;
+	uint32_t data;
+	assert(!sg_lookup(&v, "x/Файл", &h, &data));
+	assert(!st_locate(&v, h.next, &loc) && loc.size == 16);
+	uint8_t padded[17] = {0};
+	assert(!st_read_record(&v, &loc, 0, padded, 16));
+	assert(!st_write_record(&v, h.next, padded, sizeof(padded)));
+	reopen();
+	check("x/Файл", buf, n);
+	sieffs_file_t f, reader;
+	assert(!sieffs_open(&v, "x/Файл", 0, NULL, &reader));
+	assert(!sieffs_open(&v, "x/Файл", SIEFFS_O_RDWR, piece, &f));
+	assert(sieffs_seek(&f, chunk - 1, SIEFFS_SEEK_SET) >= 0);
+	assert(sieffs_write(&f, "abc", 3) == 3);
+	memcpy(buf + chunk - 1, "abc", 3);
+	assert(!sieffs_flush(&f));
+	check("x/Файл", buf, n);
+	n = chunk + 5;
+	assert(!sieffs_truncate(&f, n));
+	assert(sieffs_seek(&reader, 0, SIEFFS_SEEK_END) == (int)n);
+	assert(!sieffs_close(&reader));
+	assert(!sieffs_close(&f));
+	reopen();
+	check("x/Файл", buf, n);
+	assert(!st_locate(&v, h.next, &loc) && loc.size == 17);
+	assert(!sieffs_rename(&v, "x/Файл", "x/test"));
+	assert(!sieffs_rename(&v, "x/test", "x/Test"));
+	assert(!sieffs_set_time(&v, "x/test", 123));
+	assert(!sieffs_set_attr(&v, "x/test", 2));
+	reopen();
+	sieffs_stat_t st;
+	assert(!sieffs_stat(&v, "X/TEST", &st) && st.time == 123 && st.attributes == 2);
+	for (unsigned i = 0; i < 68; i++) {
+		char path[16];
+		snprintf(path, sizeof(path), "x/item%u", i);
+		put(path, "", 0);
+	}
+	reopen();
+	assert(sieffs_rmdir(&v, "x") == SIEFFS_ERR_NOTEMPTY);
+	assert(sieffs_rename(&v, "x", "x/sub") == SIEFFS_ERR_INVAL);
+	assert(!sieffs_unlink(&v, "x/item3"));
+	put("x/again", "", 0);
+	assert(!sieffs_rename(&v, "x", "y"));
+	reopen();
+	check("y/item67", "", 0);
+	check("y/test", buf, n);
+	for (unsigned i = 0; i < 150; i++) {
+		buf[0] = (uint8_t)i;
+		put("y/test", buf, n);
+	}
+	assert(sim.erases > NB && !sim.failed);
+	reopen();
+	check("y/test", buf, n);
+	check("keep", "contents", 8);
+	assert(!sieffs_unmount(&v));
+	sim_free(&sim);
+}
+
+int main(void) {
+	run(1024);
+	run(2048);
+	puts("SGOLD format, edits, reclamation, corruption and journal gates passed");
+	return 0;
+}
