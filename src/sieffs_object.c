@@ -1130,6 +1130,21 @@ int sieffs_read(sieffs_file_t *file, void *buf, uint32_t len) {
 	if (!len || file->pos >= file->size)
 		return 0;
 	left = file->size - file->pos < len ? file->size - file->pos : len;
+	/* Small sequential calls often stay inside a single contiguous
+	 * run. The generation check above invalidated stale locations.
+	 * On ELKA a whole number of regions has no inline tail. */
+	if (!file->writing && file->seen_piece == (file->pos >> vol->chunk_shift) &&
+	    (vol->layout == SIEFFS_LAYOUT_SGOLD2 || !(file->seen_size & (ELKA_REGION - 1)))) {
+		uint32_t in = file->pos & (vol->chunk_size - 1);
+		if (left <= vol->chunk_size - in && in + left <= file->seen_size) {
+			uint32_t off = file->seen_block * vol->flash->block_size + file->seen_off + in;
+			r = st_read(vol, off, out, left);
+			if (r)
+				return r;
+			file->pos += left;
+			return (int)left;
+		}
+	}
 	while (left) {
 		uint32_t piece = file->pos >> vol->chunk_shift, in = (file->pos & (vol->chunk_size - 1));
 		uint32_t n = vol->chunk_size - in, data_id;  /* left already stops at EOF */
