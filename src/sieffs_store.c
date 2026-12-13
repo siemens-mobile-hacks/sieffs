@@ -423,7 +423,6 @@ static int scan_block(sieffs_volume_t *vol, uint32_t bi, int fix) {
 	uint8_t raw[16];
 
 	b->fit_next = off;
-	b->first_fit = off;
 	b->data_end = is_elka(vol) ? 0 : 16;
 	b->end_pad = 0;
 	b->nentries = 0;
@@ -506,7 +505,6 @@ static int scan_block(sieffs_volume_t *vol, uint32_t bi, int fix) {
 			/* An entry the firmware filled with zeros: one slot, nothing in the data area. */
 			cost = st_cost(vol, 0);
 			b->nentries++;
-			b->first_fit = off;
 			b->dead_bytes += cost;
 			off -= st_fit_size(vol, 0);
 			continue;
@@ -524,7 +522,6 @@ static int scan_block(sieffs_volume_t *vol, uint32_t bi, int fix) {
 			b->end_pad = (uint8_t)(is_elka(vol) ? 0 : end - e.data - e.size);
 		}
 		b->nentries++;
-		b->first_fit = off;
 		if (e.flags == F_VALID) {
 			rec_loc_t loc = {bi, off, e.size, e.data, e.id}, first;
 			if (index_get(vol, e.id, &first)) {
@@ -795,7 +792,6 @@ static int format_block_as(sieffs_volume_t *vol, uint32_t bi, uint32_t count) {
 	}
 	vol->total_bytes -= lost;
 	b->fit_next = fit_top(vol);
-	b->first_fit = fit_top(vol) + unit(vol);
 	b->data_end = is_elka(vol) ? 0 : 16;
 	b->end_pad = 0;
 	b->nentries = 0;
@@ -1367,8 +1363,6 @@ int st_write_record(sieffs_volume_t *vol, uint32_t id, const void *data, uint32_
 			 * it is deleted as the firmware's mount deletes it (W2), or nothing more is written. */
 			if (retire_slot(vol, base + fit, state))
 				vol->readonly = 1;
-			if (!b->nentries)
-				b->first_fit = fit;
 			b->fit_next = fit - st_fit_size(vol, size) + unit(vol);
 			if (size) {
 				b->end_pad = (uint8_t)(data_size(vol, len) - (is_elka(vol) ? data_size(vol, len) : len));
@@ -1388,8 +1382,6 @@ int st_write_record(sieffs_volume_t *vol, uint32_t id, const void *data, uint32_
 		if (get32(raw) != F_VALID && state_program(vol, base + fit, F_VALID))
 			vol->readonly = 1;
 	}
-	if (!b->nentries)
-		b->first_fit = fit;
 	/* What the block holds ends at this record's lowest slot. */
 	b->fit_next = fit - st_fit_size(vol, len) + unit(vol);
 	b->end_pad = (uint8_t)(data_size(vol, len) - (is_elka(vol) ? data_size(vol, len) : len));

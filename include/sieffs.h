@@ -77,11 +77,10 @@ typedef struct sieffs_flash {
 
 typedef struct sieffs_block {
 	uint32_t fit_next;    /* offset of the FIT entry the next record takes */
-	uint32_t first_fit;   /* offset of the oldest entry the FIT holds */
 	uint32_t data_end;    /* offset after the data area */
 	uint32_t valid_bytes; /* what the valid records take up, FIT entries included */
 	uint32_t dead_bytes;  /* what the deleted ones do */
-	uint32_t erase_count; /* the block header's counter */
+	uint16_t erase_count; /* the block header's counter */
 	uint16_t nentries;    /* entries the FIT holds, valid or not */
 	uint16_t valid;       /* of which valid */
 	uint8_t flags;        /* SIEFFS_BF_* */
