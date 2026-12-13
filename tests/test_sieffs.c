@@ -511,9 +511,9 @@ static int t_dirs(void) {
 	EQ(verify_lit("/A/B/X/c/G", "upper", 5), 1);
 	/* Names: too long, empty, and the separators. */
 	{
-		char longname[200];
-		memset(longname, 'L', 130);
-		longname[130] = 0;
+		char longname[SIEFFS_NAME_MAX + 2];
+		memset(longname, 'L', sizeof(longname) - 1);
+		longname[sizeof(longname) - 1] = 0;
 		EQ(sieffs_mkdir(&vol, longname), SIEFFS_ERR_NAMETOOLONG);
 	}
 	EQ(sieffs_mkdir(&vol, "/A/"), SIEFFS_ERR_EXIST);   /* the trailing separator is the directory's */

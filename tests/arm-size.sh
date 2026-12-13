@@ -5,7 +5,7 @@ set -eu
 prefix=${CROSS_COMPILE:-arm-none-eabi-}
 out=build/bench-arm
 mkdir -p "$out"
-set -- -std=c17 -mcpu=arm926ej-s -mfloat-abi=soft -marm -Os -Iinclude -Isrc
+set -- -std=c17 -mcpu=arm926ej-s -mfloat-abi=soft -marm -Os -Iinclude -Isrc "$@"
 printf 'Sieffs ARM926EJ-S  |  ARM state, -Os, GCC %s\n' "$("${prefix}gcc" -dumpfullversion)"
 for src in src/*.c; do
     name=${src##*/}
@@ -19,6 +19,9 @@ printf '\nObject bytes before linking\n'
 unsigned char volume[sizeof(sieffs_volume_t)];
 unsigned char block[sizeof(sieffs_block_t)];
 unsigned char file[sizeof(sieffs_file_t)];
+unsigned char file_stat[sizeof(sieffs_stat_t)];
+unsigned char dir_entry[sizeof(sieffs_dirent_t)];
+unsigned char object_header[sizeof(sieffs_hdr_t)];
 unsigned char directory[sizeof(sieffs_dir_t)];
 unsigned char scratch[SCRATCH_SIZE];
 C

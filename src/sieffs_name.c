@@ -67,11 +67,15 @@ int nm_from_utf8_n(const char *utf8, uint32_t len, sieffs_name_t *name) {
 		if ((c >= 0xD800 && c < 0xE000) || c > 0x10FFFF)
 			return SIEFFS_ERR_INVAL;
 		if (c >= 0x10000) {
+#if SIEFFS_NAME_MAX < 2
+			return SIEFFS_ERR_NAMETOOLONG;
+#else
 			if (n + 2 > SIEFFS_NAME_MAX)
 				return SIEFFS_ERR_NAMETOOLONG;
 			c -= 0x10000;
 			name->units[n++] = (uint16_t)(0xD800 | c >> 10);
 			name->units[n++] = (uint16_t)(0xDC00 | (c & 0x3FF));
+#endif
 		} else {
 			if (n + 1 > SIEFFS_NAME_MAX)
 				return SIEFFS_ERR_NAMETOOLONG;

@@ -268,7 +268,7 @@ int sieffs_mount(sieffs_volume_t *vol, const sieffs_flash_t *flash, const sieffs
 				vol->cfg.readonly = 1;
 		}
 	}
-	if (r == SIEFFS_ERR_OVERFLOW || r == SIEFFS_ERR_IO)
+	if (r == SIEFFS_ERR_OVERFLOW || r == SIEFFS_ERR_IO || r == SIEFFS_ERR_NAMETOOLONG)
 		return mount_failed(vol, r);
 	if (vol->layout == SIEFFS_LAYOUT_SGOLD) {
 		uint32_t data;

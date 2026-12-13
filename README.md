@@ -4,11 +4,16 @@ A file system driver for Siemens FFS on SGOLD and SGOLD2 phones, written
 from what the stock firmware does, to replace littlefs where the phone's own file system is
 wanted.
 
+**Extended names are for private volumes only.** A volume with names longer
+than 126 UTF-16 units can stop Siemens firmware from booting. Keep such a
+volume away from stock firmware. See [build limits](doc/build-limits.md)
+for the optional Symbian profile and ABI requirements.
+
 - [SGOLD](doc/sgold.md) supports read-only access on S66 and related models.
   The write and repair behavior below applies to ELKA (EL71) and SGOLD2 (S75).
 - One C library, no operating system dependencies: `src/`, the API in `include/sieffs.h`.
   C17, MIT.
-- Everything the driver writes is laid out, and written in the order, the stock firmware uses
+- With the default limits the driver uses the stock layout and write order
   (`doc/stock-ffs.md`), so that the stock firmware and the other implementations read what it
   wrote, and it reads what they wrote. Where it differs: `doc/differences.md`.
 - The caller gives the flash (read, program, erase over `nblocks` blocks) and all memory; the
@@ -29,6 +34,7 @@ wanted.
 ## Build
 
     make                  lib/libsieffs.a
+    make test-limits      UTF-16, long paths, relocation and cross-build refusal
     make test-journal     stock operation recovery checks on simulated NOR
     make test             the host tests (tests/, with the NOR simulator tests/nor_sim.c), ASan/UBSan
     make bench            readable tables of CPU time, flash traffic and erases for each layout

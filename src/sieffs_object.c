@@ -151,6 +151,20 @@ uint32_t obj_piece_record(const sieffs_volume_t *vol, const sieffs_hdr_t *hdr, u
 
 /* Patches the next of a header or a part, at the same offset in both (F5, F6), to a part's id. */
 static int patch_link(sieffs_volume_t *vol, const rec_loc_t *loc, uint32_t part) {
+#if HDR_SIZE + 2 * SIEFFS_NAME_MAX > ELKA_INLINE_MAX
+	/* At 243 units the ELKA header moves into a single-program
+	 * region. Publish its first link by replacing the entire header. */
+	if (vol->layout == SIEFFS_LAYOUT_ELKA && loc->size > ELKA_INLINE_MAX) {
+		uint8_t *h = vol->scratch;
+		if (loc->size > HDR_SIZE + 2 * SIEFFS_NAME_MAX)
+			return SIEFFS_ERR_INVAL;
+		int r = st_read_record(vol, loc, 0, h, loc->size);
+		if (r)
+			return r;
+		put32(h + 8, part);
+		return st_write_record(vol, loc->id, h, loc->size);
+	}
+#endif
 	uint8_t b[4];
 	put32(b, part);
 	return st_patch_record(vol, loc, 8, b, 4);
@@ -2012,7 +2026,7 @@ static int rename_tree(sieffs_volume_t *vol, const sieffs_hdr_t *file, int *link
 /* Do not resurrect a path component the UTF-8 API cannot name uniquely. */
 static int rename_name(const sieffs_name_t *name) {
 	if (!obj_valid_name(name) || (name->units[0] == '.' &&
-	    (name->len == 1 || (name->len == 2 && name->units[1] == '.'))))
+	    (name->len <= 2 && name->units[name->len - 1] == '.')))
 		return 0;
 	for (unsigned i = 0; i < name->len; i++) {
 		uint16_t c = name->units[i];

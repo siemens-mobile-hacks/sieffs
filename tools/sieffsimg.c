@@ -119,19 +119,34 @@ static int fail(const char *what, int r) {
 	return 1;
 }
 
+/* Never open a truncated prefix of a requested source or destination. */
+static void join_path(char *out, size_t cap, const char *base, const char *entry) {
+	size_t a = strlen(base), b = strlen(entry);
+	int slash = a && base[a - 1] != '/';
+	if (a + slash + b >= cap)
+		exit(fail("path too long", SIEFFS_ERR_NAMETOOLONG));
+	memcpy(out, base, a);
+	if (slash)
+		out[a++] = '/';
+	memcpy(out + a, entry, b + 1);
+}
+
 static void list(const char *path) {
 	sieffs_dir_t d;
 	sieffs_dirent_t e;
-	char child[1024];
-	if (sieffs_opendir(&vol, path, &d))
-		return;
-	while (sieffs_readdir(&d, &e) > 0) {
-		snprintf(child, sizeof(child), "%s%s%s", path, strcmp(path, "/") ? "/" : "", e.name);
+	char child[SIEFFS_PATH_MAX];
+	int r = sieffs_opendir(&vol, path, &d);
+	if (r)
+		exit(fail("open directory", r));
+	while ((r = sieffs_readdir(&d, &e)) > 0) {
+		join_path(child, sizeof(child), path, e.name);
 		printf("%s\t%u\t%s\n", child, e.size, e.is_dir ? "d" : "f");
 		if (e.is_dir)
 			list(child);
 	}
 	sieffs_closedir(&d);
+	if (r < 0)
+		exit(fail("read directory", r));
 }
 
 /* Every file with a checksum of its bytes: PATH, size, FNV-1a. */
@@ -144,11 +159,12 @@ static uint32_t fnv(const uint8_t *b, uint32_t n, uint32_t h) {
 static void hashes(const char *path) {
 	sieffs_dir_t d;
 	sieffs_dirent_t e;
-	char child[1024];
-	if (sieffs_opendir(&vol, path, &d))
-		return;
-	while (sieffs_readdir(&d, &e) > 0) {
-		snprintf(child, sizeof(child), "%s%s%s", path, strcmp(path, "/") ? "/" : "", e.name);
+	char child[SIEFFS_PATH_MAX];
+	int r = sieffs_opendir(&vol, path, &d);
+	if (r)
+		exit(fail("open directory", r));
+	while ((r = sieffs_readdir(&d, &e)) > 0) {
+		join_path(child, sizeof(child), path, e.name);
 		if (e.is_dir) {
 			hashes(child);
 		} else {
@@ -166,6 +182,8 @@ static void hashes(const char *path) {
 		}
 	}
 	sieffs_closedir(&d);
+	if (r < 0)
+		exit(fail("read directory", r));
 }
 
 /* Writes one file of the host into the volume. */
@@ -213,8 +231,8 @@ static int put_tree(const char *path, const char *host) {
 	while (!r && (e = readdir(d))) {
 		if (!strcmp(e->d_name, ".") || !strcmp(e->d_name, ".."))
 			continue;
-		snprintf(name, sizeof(name), "%s/%s", host, e->d_name);
-		snprintf(child, sizeof(child), "%s%s%s", path, strcmp(path, "/") ? "/" : "", e->d_name);
+		join_path(name, sizeof(name), host, e->d_name);
+		join_path(child, sizeof(child), path, e->d_name);
 		if (e->d_type == DT_DIR) {
 			r = sieffs_mkdir(&vol, child);
 			if (!r)

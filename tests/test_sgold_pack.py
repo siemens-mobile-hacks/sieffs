@@ -43,6 +43,8 @@ with tempfile.TemporaryDirectory(dir="build") as temp:
     check(*get, "format", success=False)
     check(*get, "put", "/new", tree / "empty", success=False)
     check(*get, "rm", "/empty", success=False)
+    for command in ("ls", "hash"):
+        check(*get, command, "/" + "z" * 257, success=False)
     assert image.read_bytes() == original
     alias = tree / "EMPTY"
     alias.touch()
@@ -51,6 +53,9 @@ with tempfile.TemporaryDirectory(dir="build") as temp:
     alias.symlink_to(image)
     check(pack, tree, base / "symlink", "FFS_B", "4", success=False)
     alias.unlink()
+    overlong = tree / ("x" * 129)
+    overlong.touch()
+    check(pack, tree, base / "overlong", "FFS_B", "4", success=False)
     blank = base / "blank"
     blank.mkdir()
     check(pack, blank, base / "formatted", "FFS_C", "4")

@@ -577,6 +577,18 @@ static int scan_block(sieffs_volume_t *vol, uint32_t bi, int fix) {
 			if (e.id > vol->last_id)
 				vol->last_id = e.id & ~1u;
 			rec_loc_t loc = {bi, off, e.size, e.data, e.id}, first;
+			/* An oversized header must never look like a missing header
+			 * to tree repair. Check live candidates in the first FIT pass,
+			 * before duplicate selection or any writable pass. */
+			if (vol->layout != SIEFFS_LAYOUT_SGOLD && e.id >= ROOT_ID && !(e.id & 1) &&
+			    e.size > HDR_SIZE + 2 * SIEFFS_NAME_MAX && !(e.size & 1)) {
+				uint8_t h[HDR_SIZE];
+				if (st_read_record(vol, &loc, 0, h, sizeof(h)))
+					return SIEFFS_ERR_IO;
+				if (get32(h) == e.id && get32(h + 4) == ID_NONE &&
+				    HDR_SIZE + 2u * get16(h + 26) == e.size)
+					return SIEFFS_ERR_NAMETOOLONG;
+			}
 			if (index_get(vol, e.id, &first)) {
 				/* Two records of one id, as a cut of power leaves between a record's C0 and its
 				 * old entry's deletion: the one found first is kept, and this one deleted (W4). */
@@ -696,7 +708,7 @@ int st_scan(sieffs_volume_t *vol, int fix) {
 		if (!(vol->blocks[bi].flags & SIEFFS_BF_FORMATTED) || (k < n && bi == vol->resume))
 			continue;
 		r = scan_block(vol, bi, fix);
-		if (r == SIEFFS_ERR_OVERFLOW || r == SIEFFS_ERR_IO)
+		if (r == SIEFFS_ERR_OVERFLOW || r == SIEFFS_ERR_IO || r == SIEFFS_ERR_NAMETOOLONG)
 			return r;
 		if (r)
 			damaged = 1;

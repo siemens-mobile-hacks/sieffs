@@ -4,22 +4,36 @@
 CC ?= cc
 CFLAGS ?= -std=c17 -O2 -g -Wall -Wextra -Werror -Wno-unused-parameter -Iinclude -Isrc
 LAYOUT ?= -Os
+# Keep command-line CPPFLAGS intact. Named overrides are optional and independent.
+LIMITS := $(foreach v,SIEFFS_NAME_MAX SIEFFS_PATH_MAX,$(if $($v),-D$v=$($v)))
+COMPILE := $(CC) $(CPPFLAGS) $(LIMITS) $(CFLAGS)
 
 SRC := $(wildcard src/*.c)
 
-lib/libsieffs.a: $(SRC) include/sieffs.h src/sieffs_internal.h
-	@mkdir -p lib build
-	$(CC) $(CFLAGS) -Isrc -c src/sieffs_store.c -o build/sieffs_store.o
-	$(CC) $(CFLAGS) -c src/sieffs_object.c -o build/sieffs_object.o
-	$(CC) $(CFLAGS) -c src/sieffs_name.c -o build/sieffs_name.o
-	$(CC) $(CFLAGS) -c src/sieffs_api.c -o build/sieffs_api.o
-	$(CC) $(CFLAGS) -c src/name_tables.c -o build/name_tables.o
-	$(CC) $(CFLAGS) -c src/sieffs_sgold.c -o build/sieffs_sgold.o
-	ar rcs $@ build/*.o
+OBJ := $(patsubst src/%.c,build/%.o,$(SRC))
+
+lib/libsieffs.a: $(OBJ)
+	@mkdir -p lib
+	$(RM) $@
+	$(AR) rcs $@ $(OBJ)
+
+# The name limit affects the ABI. Refresh the stamp only when the
+# compiler or flags change, including a return to the stock defaults.
+.PHONY: FORCE
+FORCE:
+build/compile.flags: FORCE
+	@mkdir -p build
+	@printf '%s\n' '$(COMPILE)' > $@.tmp
+	@cmp -s $@.tmp $@ && rm $@.tmp || mv $@.tmp $@
+
+build/%.o: src/%.c include/sieffs.h src/sieffs_internal.h build/compile.flags
+	$(COMPILE) -c $< -o $@
+
+build/test_bb build/sieffsimg build/bench build/sgold-pack: build/compile.flags
 
 test: test-journal test-sgold test-sgold-pack $(SRC) $(wildcard tests/*.c tests/*.h)
 	@mkdir -p build
-	$(CC) $(CFLAGS) -DSIEFFS_COUNT_WORK -fsanitize=address,undefined -fno-omit-frame-pointer -Isrc -Itests $(SRC) tests/nor_sim.c tests/fw_model.c tests/test_sieffs.c -o build/test_sieffs
+	$(COMPILE) -DSIEFFS_COUNT_WORK -fsanitize=address,undefined -fno-omit-frame-pointer -Isrc -Itests $(SRC) tests/nor_sim.c tests/fw_model.c tests/test_sieffs.c -o build/test_sieffs
 	ASAN_OPTIONS=detect_leaks=0 build/test_sieffs
 
 # The black-box tests (tests/bb): only the public API, the simulator and fw_model.
@@ -32,7 +46,7 @@ test: test-journal test-sgold test-sgold-pack $(SRC) $(wildcard tests/*.c tests/
 BB_SRC := $(wildcard tests/bb/*.c) tests/nor_sim.c tests/fw_model.c
 build/test_bb: $(SRC) $(BB_SRC) $(wildcard tests/bb/*.h) tests/nor_sim.h tests/fw_model.h include/sieffs.h
 	@mkdir -p build
-	$(CC) $(CFLAGS) -DSIEFFS_COUNT_WORK -fsanitize=address,undefined -fno-omit-frame-pointer -Wno-format-truncation -Itests -Itests/bb $(SRC) $(BB_SRC) -o $@
+	$(COMPILE) -DSIEFFS_COUNT_WORK -fsanitize=address,undefined -fno-omit-frame-pointer -Wno-format-truncation -Itests -Itests/bb $(SRC) $(BB_SRC) -o $@
 
 bbtest: build/test_bb
 	ASAN_OPTIONS=detect_leaks=0 UBSAN_OPTIONS=print_stacktrace=1 build/test_bb
@@ -42,7 +56,7 @@ soak: build/test_bb
 
 build/sieffsimg: $(SRC) include/sieffs.h src/sieffs_internal.h tools/sieffsimg.c
 	@mkdir -p build
-	$(CC) $(CFLAGS) -D_DEFAULT_SOURCE -Isrc tools/sieffsimg.c $(SRC) -o $@
+	$(COMPILE) -D_DEFAULT_SOURCE -Isrc tools/sieffsimg.c $(SRC) -o $@
 
 img: build/sieffsimg
 
@@ -52,7 +66,7 @@ clean:
 
 build/bench: $(SRC) tests/bench.c include/sieffs.h src/sieffs_internal.h
 	@mkdir -p build
-	@$(CC) $(CFLAGS) $(SRC) tests/bench.c -o $@
+	@$(COMPILE) $(SRC) tests/bench.c -o $@
 
 .PHONY: bench bench-csv bench-phone bench-phone-csv
 bench: build/bench
@@ -69,17 +83,17 @@ bench-phone-csv: build/bench
 
 .PHONY: bench-arm
 bench-arm:
-	@sh tests/arm-size.sh
+	@sh tests/arm-size.sh $(CPPFLAGS) $(LIMITS)
 
 .PHONY: test-sgold
 test-sgold:
 	@mkdir -p build
-	$(CC) $(CFLAGS) -fsanitize=address,undefined -fno-omit-frame-pointer -Itests $(SRC) tests/nor_sim.c tests/test_sgold.c -o build/test_sgold
+	$(COMPILE) -fsanitize=address,undefined -fno-omit-frame-pointer -Itests $(SRC) tests/nor_sim.c tests/test_sgold.c -o build/test_sgold
 	ASAN_OPTIONS=detect_leaks=0 build/test_sgold
 
 build/sgold-pack: tools/sgold_pack.c $(SRC) include/sieffs.h src/sieffs_internal.h
 	@mkdir -p build
-	$(CC) $(CFLAGS) tools/sgold_pack.c $(SRC) -o $@
+	$(COMPILE) tools/sgold_pack.c $(SRC) -o $@
 
 .PHONY: test-sgold-pack
 test-sgold-pack: build/sgold-pack build/sieffsimg
@@ -88,5 +102,21 @@ test-sgold-pack: build/sgold-pack build/sieffsimg
 .PHONY: test-journal
 test-journal:
 	@mkdir -p build
-	$(CC) $(CFLAGS) -fsanitize=address,undefined -fno-omit-frame-pointer -Itests $(SRC) tests/nor_sim.c tests/test_journal.c -o build/test_journal
+	$(COMPILE) -fsanitize=address,undefined -fno-omit-frame-pointer -Itests $(SRC) tests/nor_sim.c tests/test_journal.c -o build/test_journal
 	ASAN_OPTIONS=detect_leaks=0 build/test_journal
+
+.PHONY: test-limits
+test-limits:
+	@mkdir -p build
+	@set -e; for p in 64:256 126:512 256:1024; do \
+		$(COMPILE) -USIEFFS_NAME_MAX -USIEFFS_PATH_MAX -DSIEFFS_NAME_MAX=$${p%:*} -DSIEFFS_PATH_MAX=$${p#*:} \
+		  -fsanitize=address,undefined -fno-omit-frame-pointer -Itests $(SRC) tests/nor_sim.c tests/test_limits.c -o build/limits-$${p%:*}; \
+	done
+	@set -e; for layout in 0 1; do \
+		for n in 64 126 127 242 243 255 256; do \
+			writer=256; if [ $$n -le 126 ]; then writer=$$n; fi; \
+			build/limits-$$writer $$layout $$n create build/limits.bin; \
+			for reader in 64 126 256; do build/limits-$$reader $$layout $$n check build/limits.bin; done; \
+		done; \
+	done
+	@echo 'Name limits, UTF-16, path boundaries and cross-build mounts passed'

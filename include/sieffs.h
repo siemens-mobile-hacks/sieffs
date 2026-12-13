@@ -26,8 +26,21 @@ extern "C" {
 #define SIEFFS_ATTR_DIR      0x0010
 #define SIEFFS_ATTR_ARCHIVE  0x0020
 
-#define SIEFFS_NAME_MAX 126   /* UTF-16 units of a name, as the firmware's limit (F5) */
-#define SIEFFS_PATH_MAX 512   /* bytes of a UTF-8 path the driver takes */
+/* Build every translation unit using this API with identical limits.
+ * They affect caller-owned structures. Names over 126 UTF-16 units are
+ * for private volumes only and can prevent Siemens firmware from booting. */
+#ifndef SIEFFS_NAME_MAX
+#define SIEFFS_NAME_MAX 126   /* UTF-16 units per component (stock limit, F5) */
+#endif
+#ifndef SIEFFS_PATH_MAX
+#define SIEFFS_PATH_MAX 512   /* UTF-8 bytes including the terminating NUL */
+#endif
+#if SIEFFS_NAME_MAX < 1 || SIEFFS_NAME_MAX > 256
+#error "SIEFFS_NAME_MAX must be between 1 and 256 UTF-16 units"
+#endif
+#if SIEFFS_PATH_MAX < 3 || SIEFFS_PATH_MAX > 1024
+#error "SIEFFS_PATH_MAX must be between 3 and 1024 bytes"
+#endif
 
 /* Result codes: 0 or a negative SIEFFS_ERR_*. */
 #define SIEFFS_OK             0
@@ -325,6 +338,8 @@ void sieffs_set_clock(sieffs_volume_t *vol, uint32_t fat_time);
  * or a file chain ending before its declared length leaves the volume read only,
  * as do multiple disconnected file headers. Stable corruption which resembles a
  * single interrupted operation cannot always be distinguished.
+ * An ELKA or SGOLD2 header exceeding this build's SIEFFS_NAME_MAX
+ * rejects the mount with SIEFFS_ERR_NAMETOOLONG before object repair.
  * With writes requested, an ELKA op 4 file rename can be completed from
  * its current header on a verified volume without conflicting names,
  * missing pieces, other outstanding repairs or open stock writers.
