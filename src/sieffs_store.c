@@ -213,7 +213,7 @@ static uint32_t encode(const sieffs_volume_t *vol, const rec_loc_t *loc) {
 }
 
 static void decode(const sieffs_volume_t *vol, uint32_t v, rec_loc_t *loc) {
-	v &= ~(REACHED | EXPANDED);
+	v &= ~REACHED;
 	if (is_elka(vol)) {
 		loc->block = v >> 16;
 		loc->fit = (v & 0xFFFF) << 5;
@@ -240,10 +240,8 @@ static int index_get(const sieffs_volume_t *vol, uint32_t id, rec_loc_t *loc) {
 	return 0;
 }
 
-/* The mark of a record the mount's check reached from the root (obj_check): the top bits of the
- * index's value, which no place uses with at most 1024 blocks. REACHED, with the bits given;
- * 1 when the record was not reached before. */
-int st_mark(sieffs_volume_t *vol, uint32_t id, uint32_t bits) {
+/* The top bit is free in both layouts. Return 1 only on the first visit. */
+int st_mark(sieffs_volume_t *vol, uint32_t id) {
 	uint32_t nslots = vol->nslots, s = slot_of(vol, id);
 	if (id == ID_NONE)
 		return 0;
@@ -252,7 +250,7 @@ int st_mark(sieffs_volume_t *vol, uint32_t id, uint32_t bits) {
 		WORK(1);
 		if (vol->keys[k] == id) {
 			uint32_t was = vol->vals[k] & REACHED;
-			vol->vals[k] |= REACHED | bits;
+			vol->vals[k] |= REACHED;
 			return !was;
 		}
 		if (vol->keys[k] == ID_NONE)
@@ -278,7 +276,7 @@ int st_marked(const sieffs_volume_t *vol, uint32_t id) {
 
 void st_unmark_all(sieffs_volume_t *vol) {
 	for (uint32_t k = 0; k < vol->nslots; k++)
-		vol->vals[k] &= ~(REACHED | EXPANDED);
+		vol->vals[k] &= ~REACHED;
 }
 
 static int index_put(sieffs_volume_t *vol, uint32_t id, const rec_loc_t *loc) {

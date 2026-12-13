@@ -174,8 +174,10 @@ the stock firmware and node-sie-ffs read a volume the driver wrote.
   is touched while the firmware's journal has an operation in progress, which the firmware's
   next boot completes. On the stock dumps' volumes it finds nothing; it writes nothing when it
   finds nothing, and costs a mount a walk of the tree (2.5 ms on a PC for the S75's `FFS_0`,
-  18,000 records). A volume has at most 1024 blocks: the index keeps the walk's marks in its
-  values' top bits.
+  18,000 records). A volume has at most 1024 blocks. The top bit of each index value
+  marks a visited record. During the read-only walk, the first 4 KiB of scratch holds
+  one pending bit per even record ID so deep directories need no recursive calls or
+  repeated sweeps of the whole index.
 - **A rename the power failed in.** The firmware clears the source entry, writes the header, then
   the destination entry (D1); its journal finishes the rename after a cut, or deletes the file.
   The driver, with no journal, writes the header, then the new entry, then clears the old one.

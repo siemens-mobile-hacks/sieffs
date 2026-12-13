@@ -1638,7 +1638,7 @@ static int mark_chain(sieffs_volume_t *vol, const sieffs_hdr_t *hdr, int *unsure
 	uint32_t next = hdr->next, parts = 0, last_data = hdr->id + 1, pieces;
 	rec_loc_t loc;
 	part_t p;
-	st_mark(vol, hdr->id + 1, EXPANDED);
+	st_mark(vol, hdr->id + 1);
 	for (; next != ID_NONE; parts++) {
 		int r;
 		if (parts >= 0x10000) {
@@ -1653,8 +1653,8 @@ static int mark_chain(sieffs_volume_t *vol, const sieffs_hdr_t *hdr, int *unsure
 			*unsure = 1;
 			return 0;
 		}
-		st_mark(vol, p.id, EXPANDED);
-		st_mark(vol, p.id + 1, EXPANDED);
+		st_mark(vol, p.id);
+		st_mark(vol, p.id + 1);
 		last_data = p.id + 1;
 		next = p.next;
 	}
@@ -1801,6 +1801,21 @@ static int check_entries(sieffs_volume_t *vol, sieffs_hdr_t *dir, int fix) {
 	return n;
 }
 
+/* During the read-only reachability walk, header reads use the second
+ * scratch region. The first fits one pending bit per even 16-bit id.
+ * Mark before scheduling so cycles and duplicate entries terminate. */
+#define PENDING_BYTES (ID_MAX / 16 + 1)
+_Static_assert(PENDING_BYTES <= SCRATCH_IMAGE, "mount worklist must fit in scratch");
+
+static void schedule_header(sieffs_volume_t *vol, uint32_t id, uint32_t *first) {
+	if (!st_mark(vol, id) || (id & 1))
+		return;
+	uint32_t byte = id / 16;
+	vol->scratch[byte] |= 1u << ((id / 2) & 7);
+	if (byte < *first)
+		*first = byte;
+}
+
 /*
  * Marks what the root leads to, and counts the entries check_entries() mends in the directories
  * reached. A reached directory is read once, a file's header once: from its directory's entry.
@@ -1808,66 +1823,67 @@ static int check_entries(sieffs_volume_t *vol, sieffs_hdr_t *dir, int fix) {
  */
 static int mark_reached(sieffs_volume_t *vol, int *unsure, sieffs_hdr_t *hdr) {
 	sieffs_hdr_t child;
-	int n = 0, more;
-	st_mark(vol, ROOT_ID, 0);
-	do {
-		more = 0;
-		for (uint32_t k = 0; k < vol->nslots; k++) {
-			uint32_t id = vol->keys[k], d, s;
-			dir_it_t it;
-			if (id == ID_NONE || (id & 1) || (vol->vals[k] & (REACHED | EXPANDED)) != REACHED)
-				continue;
-			vol->vals[k] |= EXPANDED;
-			more = 1;
-			if (obj_hdr_read(vol, id, hdr)) {
-				/* An entry leads to a record the driver does not read as a header: what it leads
-				 * to cannot be told, and nothing is deleted. */
-				if (part_read(vol, id, &(part_t){0}))
-					*unsure = 1;
-				continue;
-			}
-			n += mark_chain(vol, hdr, unsure);
-			if (!is_dir(hdr))
-				continue;
-			if (dir_start(vol, hdr, &it)) {
-				*unsure = 1;
-				continue;
-			}
-			while (dir_next(&it, &d, &s)) {
-				uint32_t cid = get32(it.rec + s * ENTRY_SIZE), word = get32(it.rec + s * ENTRY_SIZE + 4);
-				if (entry_torn(&it, s))
-					n++;
-				if (!entry_taken(&it, s))
-					continue;
-				int lr = obj_hdr_read(vol, cid, &child);
-				if (lr) {
-					if (lr == SIEFFS_ERR_NOENT)
-						n++;   /* an entry of a header that is not there */
-					else if (lr == SIEFFS_ERR_IO)
-						*unsure = 1;
-					else
-						st_mark(vol, cid, 0);  /* may be a part */
-					continue;
-				}
-				if (word == 0xFFFF0000u) {
-					n++;   /* a clear that stopped half way */
-				} else if (child.parent != id || word != (0xFFFF0000u | nm_hash(child.name.units, child.name.len))) {
-					/* The iterator no longer needs hdr. Use it for the destination. */
-					if (!obj_hdr_read(vol, child.parent, hdr) && is_dir(hdr)) {
-						n++;
-						if (has_entry(vol, hdr, child.id, 0xFFFF0000u | nm_hash(child.name.units, child.name.len)) == 0)
-							n++;
-					}
-				}
-				if (is_dir(&child))
-					st_mark(vol, cid, 0);
-				else if (st_mark(vol, cid, EXPANDED))
-					n += mark_chain(vol, &child, unsure);
-			}
-			if (it.err)
-				*unsure = 1;
+	int n = 0;
+	uint32_t first = PENDING_BYTES;
+	memset(vol->scratch, 0, PENDING_BYTES);
+	schedule_header(vol, ROOT_ID, &first);
+	while (first < PENDING_BYTES) {
+		if (!vol->scratch[first]) {
+			first++;
+			continue;
 		}
-	} while (more);
+		uint32_t bit = st_top_bit(vol->scratch[first]);
+		vol->scratch[first] &= ~(1u << bit);
+		uint32_t id = first * 16 + bit * 2, d, s;
+		dir_it_t it;
+		if (obj_hdr_read(vol, id, hdr)) {
+			/* An entry leads to a record the driver does not read as a header: what it leads
+			 * to cannot be told, and nothing is deleted. */
+			if (part_read(vol, id, &(part_t){0}))
+				*unsure = 1;
+			continue;
+		}
+		n += mark_chain(vol, hdr, unsure);
+		if (!is_dir(hdr))
+			continue;
+		if (dir_start(vol, hdr, &it)) {
+			*unsure = 1;
+			continue;
+		}
+		while (dir_next(&it, &d, &s)) {
+			uint32_t cid = get32(it.rec + s * ENTRY_SIZE), word = get32(it.rec + s * ENTRY_SIZE + 4);
+			if (entry_torn(&it, s))
+				n++;
+			if (!entry_taken(&it, s))
+				continue;
+			int lr = obj_hdr_read(vol, cid, &child);
+			if (lr) {
+				if (lr == SIEFFS_ERR_NOENT)
+					n++;   /* an entry of a header that is not there */
+				else if (lr == SIEFFS_ERR_IO)
+					*unsure = 1;
+				else
+					schedule_header(vol, cid, &first);  /* may be a part */
+				continue;
+			}
+			if (word == 0xFFFF0000u) {
+				n++;   /* a clear that stopped half way */
+			} else if (child.parent != id || word != (0xFFFF0000u | nm_hash(child.name.units, child.name.len))) {
+				/* The iterator no longer needs hdr. Use it for the destination. */
+				if (!obj_hdr_read(vol, child.parent, hdr) && is_dir(hdr)) {
+					n++;
+					if (has_entry(vol, hdr, child.id, 0xFFFF0000u | nm_hash(child.name.units, child.name.len)) == 0)
+						n++;
+				}
+			}
+			if (is_dir(&child))
+				schedule_header(vol, cid, &first);
+			else if (st_mark(vol, cid))
+				n += mark_chain(vol, &child, unsure);
+		}
+		if (it.err)
+			*unsure = 1;
+	}
 	return n;
 }
 

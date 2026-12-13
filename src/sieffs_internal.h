@@ -27,7 +27,6 @@
 #define PATH_DEPTH   64u    /* the directories a path goes through, at most */
 
 #define REACHED   0x80000000u  /* in an index value: reached from the root (obj_check) */
-#define EXPANDED  0x40000000u  /* and what it leads to marked */
 #define MAX_BLOCKS 1024u
 
 /* The tests' count of the driver's work that reads no flash: blocks looked at to place or reclaim
@@ -144,7 +143,7 @@ int st_format_block(sieffs_volume_t *vol, uint32_t block, int count_up);
 int st_format_all(sieffs_volume_t *vol);
 int st_gc(sieffs_volume_t *vol);
 int st_writable(const sieffs_volume_t *vol);
-int st_mark(sieffs_volume_t *vol, uint32_t id, uint32_t bits);
+int st_mark(sieffs_volume_t *vol, uint32_t id);
 int st_marked(const sieffs_volume_t *vol, uint32_t id);
 void st_unmark_all(sieffs_volume_t *vol);
 int obj_check(sieffs_volume_t *vol, int fix);
