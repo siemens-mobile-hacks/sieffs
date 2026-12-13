@@ -2025,6 +2025,22 @@ static int t_walk(void) {
 	EQ(sim.reads - before <= 2 * 64, 1);
 	OK(sieffs_close(&f));
 	EQ(memcmp(got, want, sizeof(want)), 0);
+
+	/* Reopen at the last cached link with a fresh handle. The following
+	 * piece must follow that link even if the walk hint also names it. */
+	OK(sieffs_unmount(&vol));
+	OK(sieffs_mount(&vol, &sim.flash, &cfg));
+	for (int i = 0; i < 2; i++) {
+		memset(&f, 0, sizeof(f));
+		OK(sieffs_open(&vol, "/grow", SIEFFS_O_RDONLY, NULL, &f));
+		EQ(sieffs_seek(&f, CHUNK, SIEFFS_SEEK_SET), CHUNK);
+		EQ(sieffs_read(&f, got, CHUNK), CHUNK);
+		if (i) {
+			EQ(sieffs_read(&f, got, CHUNK), CHUNK);
+			EQ(memcmp(got, want + 2 * CHUNK, CHUNK), 0);
+		}
+		OK(sieffs_close(&f));
+	}
 	sim_free(&sim);
 	return 0;
 }

@@ -1043,7 +1043,13 @@ static uint32_t file_piece_record(sieffs_file_t *file, uint32_t piece, rec_loc_t
 			vol->chain_count = 0;
 			vol->chain[0] = next;
 		} else if (piece <= vol->chain_count) {
-			uint32_t data = vol->chain[piece - 1] + 1;
+			/* The next read may continue from this piece, including
+			 * when a reopened handle inherited the same walk_piece. */
+			file->walk_piece = piece;
+			file->walk_part = vol->chain[piece - 1];
+			file->walk_cuts = vol->cuts;
+			file->hint.next_part = vol->chain[piece];
+			uint32_t data = file->walk_part + 1;
 			return st_locate(vol, data, loc) == SIEFFS_OK ? data : ID_NONE;
 		}
 	}
