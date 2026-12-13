@@ -208,7 +208,7 @@ static void churn(int layout) {
  * byte short. */
 static void buffers(int layout, uint32_t chunk) {
 	nor_sim_t sim;
-	sieffs_volume_t vol;
+	sieffs_volume_t vol = {0};
 	sieffs_config_t cfg;
 	char ctx[120];
 	uint32_t *keys = calloc(256, 4), *vals = calloc(256, 4);

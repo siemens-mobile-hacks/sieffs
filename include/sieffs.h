@@ -154,6 +154,8 @@ typedef struct sieffs_volume {
 	uint32_t *vals;
 	uint32_t nslots;
 	uint32_t nrecords;
+	uint32_t reader_epoch; /* advances before a 16-bit reader tag can repeat */
+	uint16_t reader_tag;
 	uint32_t chunk_size;
 	uint32_t last_id;    /* the last id pair given out (F9) */
 	uint32_t time;       /* the FAT time new files and changes are stamped with */
@@ -263,6 +265,7 @@ typedef struct sieffs_file {
 	uint16_t name_len;     /* and its name, UTF-16 */
 	uint16_t name[SIEFFS_NAME_MAX];
 	uint32_t gen;          /* the volume's when it was opened */
+	uint32_t incarnation;
 	uint8_t seen_ok;       /* the header was read while the volume's changes were seen: */
 	uint32_t seen;
 	uint32_t seen_piece;   /* a piece read then, ID_NONE for none, and where its data record is */
@@ -286,6 +289,7 @@ typedef struct sieffs_dir {
 	uint32_t records, checkpoint; /* cycle detection across readdir calls */
 	uint8_t open;
 	uint32_t gen;       /* the volume's when it was opened */
+	uint32_t incarnation;
 } sieffs_dir_t;
 
 /* Scratch per volume and one piece per open writer. */
@@ -311,8 +315,9 @@ void sieffs_set_clock(sieffs_volume_t *vol, uint32_t fat_time);
  * there is nothing of the kind, or with cfg->readonly. A repair the flash or the space refuses
  * does not fail the mount: a block that does not format stays out of the volume, and a repair
  * of the scan or a reclaim that does not finish leaves it read only. A mount that fails leaves
- * the volume unmounted. The volume structure counts its mounts, so that a handle of an earlier
- * one is closed: clear it only when no handle of it is left.
+ * the volume unmounted. Zero-initialize the volume before its first mount. Preserve it across
+ * mounts so old handles stay invalid. Every mount attempt discards pending writes and invalidates
+ * existing handles. Call sieffs_unmount first to flush writers.
  */
 int sieffs_mount(sieffs_volume_t *vol, const sieffs_flash_t *flash, const sieffs_config_t *cfg);
 /* Writes what the writers hold and closes every handle. SIEFFS_ERR_ROFS when a volume that went
@@ -321,13 +326,16 @@ int sieffs_unmount(sieffs_volume_t *vol);
 /* Whether the volume's blocks are formatted. */
 int sieffs_formatted(const sieffs_volume_t *vol);
 /* Formats every block, as the firmware does (F1). Everything on the volume is lost. A block the
- * flash does not erase is left out, as long as two blocks are left. A run with no block of the
- * volume is not formatted over the blocks of another volume's name in it, as the mount leaves
- * them alone (the name or the run given may be wrong): SIEFFS_ERR_EXIST when fewer than two
- * blocks are left so. */
+ * flash does not erase is left out if its records are invisible and two blocks remain.
+ * If a scan could find old records, format returns SIEFFS_ERR_IO and disables writes.
+ * When no block matches the volume name, format leaves other volumes' blocks alone and
+ * returns SIEFFS_ERR_EXIST if fewer than two blocks remain. */
 int sieffs_format(sieffs_volume_t *vol);
 
-/* Paths are UTF-8, '/' separates names, names are found as the firmware finds them (D2). */
+/* Paths are UTF-8, '/' separates names, names are found as the firmware finds them (D2).
+ * Readers of removed files and directories return SIEFFS_ERR_NOENT even after ID reuse.
+ * A mount assigns a 16-bit tag on the first read-only open of each object. Exhausting
+ * these tags invalidates outstanding readers before the next tag is assigned. */
 int sieffs_open(sieffs_volume_t *vol, const char *path, int flags, uint8_t *piece, sieffs_file_t *file);
 #define SIEFFS_O_RDONLY 0
 #define SIEFFS_O_WRONLY 1
@@ -377,8 +385,8 @@ void sieffs_statvfs(const sieffs_volume_t *vol, uint32_t *total, uint32_t *free_
 /* Capacity and free space in bytes as the stock firmware reports over OBEX (F13). */
 void sieffs_obex_space(const sieffs_volume_t *vol, uint32_t *total, uint32_t *free_bytes);
 /*
- * Reclaims blocks with deleted records, the one with the fewest valid records first, until
- * fewer than keep blocks have any (keep 0: all). The firmware does the same in the background.
+ * Reclaims blocks with deleted records until at most keep such blocks remain (0 reclaims all).
+ * Picks the most dead bytes first, breaking ties by fewer valid records then fewer erases.
  * Returns the number of blocks reclaimed, or an error.
  */
 int sieffs_gc(sieffs_volume_t *vol, uint32_t keep);

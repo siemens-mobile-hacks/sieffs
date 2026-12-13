@@ -209,7 +209,8 @@ void t4_mount_reads(void) {
 			env_unmount(&e);
 			long nreads = e.ff.reads - r0, nclean = e.ff.nrecs;
 			ff_rec_t *clean = malloc(sizeof(ff_rec_t) * (size_t)(nclean ? nclean : 1));
-			memcpy(clean, e.ff.recs, sizeof(ff_rec_t) * (size_t)nclean);
+			if (nclean)
+				memcpy(clean, e.ff.recs, sizeof(ff_rec_t) * (size_t)nclean);
 			long step = nreads > 200 ? nreads / 200 : 1;
 			long fails0 = bb_test_fails;
 			for (int sticky = 0; sticky < 2; sticky++) {

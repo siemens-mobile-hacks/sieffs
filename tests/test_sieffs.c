@@ -2244,21 +2244,26 @@ static int t_perf(void) {
  * range of the flash. Nothing is changed by what it refuses. */
 static int (*real_program)(sieffs_flash_t *, uint32_t, const void *, uint32_t);
 static int (*real_read)(sieffs_flash_t *, uint32_t, void *, uint32_t);
+static long fail_program_block = -1;
+static int fail_range_once;
 static long fail_program_at = -1, programs_seen, fail_program_from = -1;
 static uint32_t fail_read_lo, fail_read_hi;
 static long fail_read_nth = -1, reads_seen;   /* the read refused, counted from reads_seen 0 */
 
 static int refusing_program(sieffs_flash_t *f, uint32_t off, const void *buf, uint32_t len) {
 	long at = programs_seen++;
-	if (at == fail_program_at || (fail_program_from >= 0 && at >= fail_program_from))
+	if ((long)(off / f->block_size) == fail_program_block || at == fail_program_at || (fail_program_from >= 0 && at >= fail_program_from))
 		return SIEFFS_ERR_IO;
 	return real_program(f, off, buf, len);
 }
 
 static int refusing_read(sieffs_flash_t *f, uint32_t off, void *buf, uint32_t len) {
 	long at = reads_seen++;
-	if ((off < fail_read_hi && off + len > fail_read_lo) || at == fail_read_nth)
+	if ((off < fail_read_hi && off + len > fail_read_lo) || at == fail_read_nth) {
+		if (fail_range_once)
+			fail_read_lo = fail_read_hi = fail_range_once = 0;
 		return SIEFFS_ERR_IO;
+	}
 	return real_read(f, off, buf, len);
 }
 
@@ -2285,7 +2290,8 @@ static void refusing(nor_sim_t *sim) {
 	fail_program_from = -1;
 	fail_read_lo = fail_read_hi = 0;
 	fail_read_nth = -1;
-	fail_erase_block = -1;
+	fail_erase_block = fail_program_block = -1;
+	fail_range_once = 0;
 }
 
 /* The flash range of a record's bytes, its entry's 16 bytes not included. */
@@ -3976,6 +3982,220 @@ static int t_review3_cost(void) {
 	return 0;
 }
 
+static int t_review4_mount(void) {
+	sieffs_config_t cfg;
+	nor_sim_t sim;
+	sieffs_file_t f;
+	sieffs_stat_t st;
+	cfg_of(&cfg, (sieffs_layout_t)layout_under_test, CHUNK);
+	OK(format_sim(&sim, &cfg, RULES));
+	refusing(&sim);
+	OK(sieffs_mkdir(&vol, "/a"));
+	OK(sieffs_mkdir(&vol, "/a/b"));
+	put("/a/b/f", "A", 1);
+	long ops = sim.ops;
+	reads_seen = 0;
+	EQ(sieffs_rename(&vol, "/a", "/a/b/moved"), SIEFFS_ERR_INVAL);
+	long reads = reads_seen;
+	for (long i = 0; i < reads; i++) {
+		reads_seen = 0;
+		fail_read_nth = i;
+		EQ(sieffs_rename(&vol, "/a", "/a/b/moved") < 0, 1);
+		fail_read_nth = -1;
+		EQ(sim.ops, ops);
+		OK(sieffs_mount(&vol, &sim.flash, &cfg));
+		EQ(verify_lit("/a/b/f", "A", 1), 1);
+	}
+
+	/* An erase failure is survivable only if the block can be excluded. */
+	fail_erase_block = fail_program_block = 0;
+	EQ(sieffs_format(&vol), SIEFFS_ERR_IO);
+	EQ(sieffs_mkdir(&vol, "/new"), SIEFFS_ERR_ROFS);
+	OK(sieffs_mount(&vol, &sim.flash, &cfg));
+	EQ(verify_lit("/a/b/f", "A", 1), 1);
+	refusing(&sim);
+	OK(sieffs_open(&vol, "/pending", SIEFFS_O_CREAT | SIEFFS_O_RDWR, piece, &f));
+	EQ(sieffs_write(&f, "x", 1), 1);
+	cfg.chunk_size = 0;
+	EQ(sieffs_mount(&vol, &sim.flash, &cfg), SIEFFS_ERR_INVAL);
+	EQ(sieffs_formatted(&vol), 0);
+	EQ(sieffs_mkdir(&vol, "/z"), SIEFFS_ERR_INVAL);
+	for (int i = 0; i < SIEFFS_WRITERS; i++)
+		EQ(vol.writers[i] == NULL, 1);
+	cfg.chunk_size = CHUNK;
+	OK(sieffs_mount(&vol, &sim.flash, &cfg));
+	EQ(sieffs_close(&f), SIEFFS_ERR_INVAL);
+	EQ(sieffs_stat(&vol, "/pending", &st), SIEFFS_ERR_NOENT);
+	EQ(sieffs_mount(&vol, &sim.flash, NULL), SIEFFS_ERR_INVAL);
+	EQ(sieffs_formatted(&vol), 0);
+	sim_free(&sim);
+	return 0;
+}
+
+static int t_review4_files(void) {
+	sieffs_config_t cfg;
+	nor_sim_t sim;
+	sieffs_file_t f;
+	sieffs_stat_t st;
+	sieffs_dir_t d;
+	sieffs_dirent_t e;
+	char data[2 * CHUNK], got[2 * CHUNK];
+	cfg_of(&cfg, (sieffs_layout_t)layout_under_test, CHUNK);
+	cfg.id_limit = FIRST_ID + 2;
+	OK(format_sim(&sim, &cfg, RULES));
+	put("/old", "A", 1);
+	OK(sieffs_open(&vol, "/old", SIEFFS_O_RDONLY, NULL, &f));
+	/* Replacing the header and moving its records preserve the reader. */
+	OK(sieffs_set_time(&vol, "/old", 1));
+	EQ(sieffs_gc(&vol, 0) > 0, 1);
+	EQ(sieffs_read(&f, got, 1), 1);
+	EQ(got[0], 'A');
+	EQ(sieffs_seek(&f, 0, SIEFFS_SEEK_SET), 0);
+	OK(sieffs_unlink(&vol, "/old"));
+	put("/new", "B", 1);
+	EQ(sieffs_read(&f, got, 1), SIEFFS_ERR_NOENT);
+	EQ(sieffs_seek(&f, 0, SIEFFS_SEEK_END), SIEFFS_ERR_NOENT);
+	OK(sieffs_close(&f));
+	OK(sieffs_unlink(&vol, "/new"));
+	OK(sieffs_mkdir(&vol, "/old"));
+	OK(sieffs_opendir(&vol, "/old", &d));
+	OK(sieffs_rmdir(&vol, "/old"));
+	OK(sieffs_mkdir(&vol, "/new"));
+	EQ(sieffs_readdir(&d, &e), SIEFFS_ERR_NOENT);
+	OK(sieffs_closedir(&d));
+	sim_free(&sim);
+
+	cfg.id_limit = 0;
+	OK(format_sim(&sim, &cfg, RULES));
+	memset(data, 'A', sizeof(data));
+	put("/f", data, sizeof(data));
+	OK(sieffs_open(&vol, "/f", SIEFFS_O_RDWR, piece, &f));
+	memset(data, 'B', sizeof(data));
+	sim_cut(&sim, sim.ops + (layout_under_test == SIEFFS_LAYOUT_ELKA ? 7 : 6));
+	EQ(sieffs_write(&f, data, sizeof(data)) < 0, 1);
+	sim_cut(&sim, -1);
+	OK(sieffs_mount(&vol, &sim.flash, &cfg));
+	OK(sieffs_open(&vol, "/f", SIEFFS_O_RDONLY, NULL, &f));
+	EQ(sieffs_read(&f, got, sizeof(got)), sizeof(got));
+	memset(data + CHUNK, 'A', CHUNK);
+	EQ(memcmp(got, data, sizeof(data)), 0);
+	OK(sieffs_close(&f));
+	refusing(&sim);
+	for (int write_first = 0; write_first <= 1; write_first++) {
+		OK(sieffs_format(&vol));
+		put("/f", "a", 1);
+		OK(sieffs_open(&vol, "/f", SIEFFS_O_RDWR | SIEFFS_O_TRUNC, piece, &f));
+		fail_program_from = 0;
+		EQ(write_first ? sieffs_write(&f, data, sizeof(data)) : sieffs_flush(&f), SIEFFS_ERR_IO);
+		fail_program_from = -1;
+		EQ(f.trunc, 1);
+		if (write_first)
+			EQ(sieffs_write(&f, data, sizeof(data)), sizeof(data));
+		OK(sieffs_flush(&f));
+		OK(sieffs_close(&f));
+		OK(sieffs_mount(&vol, &sim.flash, &cfg));
+		OK(sieffs_stat(&vol, "/f", &st));
+		EQ(st.size, write_first ? sizeof(data) : 0);
+		if (write_first) {
+			OK(sieffs_open(&vol, "/f", SIEFFS_O_RDONLY, NULL, &f));
+			EQ(sieffs_read(&f, got, sizeof(got)), sizeof(got));
+			EQ(memcmp(got, data, sizeof(data)), 0);
+			OK(sieffs_close(&f));
+		}
+	}
+
+	/* A refusal during chain disposal comes after the shortened header commits. */
+	OK(sieffs_open(&vol, "/f", SIEFFS_O_RDWR | SIEFFS_O_TRUNC, piece, &f));
+	sieffs_hdr_t hdr;
+	OK(obj_hdr_read(&vol, f.id, &hdr));
+	record_range(hdr.next, &fail_read_lo, &fail_read_hi);
+	EQ(sieffs_flush(&f), SIEFFS_ERR_IO);
+	EQ(f.trunc, 0);
+	refusing(&sim);
+	OK(sieffs_stat(&vol, "/f", &st));
+	EQ(st.size, 0);
+	OK(sieffs_close(&f));
+	OK(sieffs_format(&vol));
+	put("/x", "X", 1);
+	OK(sieffs_unlink(&vol, "/x"));
+	EQ(vol.blocks[0].dead_bytes > 0, 1);
+	long ops = sim.ops;
+	EQ(sieffs_gc(&vol, 1), 0);
+	EQ(sim.ops, ops);
+	sim_free(&sim);
+	return 0;
+}
+
+static int t_review4_repair(void) {
+	sieffs_config_t cfg;
+	nor_sim_t sim;
+	sieffs_hdr_t child, root;
+	cfg_of(&cfg, (sieffs_layout_t)layout_under_test, CHUNK);
+	OK(format_sim(&sim, &cfg, RULES));
+	long total = 0;
+	for (long cut = -1; cut <= total; cut++) {
+		OK(sieffs_format(&vol));
+		put("/name191", "A", 1);
+		long start = sim.ops;
+		if (cut >= 0)
+			sim_cut(&sim, start + cut);
+		int r = sieffs_rename(&vol, "/name191", "/name119");
+		if (cut < 0) {
+			OK(r);
+			total = sim.ops - start;
+		}
+		sim_cut(&sim, -1);
+		OK(sieffs_mount(&vol, &sim.flash, &cfg));
+		EQ(vol.mended, 0);
+		EQ(listed_as("/", "name191") + listed_as("/", "name119"), 1);
+	}
+	put("/name191", "B", 1);
+	EQ(sieffs_rename(&vol, "/name191", "/name119"), SIEFFS_ERR_EXIST);
+	OK(obj_hdr_read(&vol, ROOT_ID, &root));
+	OK(obj_hdr_read(&vol, obj_id_of("/name191"), &child));
+	OK(dir_add(&vol, &root, child.id, &child.name));
+	EQ(listed_as("/", "name191"), 2);
+	OK(sieffs_mount(&vol, &sim.flash, &cfg));
+	EQ(vol.mended, 1);
+	EQ(listed_as("/", "name191"), 1);
+	EQ(listed_as("/", "name119"), 1);
+
+	/* Simulate a torn link, then refuse the candidate part's payload once. */
+	OK(sieffs_format(&vol));
+	put("/f", NULL, 2 * CHUNK);
+	OK(obj_hdr_read(&vol, obj_id_of("/f"), &child));
+	uint32_t part = child.next;
+	child.next |= 0x10000;
+	OK(obj_hdr_write(&vol, &child));
+	refusing(&sim);
+	record_range(part, &fail_read_lo, &fail_read_hi);
+	fail_range_once = 1;
+	long ops = sim.ops;
+	OK(sieffs_mount(&vol, &sim.flash, &cfg));
+	EQ(vol.read_errors, 1);
+	EQ(vol.readonly, 1);
+	EQ(sim.ops, ops);
+	OK(sieffs_mount(&vol, &sim.flash, &cfg));
+	EQ(verify("/f", 2 * CHUNK), 1);
+
+	/* A failed lookup of the header must stop deletion before any data goes. */
+	OK(obj_hdr_read(&vol, child.id, &child));
+	/* Force this lookup to read the FIT so the fault targets the header. */
+	vol.fit_tags[child.id % 256] = 0;
+	fail_read_nth = reads_seen;
+	ops = sim.ops;
+	EQ(obj_records_delete(&vol, &child), SIEFFS_ERR_IO);
+	EQ(sim.ops, ops);
+	refusing(&sim);
+	record_range(part, &fail_read_lo, &fail_read_hi);
+	EQ(sieffs_unlink(&vol, "/f"), SIEFFS_ERR_IO);
+	refusing(&sim);
+	OK(sieffs_mount(&vol, &sim.flash, &cfg));
+	EQ(vol.nrecords, 6);
+	sim_free(&sim);
+	return 0;
+}
+
 /* Repeated writes with a fixed clock, one-piece replacements and lookup hints. */
 static int t_io_cost(void) {
 	sieffs_config_t cfg;
@@ -4109,6 +4329,7 @@ static int t_rewrite(void) {
 
 typedef int (*test_fn)(void);
 static const struct { const char *name; test_fn fn; } tests[] = {
+	{"review4_mount", t_review4_mount}, {"review4_files", t_review4_files}, {"review4_repair", t_review4_repair},
 	{"scratch", t_scratch}, {"rewrite", t_rewrite}, {"io_cost", t_io_cost}, {"empty", t_empty}, {"files", t_files}, {"dirs", t_dirs}, {"many", t_many},
 	{"writable_space", t_writable_space},
 	{"full", t_full}, {"used", t_used}, {"tiny", t_tiny}, {"small", t_small}, {"space", t_space}, {"cost", t_cost}, {"walk", t_walk}, {"perf", t_perf}, {"power", t_power},

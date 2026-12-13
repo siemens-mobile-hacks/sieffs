@@ -223,55 +223,68 @@ static void decode(const sieffs_volume_t *vol, uint32_t v, rec_loc_t *loc) {
 	}
 }
 
-static int index_get(const sieffs_volume_t *vol, uint32_t id, rec_loc_t *loc) {
-	uint32_t nslots = vol->nslots, s = slot_of(vol, id);
-	if (id == ID_NONE)
-		return 0;   /* the key of a free slot */
-	for (uint32_t i = 0; i < nslots; i++) {
-		uint32_t k = (s + i) & (nslots - 1);
+/* The key's slot or the first empty slot in its probe sequence. The index
+ * is at most three quarters full, so there is always an empty slot. */
+static uint32_t index_slot(const sieffs_volume_t *vol, uint32_t id) {
+	uint32_t mask = vol->nslots - 1, k = slot_of(vol, id);
+	for (;;) {
 		WORK(1);
-		if (vol->keys[k] == id) {
-			decode(vol, vol->vals[k], loc);
-			return 1;
-		}
-		if (vol->keys[k] == ID_NONE)
-			return 0;
+		if (vol->keys[k] == ID_NONE || index_id(vol->keys[k]) == id)
+			return k;
+		k = (k + 1) & mask;
 	}
-	return 0;
+}
+
+static int index_get(const sieffs_volume_t *vol, uint32_t id, rec_loc_t *loc) {
+	uint32_t k = index_slot(vol, id);
+	if (vol->keys[k] == ID_NONE)
+		return 0;
+	decode(vol, vol->vals[k], loc);
+	return 1;
+}
+
+/* A reader's tag stays with the key across replacements, moves and probe shifts.
+ * Removing the key drops it. Assign tags lazily so writes alone never exhaust them. */
+uint32_t st_reader_tag(sieffs_volume_t *vol, uint32_t id, int assign) {
+	uint32_t *key = &vol->keys[index_slot(vol, id)];
+	if (*key == ID_NONE)
+		return 0;
+	if (assign && !(*key >> 16)) {
+		if (!++vol->reader_tag) {
+			/* Invalidate outstanding readers before reusing any tag. */
+			vol->reader_epoch += 0x10000u;
+			for (uint32_t k = 0; k < vol->nslots; k++)
+				vol->keys[k] = index_id(vol->keys[k]);
+			vol->reader_tag = 1;
+		}
+		*key |= (uint32_t)vol->reader_tag << 16;
+	}
+	return vol->reader_epoch | (*key >> 16);
+}
+
+/* During mount there are no readers. Use their tag to count each valid parent
+ * slot just once, independently of the reachability marks on stale slots. */
+int st_note_entry(sieffs_volume_t *vol, uint32_t id) {
+	uint32_t *key = &vol->keys[index_slot(vol, id)];
+	if (*key >> 16)
+		return 0;
+	*key |= 1u << 16;
+	return 1;
 }
 
 /* The top bit is free in both layouts. Return 1 only on the first visit. */
 int st_mark(sieffs_volume_t *vol, uint32_t id) {
-	uint32_t nslots = vol->nslots, s = slot_of(vol, id);
-	if (id == ID_NONE)
+	uint32_t k = index_slot(vol, id);
+	if (vol->keys[k] == ID_NONE)
 		return 0;
-	for (uint32_t i = 0; i < nslots; i++) {
-		uint32_t k = (s + i) & (nslots - 1);
-		WORK(1);
-		if (vol->keys[k] == id) {
-			uint32_t was = vol->vals[k] & REACHED;
-			vol->vals[k] |= REACHED;
-			return !was;
-		}
-		if (vol->keys[k] == ID_NONE)
-			return 0;
-	}
-	return 0;
+	uint32_t was = vol->vals[k] & REACHED;
+	vol->vals[k] |= REACHED;
+	return !was;
 }
 
 int st_marked(const sieffs_volume_t *vol, uint32_t id) {
-	uint32_t nslots = vol->nslots, s = slot_of(vol, id);
-	if (id == ID_NONE)
-		return 0;
-	for (uint32_t i = 0; i < nslots; i++) {
-		uint32_t k = (s + i) & (nslots - 1);
-		WORK(1);
-		if (vol->keys[k] == id)
-			return (vol->vals[k] & REACHED) != 0;
-		if (vol->keys[k] == ID_NONE)
-			return 0;
-	}
-	return 0;
+	uint32_t k = index_slot(vol, id);
+	return vol->keys[k] != ID_NONE && (vol->vals[k] & REACHED);
 }
 
 void st_unmark_all(sieffs_volume_t *vol) {
@@ -279,54 +292,36 @@ void st_unmark_all(sieffs_volume_t *vol) {
 	uint32_t n = slots ? vol->nrecords : vol->nslots;
 	for (uint32_t i = 0; i < n; i++) {
 		uint32_t k = slots ? slots[i] : i;
+		vol->keys[k] = index_id(vol->keys[k]);
 		vol->vals[k] &= ~REACHED;
 	}
 }
 
 static int index_put(sieffs_volume_t *vol, uint32_t id, const rec_loc_t *loc) {
 	vol->fit_tags[id % 256] = 0;
-	uint32_t nslots = vol->nslots, s = slot_of(vol, id);
-	for (uint32_t i = 0; i < nslots; i++) {
-		uint32_t k = (s + i) & (nslots - 1);
-		WORK(1);
-		if (vol->keys[k] == id) {
-			vol->vals[k] = encode(vol, loc);
-			return SIEFFS_OK;
-		}
-		if (vol->keys[k] == ID_NONE) {
-			if (vol->nrecords >= nslots / 4 * 3)
-				return SIEFFS_ERR_OVERFLOW;
-			vol->keys[k] = id;
-			vol->vals[k] = encode(vol, loc);
-			if (vol->chain_id == ID_NONE && vol->chain_count < sizeof(vol->chain) / sizeof(vol->chain[0]))
-				vol->chain[vol->chain_count++] = k;
-			vol->nrecords++;
-			return SIEFFS_OK;
-		}
+	uint32_t k = index_slot(vol, id);
+	if (vol->keys[k] == ID_NONE) {
+		if (vol->nrecords >= vol->nslots / 4 * 3)
+			return SIEFFS_ERR_OVERFLOW;
+		vol->keys[k] = id;
+		if (vol->chain_id == ID_NONE && vol->chain_count < sizeof(vol->chain) / sizeof(vol->chain[0]))
+			vol->chain[vol->chain_count++] = k;
+		vol->nrecords++;
 	}
-	return SIEFFS_ERR_OVERFLOW;
+	vol->vals[k] = encode(vol, loc);
+	return SIEFFS_OK;
 }
 
 static void index_remove(sieffs_volume_t *vol, uint32_t id) {
 	if (vol->chain_id == ID_NONE)
 		vol->chain_count = ID_NONE;
 	vol->fit_tags[id % 256] = 0;
-	uint32_t nslots = vol->nslots, s = slot_of(vol, id), hole = 0, i;
+	uint32_t nslots = vol->nslots, hole = index_slot(vol, id);
+	if (vol->keys[hole] == ID_NONE)
+		return;
 	/* The id may be given out again: a walk that found it is no longer sure. */
 	vol->cuts++;
 	vol->name_next = 0;
-	for (i = 0; i < nslots; i++) {
-		uint32_t k = (s + i) & (nslots - 1);
-		WORK(1);
-		if (vol->keys[k] == id) {
-			hole = k;
-			break;
-		}
-		if (vol->keys[k] == ID_NONE)
-			return;
-	}
-	if (i == nslots)
-		return;
 	/* With open addressing the entries after the hole, up to the next free slot, may need it:
 	 * each moves back when the hole lies between its own slot and where it is. */
 	vol->keys[hole] = ID_NONE;
@@ -334,7 +329,7 @@ static void index_remove(sieffs_volume_t *vol, uint32_t id) {
 		uint32_t home;
 		if (vol->keys[k] == ID_NONE)
 			break;
-		home = slot_of(vol, vol->keys[k]);
+		home = slot_of(vol, index_id(vol->keys[k]));
 		if (((k - home) & (nslots - 1)) >= ((k - hole) & (nslots - 1))) {
 			vol->keys[hole] = vol->keys[k];
 			vol->vals[hole] = vol->vals[k];
@@ -539,7 +534,7 @@ static int scan_block(sieffs_volume_t *vol, uint32_t bi, int fix) {
 			off -= st_fit_size(vol, 0);
 			continue;
 		}
-		if (!entry_in_block(vol, &e, off)) {
+		if ((e.flags == F_VALID && e.id > ID_MAX) || !entry_in_block(vol, &e, off)) {
 			damaged = 1;
 			break;
 		}
@@ -694,8 +689,13 @@ int st_scan(sieffs_volume_t *vol, int fix) {
 int st_repair_blocks(sieffs_volume_t *vol) {
 	/* A block the flash does not format stays out of the volume (format_block_as()). */
 	for (uint32_t bi = 0; bi < vol->flash->nblocks; bi++) {
-		if (!(vol->blocks[bi].flags & SIEFFS_BF_FORMAT) || format_block_as(vol, bi, vol->fresh_count))
+		if (!(vol->blocks[bi].flags & SIEFFS_BF_FORMAT))
 			continue;
+		if (format_block_as(vol, bi, vol->fresh_count)) {
+			if (vol->readonly)
+				return SIEFFS_ERR_IO;
+			continue;
+		}
 		vol->nformatted++;
 		vol->capacity += vol->flash->block_size - (is_elka(vol) ? 2 * ELKA_UNIT : 32u);
 	}
@@ -809,7 +809,13 @@ static int format_block_as(sieffs_volume_t *vol, uint32_t bi, uint32_t count) {
 	if (r) {
 		/* The block leaves the volume. Its header's state goes to 0, so that the next mount takes
 		 * none of what the erase may have left for records, and tries to format it again. */
-		(void)state_program(vol, block_off(vol, bi) + header_off(vol) + 12, 0);
+		uint32_t off = block_off(vol, bi) + header_off(vol) + 12, state;
+		if (state_program(vol, off, 0) &&
+		    (rd32(vol, off, &state) || state_round(state) == F_VALID || state_round(state) == F_MID)) {
+			/* The next scan could still select this block's old records. */
+			vol->readonly = 1;
+			return SIEFFS_ERR_IO;
+		}
 		if (b->flags & SIEFFS_BF_FORMATTED) {
 			vol->nformatted--;
 			vol->capacity -= vol->flash->block_size - (is_elka(vol) ? 2 * ELKA_UNIT : 32u);
@@ -826,7 +832,7 @@ static int format_block_as(sieffs_volume_t *vol, uint32_t bi, uint32_t count) {
 			if (vol->keys[k] != ID_NONE) {
 				decode(vol, vol->vals[k], &loc);
 				if (loc.block == bi) {
-					index_remove(vol, vol->keys[k]);
+					index_remove(vol, index_id(vol->keys[k]));
 					continue;
 				}
 			}
@@ -1617,8 +1623,12 @@ int st_format_all(sieffs_volume_t *vol) {
 			other++;
 		else
 			formatted += st_format_block(vol, bi, 1) ? 0 : 1;
+		if (vol->readonly) {
+			r = SIEFFS_ERR_IO;
+			break;
+		}
 	}
-	if (formatted < 2)
+	if (!r && formatted < 2)
 		r = formatted + other >= 2 ? SIEFFS_ERR_EXIST : SIEFFS_ERR_IO;
 	vol->nrecords = 0;
 	vol->nformatted = r ? 0 : (uint16_t)formatted;

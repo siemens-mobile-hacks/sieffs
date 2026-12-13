@@ -38,7 +38,6 @@ void env_free(env_t *e) {
 
 int env_mount(env_t *e, int readonly) {
 	env_ram_t *r = e->ram;
-	memset(&r->vol, 0xA5, sizeof(r->vol));
 	memset(r->keys, 0xA5, sizeof(r->keys));
 	memset(r->vals, 0xA5, sizeof(r->vals));
 	memset(r->blocks, 0xA5, sizeof(r->blocks));

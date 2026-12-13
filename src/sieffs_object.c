@@ -150,26 +150,31 @@ static int patch_link(sieffs_volume_t *vol, const rec_loc_t *loc, uint32_t part)
 	return st_patch_record(vol, loc, 8, b, 4);
 }
 
+static int delete_if_present(sieffs_volume_t *vol, uint32_t id) {
+	rec_loc_t loc;
+	int r = st_locate(vol, id, &loc);
+	if (r == SIEFFS_ERR_NOENT)
+		return SIEFFS_OK;
+	return r ? r : st_delete_record(vol, &loc);
+}
+
 /* Deletes every record of a chain: the header, then the data and parts (F6). */
 int obj_records_delete(sieffs_volume_t *vol, const sieffs_hdr_t *hdr) {
-	rec_loc_t loc;
 	uint32_t next = hdr->next;
 	part_t p;
-	int r = SIEFFS_OK, first = SIEFFS_OK;
-	if (st_locate(vol, hdr->id, &loc) == SIEFFS_OK)
-		first = r = st_delete_record(vol, &loc);
-	if (!r && st_locate(vol, hdr->id + 1, &loc) == SIEFFS_OK)
-		r = st_delete_record(vol, &loc);
-	for (uint32_t k = 0; !r && k < 0x10000 && next != ID_NONE && next <= ID_MAX; k++) {
-		if (part_read(vol, next, &p))
-			break;
-		if (st_locate(vol, p.id, &loc) == SIEFFS_OK)
-			r = st_delete_record(vol, &loc);
-		if (!r && st_locate(vol, p.id + 1, &loc) == SIEFFS_OK)
-			r = st_delete_record(vol, &loc);
+	int r = delete_if_present(vol, hdr->id);
+	if (!r)
+		r = delete_if_present(vol, hdr->id + 1);
+	for (uint32_t k = 0; !r && k < 0x10000 && next <= ID_MAX; k++) {
+		r = part_read(vol, next, &p);
+		if (r)
+			return r == SIEFFS_ERR_NOENT || r == SIEFFS_ERR_INVAL ? SIEFFS_OK : r;
+		r = delete_if_present(vol, p.id);
+		if (!r)
+			r = delete_if_present(vol, p.id + 1);
 		next = p.next;
 	}
-	return r ? r : first;
+	return r;
 }
 
 /* ---------------------------------------------------------------- directories */
@@ -644,6 +649,10 @@ static uint32_t piece_len(const sieffs_volume_t *vol, uint32_t size, uint32_t pi
 static int check_file(sieffs_file_t *file, int writing) {
 	if (!file || file->open != 1 || !handle_live(file->vol, file->gen))
 		return SIEFFS_ERR_INVAL;
+	if (!file->writing &&
+	    (!file->seen_ok || file->seen != file->vol->changes || (file->incarnation & 0xFFFF0000u) != file->vol->reader_epoch) &&
+	    file->incarnation != st_reader_tag(file->vol, file->id, 0))
+		return SIEFFS_ERR_NOENT;
 	if (writing && !file->writing)
 		return SIEFFS_ERR_INVAL;
 	return SIEFFS_OK;
@@ -1728,9 +1737,14 @@ static int fix_link(sieffs_volume_t *vol, sieffs_hdr_t *hdr) {
 		if (r != SIEFFS_ERR_NOENT && r != SIEFFS_ERR_INVAL)
 			return r;
 		for (uint32_t i = 0; i < vol->nslots; i++) {
-			uint32_t id = vol->keys[i];
+			uint32_t id = index_id(vol->keys[i]);
 			rec_loc_t loc;
-			if (id == ID_NONE || (id & 1) || id < FIRST_ID || (next & id) != id || part_read(vol, id, &p) || p.prev != holder)
+			if (id == ID_NONE || (id & 1) || id < FIRST_ID || (next & id) != id)
+				continue;
+			r = part_read(vol, id, &p);
+			if (r && r != SIEFFS_ERR_NOENT && r != SIEFFS_ERR_INVAL)
+				return r;
+			if (r || p.prev != holder)
 				continue;
 			r = st_locate(vol, holder, &loc);
 			return r ? r : patch_link(vol, &loc, id);
@@ -1814,10 +1828,10 @@ static int check_entries(sieffs_volume_t *vol, sieffs_hdr_t *dir, int fix) {
 			continue;
 		} else if (word == 0xFFFF0000u) {
 			clear = 1;
+		} else if (child.parent == parent && word == (0xFFFF0000u | nm_hash(child.name.units, child.name.len))) {
+			clear = !st_note_entry(vol, id);
 		} else {
 			uint32_t want = 0xFFFF0000u | nm_hash(child.name.units, child.name.len);
-			if (child.parent == parent && word == want)
-				continue;
 			/* Renamed: its entry goes where its header says, unless it is there already. */
 			if (obj_hdr_read(vol, child.parent, dir) || !is_dir(dir))
 				continue;
@@ -1914,6 +1928,8 @@ static int mark_reached(sieffs_volume_t *vol, int *unsure, sieffs_hdr_t *hdr) {
 					if (has_entry(vol, hdr, child.id, 0xFFFF0000u | nm_hash(child.name.units, child.name.len)) == 0)
 						n++;
 				}
+			} else if (!st_note_entry(vol, cid)) {
+				n++;
 			}
 			if (is_dir(&child))
 				schedule_header(vol, cid, &first);
@@ -1995,7 +2011,7 @@ int obj_check(sieffs_volume_t *vol, int fix) {
 	uint32_t count = slots ? vol->nrecords : vol->nslots;
 	for (uint32_t i = 0; !unsure && i < count; i++) {
 		uint32_t k = slots ? slots[i] : i;
-		if (vol->keys[k] != ID_NONE && vol->keys[k] >= FIRST_ID && !(vol->vals[k] & REACHED))
+		if (vol->keys[k] != ID_NONE && index_id(vol->keys[k]) >= FIRST_ID && !(vol->vals[k] & REACHED))
 			more++;
 	}
 	n += more;

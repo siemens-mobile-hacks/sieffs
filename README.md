@@ -11,13 +11,14 @@ wanted.
   wrote, and it reads what they wrote. Where it differs: `doc/differences.md`.
 - The caller gives the flash (read, program, erase over `nblocks` blocks) and all memory; the
   driver allocates nothing and keeps no state outside the structures it is given.
-- Power loss at any point leaves the volume mountable with every file as it was before the
-  operation or after it: each change is a new record, marked valid when complete. The mount
-  repairs what a cut left as the stock firmware's boot does, so that both take the same records
-  and the firmware still boots after the driver writes on. What a cut left of an operation of
-  several records, which the firmware mends from its journal, the mount mends from the tree:
-  half-cleared and half-renamed entries, records nothing leads to (`doc/differences.md`). It
-  writes nothing when no cut left anything (`cfg.readonly`: never).
+- Power loss protection applies to individual record replacements. A new record becomes
+  valid only when complete. Each piece of a file commits independently, so an interrupted
+  overwrite can leave new pieces alongside old ones. The size and chain commit separately.
+  Shrinking commits the shorter header before reclaiming the old tail. An interrupted
+  rewrite with `O_TRUNC` can leave the old file, an empty file or committed new data.
+  On mount, the driver selects the same records as the stock firmware. It uses the tree
+  to repair interrupted renames, half-cleared entries and unreachable records
+  (`doc/differences.md`). A clean mount or a mount with `cfg.readonly` writes nothing.
 
 ## Build
 
@@ -51,7 +52,7 @@ Stack numbers are per function and exclude callees and interrupt handlers. See t
 
 sieffs_flash_t flash = { my_ctx, my_read, my_program, my_erase, base, block_size, nblocks };
 sieffs_config_t cfg = { 0 };
-sieffs_volume_t vol;
+sieffs_volume_t vol = {0};
 
 cfg.layout      = SIEFFS_LAYOUT_ELKA;      /* or SIEFFS_LAYOUT_SGOLD2 */
 cfg.name        = "FFS_0";                 /* the name in the blocks' headers */
@@ -75,6 +76,10 @@ sieffs_open(&vol, "/dir/file", SIEFFS_O_WRONLY | SIEFFS_O_CREAT, piece, &f);
 sieffs_write(&f, data, sizeof(data));
 sieffs_close(&f);
 ```
+
+Zero-initialize the volume before its first mount and preserve it across mounts. A new mount
+attempt invalidates all handles and discards buffered writes even if validation fails. Call
+`sieffs_unmount` first to flush pending writes.
 
 The API: `mount`, `unmount`, `format`, `formatted`; files `open`, `close`, `flush`, `read`, `write`,
 `seek`, `truncate`; names `unlink`, `mkdir`, `rmdir`, `rename`, `stat`, `set_time`, `set_attr`;

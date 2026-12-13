@@ -131,6 +131,13 @@ uint32_t st_data_limit(const sieffs_volume_t *vol);
 uint32_t st_top_bit(uint32_t v);
 uint32_t st_fit_size(const sieffs_volume_t *vol, uint32_t size);
 int st_scan(sieffs_volume_t *vol, int fix);
+/* The upper half of an occupied key is available for a reader tag. */
+static inline uint32_t index_id(uint32_t key) {
+	return key == ID_NONE ? ID_NONE : key & 0xFFFFu;
+}
+
+uint32_t st_reader_tag(sieffs_volume_t *vol, uint32_t id, int assign);
+int st_note_entry(sieffs_volume_t *vol, uint32_t id);
 int st_index_get(const sieffs_volume_t *vol, uint32_t id, rec_loc_t *loc);
 int st_index_put(sieffs_volume_t *vol, uint32_t id, const rec_loc_t *loc);
 void st_index_remove(sieffs_volume_t *vol, uint32_t id);

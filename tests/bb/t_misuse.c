@@ -260,6 +260,7 @@ static void g_attrs(void *arg) {
 	CHECK((st.attributes & 0x7) == 3, "%s: set_attr(READONLY|HIDDEN) shows %04x", m->ctx, st.attributes);
 	CHECK(!sieffs_set_attr(v, "/d/g", 0), "%s: set_attr(0)", m->ctx);
 	uint32_t t[] = {sieffs_fat_time(1970, 1, 1, 0, 0, 0), sieffs_fat_time(2200, 13, 0, 25, 61, 99), sieffs_fat_time(1980, 0, 32, 24, 60, 60)};
+	CHECK(t[1] == sieffs_fat_time(2107, 12, 31, 23, 59, 58), "%s: upper FAT time clamp", m->ctx);
 	for (int i = 0; i < 3; i++)
 		bb_note("%s: sieffs_fat_time of out-of-range fields %d: %08x", m->ctx, i, t[i]);
 	intact(m);
@@ -308,7 +309,7 @@ static void g_config(void *arg) {
 		{"index keys NULL", 5, 0}, {"blocks NULL", 6, 0},
 	};
 	for (unsigned i = 0; i < sizeof(bad) / sizeof(bad[0]); i++) {
-		sieffs_volume_t v;
+		sieffs_volume_t v = {0};
 		cfg = r->cfg;
 		switch (bad[i].field) {
 		case 0: cfg.index.n = bad[i].val; break;

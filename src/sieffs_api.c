@@ -29,7 +29,7 @@ uint32_t sieffs_fat_time(uint32_t year, uint8_t month, uint8_t day, uint8_t hour
 	if (year < 1980)
 		return 0x00210000u;  /* 1980-01-01 00:00:00 */
 	if (year > 2107)
-		return 0xFF9F6600u;  /* 2107-12-31 23:59:58 */
+		return 0xFF9FBF7Du;  /* 2107-12-31 23:59:58 */
 	/* A field out of its range would spill into the one above it: each is held to its range. */
 	month = month < 1 ? 1 : month > 12 ? 12 : month;
 	day = day < 1 ? 1 : day > 31 ? 31 : day;
@@ -56,7 +56,7 @@ static int check_flash(const sieffs_flash_t *flash, sieffs_layout_t layout) {
 
 static int check_config(const sieffs_config_t *cfg, const sieffs_flash_t *flash) {
 	uint32_t name_len = 0;
-	int r = check_flash(flash, cfg->layout);
+	int r = cfg ? check_flash(flash, cfg->layout) : SIEFFS_ERR_INVAL;
 	if (r)
 		return r;
 	if (cfg->layout != SIEFFS_LAYOUT_ELKA && cfg->layout != SIEFFS_LAYOUT_SGOLD2)
@@ -89,6 +89,8 @@ static void new_generation(sieffs_volume_t *vol) {
 
 /* A mount that fails leaves the volume unmounted: no call takes it for one. */
 static int mount_failed(sieffs_volume_t *vol, int r) {
+	for (uint32_t i = 0; i < SIEFFS_WRITERS; i++)
+		vol->writers[i] = NULL;
 	vol->flash = NULL;
 	vol->nformatted = 0;
 	return r;
@@ -97,7 +99,7 @@ static int mount_failed(sieffs_volume_t *vol, int r) {
 /* Whether the index holds a record of a file or a directory: an id the driver gives out. */
 static int holds_objects(const sieffs_volume_t *vol) {
 	for (uint32_t k = 0; k < vol->nslots; k++)
-		if (vol->keys[k] != ID_NONE && vol->keys[k] >= FIRST_ID)
+		if (vol->keys[k] != ID_NONE && index_id(vol->keys[k]) >= FIRST_ID)
 			return 1;
 	return 0;
 }
@@ -113,7 +115,7 @@ int sieffs_mount(sieffs_volume_t *vol, const sieffs_flash_t *flash, const sieffs
 		return SIEFFS_ERR_INVAL;
 	r = check_config(cfg, flash);
 	if (r)
-		return r;
+		return mount_failed(vol, r);
 	gen = vol->gen;
 	for (uint32_t i = 0; i < sizeof(*vol); i++)
 		((uint8_t *)vol)[i] = 0;
@@ -403,6 +405,7 @@ int sieffs_open(sieffs_volume_t *vol, const char *path, int flags, uint8_t *piec
 	file->piece = piece;
 	file->open = 1;
 	file->gen = vol->gen;
+	file->incarnation = writing ? 0 : st_reader_tag(vol, hdr.id, 1);
 	/* Lookup just validated this reader's header. */
 	file->seen_ok = !writing;
 	file->seen = vol->changes;
@@ -532,8 +535,11 @@ int sieffs_rename(sieffs_volume_t *vol, const char *from, const char *to) {
 			/* Deeper than a path goes: directories that are each other's parents. */
 			if (++depth > PATH_DEPTH)
 				return SIEFFS_ERR_IO;
-			if (obj_hdr_read(vol, ancestor, &cur) || !is_dir(&cur) || cur.parent == ancestor)
-				break;
+			r = obj_hdr_read(vol, ancestor, &cur);
+			if (r)
+				return r;
+			if (!is_dir(&cur) || cur.parent == ancestor)
+				return SIEFFS_ERR_IO;
 			ancestor = cur.parent;
 		}
 	}
@@ -557,6 +563,11 @@ int sieffs_rename(sieffs_volume_t *vol, const char *from, const char *to) {
 		return r;
 	} else if (pending_name(vol, pt.dir, &pt.name)) {
 		return SIEFFS_ERR_EXIST;
+	}
+	/* A hash collision leaves the existing slot exactly right for the new name. */
+	if (hdr.parent == pt.dir && nm_hash(hdr.name.units, hdr.name.len) == nm_hash(pt.name.units, pt.name.len)) {
+		hdr.name = pt.name;
+		return obj_hdr_write(vol, &hdr);
 	}
 	/* 1: the header as a new record, with the new name and directory. The firmware clears the
 	 * source entry first (D1), which its journal makes safe; without one, a cut there would
@@ -669,6 +680,7 @@ int sieffs_opendir(sieffs_volume_t *vol, const char *path, sieffs_dir_t *dir) {
 	dir->checkpoint = hdr.id;
 	dir->open = 1;
 	dir->gen = vol->gen;
+	dir->incarnation = st_reader_tag(vol, hdr.id, 1);
 	return SIEFFS_OK;
 }
 
@@ -681,6 +693,8 @@ int sieffs_readdir(sieffs_dir_t *dir, sieffs_dirent_t *entry) {
 	int r;
 	if (!dir || dir->open != 1 || !entry || !handle_live(dir->vol, dir->gen))
 		return SIEFFS_ERR_INVAL;
+	if (dir->incarnation != st_reader_tag(dir->vol, dir->id, 0))
+		return SIEFFS_ERR_NOENT;
 	for (;;) {
 		const uint8_t *e;
 		uint32_t id;
