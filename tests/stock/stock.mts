@@ -312,11 +312,13 @@ async function cutPower(session: any, image: string): Promise<void> {
     }
 }
 
-function fresh(v: Volume, name: string): string {
+// Each case needs a private writable image. Clone on filesystems that
+// support it, and let Node copy the bytes otherwise.
+function fresh(v: Volume, name: string, source = path.join(FULLFLASHES, v.file)): string {
     const dir = path.join(WORK, v.phone.device, name);
     fs.mkdirSync(dir, { recursive: true });
     const image = path.join(dir, v.file);
-    fs.copyFileSync(path.join(FULLFLASHES, v.file), image);
+    fs.copyFileSync(source, image, fs.constants.COPYFILE_FICLONE);
     for (const f of fs.readdirSync(FULLFLASHES).filter((f) => f.startsWith(v.file) && f !== v.file)) {
         fs.copyFileSync(path.join(FULLFLASHES, f), path.join(dir, f));
     }
@@ -389,19 +391,18 @@ async function driverCuts(v: Volume): Promise<void> {
     await finishCases(cases);
 
     function prepare(op: string, args: (v: Volume) => string[], requested?: number[]) {
-        const probe = fresh(v, `driver-${op}-probe`);
-        fs.copyFileSync(base, probe);
+        const seed = op === "folder" ? fresh(v, "driver-folder-base", base) : base;
         const dirs = op === "mvdir" ? ["/t", "/c"] : ["/t"];
         const files = new Map(originals);
         if (op === "folder") {
-            for (const d of ["/t/d", "/t/into", "/t/d/sub"]) must(tool(v, probe, ["mkdir", d]), d);
+            for (const d of ["/t/d", "/t/into", "/t/d/sub"]) must(tool(v, seed, ["mkdir", d]), d);
             for (const file of ["/t/d/f", "/t/d/sub/g", "/t/into/h"]) {
                 const data = bytes(file, 101);
                 files.set(file, data);
-                must(tool(v, probe, ["put", file, local("in", data)]), file);
+                must(tool(v, seed, ["put", file, local("in", data)]), file);
             }
         }
-        const baseData = fs.readFileSync(probe);
+        const probe = fresh(v, `driver-${op}-probe`, seed);
         // A refused torn mount gives us no driver view. Check both possible
         // complete outcomes independently so two broken views can't agree.
         const allowed: View[] = [];
@@ -429,15 +430,13 @@ async function driverCuts(v: Volume): Promise<void> {
             .filter((j) => j > 0 && j < total);
         console.log(`${op}: ${total} flash operations; cuts after ${points.join(", ")}`);
         for (const j of points) {
-            const cut = fresh(v, `driver-${op}-${j}`);
-            fs.writeFileSync(cut, baseData);
+            const cut = fresh(v, `driver-${op}-${j}`, seed);
             const stopped = tool(v, cut, args(v), { SIEFFSIMG_CUT: String(j) });
             if (!stopped.err.includes("then the cut")) throw new Error(op + " missed cut " + j);
-            fs.copyFileSync(cut, path.join(path.dirname(cut), "as-cut.bin"));
+            fs.copyFileSync(cut, path.join(path.dirname(cut), "as-cut.bin"), fs.constants.COPYFILE_FICLONE);
             const asCut = cutView(v, cut, dirs);
             // The phone first: its boot repairs what the cut left, and the driver then reads the same
-            const phoneFirst = fresh(v, `driver-${op}-${j}-phone`);
-            fs.copyFileSync(cut, phoneFirst);
+            const phoneFirst = fresh(v, `driver-${op}-${j}-phone`, cut);
             cases.push(phoneCase(v, phoneFirst, `${v.phone.device} ${op} cut after ${j}, the phone first`, asCut, true, dirs, allowed));
             // The driver first: its mount repairs, and it writes a file
             const after = tool(v, cut, ["put", "/t/after", local("after", bytes("after", 100))]);
@@ -462,7 +461,7 @@ async function phoneCase(v: Volume, image: string, what: string, expect: View | 
     const dir = path.dirname(image);
     let input = path.join(dir, "before-boot.bin");
     for (let n = 2; fs.existsSync(input); n++) input = path.join(dir, `before-boot-${n}.bin`);
-    fs.copyFileSync(image, input, fs.constants.COPYFILE_EXCL);
+    fs.copyFileSync(image, input, fs.constants.COPYFILE_FICLONE | fs.constants.COPYFILE_EXCL);
     const constraints = [];
     if (expect) constraints.push("driver " + show(listedOnly(expect)));
     if (allowed.length) constraints.push("complete state " + allowed.map(show).join(" or "));
@@ -509,15 +508,13 @@ const PHONE_OPS: Record<string, (s: any) => Promise<unknown>> = {
 async function phoneCuts(v: Volume): Promise<void> {
     const base = fresh(v, "phone-base");
     setup(v, base);
-    const baseData = fs.readFileSync(base);
     const ops = v.offsets ? { ...PHONE_OPS,
         new: (s: any) => s.obex.putFile("/Data/t/n", bytes("pn", 1025)),
         rewrite: (s: any) => s.obex.putFile("/Data/t/a", bytes("pa", 1031))
     } : PHONE_OPS;
     await finishCases(Object.entries(ops).map(async ([op, run]) => {
         // How long the operation takes, uncut: the cuts are spread over it
-        const whole = fresh(v, `phone-${op}-whole`);
-        fs.writeFileSync(whole, baseData);
+        const whole = fresh(v, `phone-${op}-whole`, base);
         const { session, panic } = await boot(v, whole);
         if (!check(!!session, `${op}: the phone boots (${panic})`)) {
             return;
@@ -534,8 +531,7 @@ async function phoneCuts(v: Volume): Promise<void> {
         await finishCases([0.1, 0.25, 0.4, 0.55, 0.7, 0.85, 0.95, 1.0].map(async (frac) => {
             const delay = Math.round(took * frac);
             const what = `${v.phone.device} ${op} cut by the phone after ${delay} ms`;
-            const image = fresh(v, `phone-${op}-${frac}-${delay}`);
-            fs.writeFileSync(image, baseData);
+            const image = fresh(v, `phone-${op}-${frac}-${delay}`, base);
             const b = await boot(v, image);
             if (!check(!!b.session, `${what}: the phone boots before (${b.panic})`)) {
                 return;
