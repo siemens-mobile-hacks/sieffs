@@ -207,6 +207,8 @@ typedef struct sieffs_volume {
 	struct sieffs_name_hint {
 		uint16_t parent, hash, child, data, slot;
 	} names[4];
+	/* Virtual entry during validated journal replay and read-only inspection. */
+	struct sieffs_name_hint replay;
 	uint32_t name_next;
 	uint8_t *scratch;
 	/* The handles open for writing: a file has one at most. */

@@ -301,6 +301,8 @@ int sieffs_mount(sieffs_volume_t *vol, const sieffs_flash_t *flash, const sieffs
 			vol->verify_reads = 0;
 			vol->cfg.readonly = vol->readonly = !clean;
 		}
+		if (vol->readonly)
+			sg_project(vol);
 		return SIEFFS_OK;
 	}
 	scan_damaged = r != SIEFFS_OK;

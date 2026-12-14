@@ -43,19 +43,32 @@ static void check(const char *path, const void *buf, unsigned n) {
 	assert(!sieffs_close(&f));
 }
 
-static void cuts(void) {
+static void cuts(const char *dest, unsigned off) {
 	uint8_t *saved = malloc(sim.size);
 	assert(saved);
 	sieffs_stat_t st;
+	sieffs_hdr_t h;
+	uint32_t d;
+	assert(!sg_lookup(&v, "keep", &h, &d));
 	memcpy(saved, sim.data, sim.size);
+	int prepared = 0, active = 0, projected = 0;
 	long ops = sim.ops;
-	assert(!sieffs_rename(&v, "keep", "x/moved"));
+	assert(!sieffs_rename(&v, "keep", dest));
 	long count = sim.ops - ops;
+	rec_loc_t loc;
+	uint8_t journal[80];
+	assert(!st_locate(&v, 1, &loc) && !st_read_record(&v, &loc, 0, journal, 80));
+	if (off == 76) {
+		for (unsigned i = 0; i < 80; i++)
+			assert(journal[i] == 0xff);
+	} else {
+		assert(journal[off] == 0 && journal[off + 1] == 0x0b);
+	}
 	for (long cut = 0; cut <= count; cut++) {
 		memcpy(sim.data, saved, sim.size);
 		assert(!sieffs_mount(&v, &sim.flash, &cfg) && !v.readonly);
 		sim_cut(&sim, sim.ops + cut);
-		int r = sieffs_rename(&v, "keep", "x/moved");
+		int r = sieffs_rename(&v, "keep", dest);
 		assert((cut == count) == !r);
 		sim_cut(&sim, -1);
 		ops = sim.ops;
@@ -63,15 +76,32 @@ static void cuts(void) {
 		assert(ops == sim.ops && !sim.failed);
 		if (r)
 			continue;
+		assert(!st_locate(&v, 1, &loc) && !st_read_record(&v, &loc, 0, journal, 80));
+		int old = !sieffs_stat(&v, "keep", &st);
+		assert(old != !sieffs_stat(&v, dest, &st));
+		check(old ? "keep" : dest, "contents", 8);
+		if (journal[off + 1] == 0x0b && journal[off]) {
+			assert(v.readonly && (journal[off + 2] | journal[off + 3] << 8) == (int)h.id);
+			if (journal[off] == 0xff) {
+				assert(old && !v.replay.child);
+				prepared++;
+			} else {
+				assert(journal[off] == 0x55);
+				active++;
+				projected += v.replay.child == h.id;
+			}
+		}
 		if (v.readonly) {
 			assert(sieffs_format(&v) == SIEFFS_ERR_ROFS);
 			assert(sieffs_mkdir(&v, "z") == SIEFFS_ERR_ROFS && ops == sim.ops);
-		} else {
-			int old = !sieffs_stat(&v, "keep", &st);
-			assert(old != !sieffs_stat(&v, "x/moved", &st));
-			check(old ? "keep" : "x/moved", "contents", 8);
+			cfg.readonly = 1;
+			assert(!sieffs_mount(&v, &sim.flash, &cfg) && v.readonly);
+			cfg.readonly = 0;
+			check(old ? "keep" : dest, "contents", 8);
 		}
+		assert(ops == sim.ops);
 	}
+	assert(prepared && active && projected);
 	memcpy(sim.data, saved, sim.size);
 	free(saved);
 	reopen();
@@ -118,7 +148,15 @@ static void run(unsigned chunk, unsigned bs, unsigned nb) {
 	too_long[130] = 0;
 	assert(sieffs_mkdir(&v, too_long) == SIEFFS_ERR_NAMETOOLONG);
 	reopen();
-	cuts();
+	cuts("x/moved", 0);
+	if (nb == NB) {
+		cuts("renamed", 0);
+		for (unsigned i = 0; i < 19; i++)
+			assert(!sieffs_rename(&v, i & 1 ? "X" : "x", i & 1 ? "x" : "X"));
+		cuts("x/moved", 76);
+		assert(!sieffs_rename(&v, "X", "x"));
+		reopen();
+	}
 
 	rec_loc_t loc;
 	assert(!st_locate(&v, 1, &loc));
@@ -192,6 +230,8 @@ static void run(unsigned chunk, unsigned bs, unsigned nb) {
 		char path[16];
 		snprintf(path, sizeof(path), "x/item%u", i);
 		put(path, "", 0);
+		if (nb == NB && i == 30)
+			cuts("x/moved", 12);
 	}
 	reopen();
 	assert(sieffs_rmdir(&v, "x") == SIEFFS_ERR_NOTEMPTY);

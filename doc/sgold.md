@@ -52,9 +52,22 @@ is treated as completed only with a cleared state byte. The remaining
 suffix must be erased. The driver walks the root tree, checking ownership,
 links, piece lengths, stored name hashes, duplicate names and missing or
 unreachable records. A suspect journal or tree prevents edits and format.
-A record scan requiring repair fails the mount. No SGOLD journal replay is
-implemented. These checks detect structural problems, not arbitrary
-corruption of file contents.
+A record scan requiring repair fails the mount. These checks detect
+structural problems. They cannot detect all changes to file contents.
+
+A move reserves room in the destination before unlinking the source.
+The writer prepares `FF 0B idLo idHi` in record 1, commits it by changing
+the state to `55`, clears the old slot, replaces the header and installs
+the new entry. On success it clears the state to zero or replaces the
+journal with an erased record after the twentieth operation. Stock uses
+the current header to recover the missing entry. Leaving the original
+slot in place can instead give a stale hash or a duplicate in another
+directory.
+
+SieFFS leaves the recovery write to stock firmware. An active `55 0B`
+operation may expose the missing entry in memory on a read-only mount
+when the parent has a free slot and the resulting tree passes validation.
+A partially prepared slot blocks writes even if its state is still `FF`.
 
 On a blank image an opted-in caller can use `sieffs_format` with 1024-
 or 2048-byte pieces. The usual create, write, seek, truncate, flush, close,
@@ -69,8 +82,8 @@ separate original and discard the edited copy on any failed operation.
 The simulator tests both piece sizes, multi-record directories, file
 growth and truncation, reclamation, interrupted moves and refusal of
 unsafe edits. The tests verify that an interrupted move does not trigger
-automatic repairs and that a writable remount sees the file under exactly
-one name. A damaged copy can instead mount read-only or fail to mount.
+automatic repairs and that a successful remount sees the file under exactly
+one name, including the last journal slot and a full destination directory. A damaged copy can instead mount read-only or fail to mount.
 This does not establish stock power-loss recovery or safe writes on a phone.
 
 ## Interoperability with stock firmware

@@ -135,6 +135,19 @@ static int measure(const sieffs_volume_t *v, sieffs_hdr_t *h, uint32_t data) {
 	return SIEFFS_ERR_INVAL;
 }
 
+static void half(uint8_t *p, uint32_t n) {
+	p[0] = (uint8_t)n;
+	p[1] = (uint8_t)(n >> 8);
+}
+
+static void project(const sieffs_volume_t *v, uint32_t data, uint8_t *b) {
+	if (v->replay.child && v->replay.data == data) {
+		uint8_t *entry = b + 4 * v->replay.slot;
+		half(entry, v->replay.child);
+		half(entry + 2, v->replay.hash);
+	}
+}
+
 static int dir_piece(sieffs_dir_t *dir, uint32_t prev, uint32_t data, uint32_t next) {
 	rec_loc_t loc;
 	int r = st_locate(dir->vol, data, &loc);
@@ -144,6 +157,7 @@ static int dir_piece(sieffs_dir_t *dir, uint32_t prev, uint32_t data, uint32_t n
 		return SIEFFS_ERR_INVAL;
 	if ((r = st_read_record(dir->vol, &loc, 0, dir->entries, loc.size)))
 		return r;
+	project(dir->vol, data, dir->entries);
 	dir->checkpoint = prev;
 	dir->data_id = data;
 	dir->next_part = next;
@@ -367,11 +381,6 @@ int sg_part_read(const sieffs_volume_t *v, uint32_t id, uint32_t *prev, uint32_t
 	return word(b) == id && word(b + 8) == id + 1 && *prev != SG_END ? SIEFFS_OK : SIEFFS_ERR_INVAL;
 }
 
-static void half(uint8_t *p, uint32_t n) {
-	p[0] = (uint8_t)n;
-	p[1] = (uint8_t)(n >> 8);
-}
-
 static void fields(uint8_t *b, uint32_t id, uint32_t parent, uint32_t time, uint16_t attr,
                    uint32_t prev, uint32_t next) {
 	half(b, id);
@@ -529,6 +538,7 @@ int sg_find(const sieffs_volume_t *v, uint32_t parent, uint32_t next, const sief
 			return SIEFFS_ERR_IO;
 		if ((r = st_read_record(v, &loc, 0, b, sizeof(b))))
 			return r;
+		project(v, id + 1, b);
 		for (uint32_t k = 0; k < DIR_ENTRIES; k++) {
 			uint32_t cid = word(b + 4 * k);
 			if (!cid || cid == SG_END) {
@@ -597,19 +607,25 @@ int sg_entry(sieffs_volume_t *v, uint32_t data, uint32_t slot, uint32_t id, cons
 	return st_write_record(v, data, b, sizeof(b));
 }
 
-int sg_extend(sieffs_volume_t *v, uint32_t parent, uint32_t last, uint32_t child_id) {
+static int extend(sieffs_volume_t *v, uint32_t parent, uint32_t last, uint32_t child_id, uint32_t *data) {
 	uint8_t b[SG_DIRECTORY];
 	uint16_t hash;
 	sieffs_hdr_t dir;
 	int r = sg_hdr_read(v, parent, &dir);
-	if (r || (r = hash_of(v, child_id, &hash)))
+	if (r || (child_id && (r = hash_of(v, child_id, &hash))))
 		return r;
 	uint32_t id = obj_new_id(v);
 	if (id == ID_NONE)
 		return SIEFFS_ERR_NOSPC;
 	memset(b, 0xff, sizeof(b));
-	half(b, child_id);
-	half(b + 2, hash);
+	if (child_id) {
+		half(b, child_id);
+		half(b + 2, hash);
+	} else if (data) {
+		*data = id + 1;
+	} else {
+		return SIEFFS_ERR_INVAL;
+	}
 	if ((r = st_write_record(v, id + 1, b, sizeof(b))) ||
 	    (r = sg_part_write(v, id, last, dir.parent, dir.attr)))
 		return r;
@@ -618,6 +634,10 @@ int sg_extend(sieffs_volume_t *v, uint32_t parent, uint32_t last, uint32_t child
 		return r;
 	half(b, id);
 	return st_patch_record(v, &loc, 14, b, 2);
+}
+
+int sg_extend(sieffs_volume_t *v, uint32_t parent, uint32_t last, uint32_t child_id) {
+	return extend(v, parent, last, child_id, NULL);
 }
 
 int sg_format(sieffs_volume_t *v) {
@@ -638,51 +658,70 @@ int sg_format(sieffs_volume_t *v) {
 	return sg_hdr_write(v, &root);
 }
 
-/* The 80-byte journal contains twenty four-byte slots. A completed
- * operation clears its state byte. Require a completely erased suffix. */
-static int idle(const sieffs_volume_t *v, uint32_t *offset) {
+/* Zero for idle, a header ID for an active rename, ID_NONE for an
+ * unknown or torn operation. The suffix must be entirely erased. */
+static uint32_t journal(const sieffs_volume_t *v, uint32_t *offset) {
 	uint8_t b[80];
 	rec_loc_t loc;
 	if (st_locate(v, 1, &loc) || loc.size != sizeof(b) ||
 	    st_read_record(v, &loc, 0, b, sizeof(b)))
-		return 0;
-	uint32_t i = 0;
+		return ID_NONE;
+	uint32_t i = 0, id = 0;
 	while (i < sizeof(b) && !b[i])
 		i += 4;
 	if (i == sizeof(b))
-		return 0;
+		return ID_NONE;
 	if (offset)
 		*offset = i;
+	if (b[i] == 0x55 && b[i + 1] == 0x0b) {
+		id = word(b + i + 2);
+		if (id < 8 || id > 0xfffc || (id & 1))
+			return ID_NONE;
+		i += 4;
+	}
 	for (; i < sizeof(b); i++)
 		if (b[i] != 0xff)
-			return 0;
-	return 1;
+			return ID_NONE;
+	return id;
 }
 
 /* Stock SGOLD operation 0x0b restores a missing link using the current
  * header. Unlink before changing it: stock will not remove a stale link
  * in another parent or refresh the old hash in the same directory. */
-int sg_rename(sieffs_volume_t *v, const sieffs_hdr_t *target, uint32_t data, uint32_t slot,
+int sg_rename(sieffs_volume_t *v, const sieffs_hdr_t *target, uint32_t source, uint32_t index,
               const dir_spot_t *spot) {
-	uint32_t off;
+	uint32_t off, data = source, slot = index;
 	rec_loc_t loc;
 	uint8_t op[] = {0xff, 0x0b, 0, 0};
 	uint8_t state = 0x55;
 	int r = sg_encode(&target->name, NULL);
 	if (r < 0)
 		return r;
-	if (!idle(v, &off) || st_locate(v, 1, &loc)) {
+	if (journal(v, &off)) {
 		v->readonly = 1;
 		return SIEFFS_ERR_IO;
 	}
+	/* Reserve space while the source still has a valid entry. */
+	if (spot) {
+		data = spot->free_data;
+		slot = spot->free_slot;
+		if (data == ID_NONE) {
+			if (!spot->whole)
+				return SIEFFS_ERR_IO;
+			if ((r = extend(v, target->parent, spot->last, 0, &data)))
+				goto failed;
+			slot = 0;
+		}
+	}
+	if ((r = st_locate(v, 1, &loc)))
+		goto failed;
 	half(op + 2, target->id);
 	if ((r = st_patch_record(v, &loc, off, op, sizeof(op))) ||
 	    (r = st_patch_record(v, &loc, off, &state, 1)) ||
-	    (r = sg_entry(v, data, slot, 0, NULL)) ||
+	    (r = sg_entry(v, source, index, 0, NULL)) ||
 	    (r = sg_hdr_write(v, target)))
 		goto failed;
-	r = spot ? dir_add_at(v, target->parent, spot, target->id, &target->name)
-	         : sg_entry(v, data, slot, target->id, &target->name);
+	r = sg_entry(v, data, slot, target->id, &target->name);
 	if (r)
 		goto failed;
 	if (off == 76) {
@@ -734,6 +773,7 @@ static int tree(sieffs_volume_t *v) {
 				uint8_t b[SG_DIRECTORY];
 				if (loc.size != sizeof(b) || st_read_record(v, &loc, 0, b, sizeof(b)))
 					return 0;
+				project(v, id + 1, b);
 				for (uint32_t k = 0; k < DIR_ENTRIES; k++) {
 					uint32_t cid = word(b + k * 4), hash = word(b + k * 4 + 2);
 					if ((!cid || cid == SG_END) && cid == hash)
@@ -773,7 +813,28 @@ static int tree(sieffs_volume_t *v) {
 }
 
 int sg_check(sieffs_volume_t *v) {
-	int ok = idle(v, NULL) && tree(v);
+	int ok = !journal(v, NULL) && tree(v);
 	st_unmark_all(v);
 	return ok;
+}
+
+/* Mirror stock's active rename in RAM only. Keep the view only if it
+ * accounts for every live record exactly once, including descendants. */
+void sg_project(sieffs_volume_t *v) {
+	uint32_t id = journal(v, NULL);
+	if (!id || id == ID_NONE)
+		return;
+	sieffs_hdr_t file, parent, found;
+	uint32_t data, slot;
+	uint16_t hash;
+	dir_spot_t spot;
+	if (sg_hdr_read(v, id, &file) || sg_hdr_read(v, file.parent, &parent) ||
+	    !is_dir(&parent) || hash_of(v, id, &hash) ||
+	    sg_find(v, parent.id, parent.next, &file.name, &data, &slot, &found, &spot) ||
+	    spot.free_data == ID_NONE)
+		return;
+	v->replay = (struct sieffs_name_hint){parent.id, hash, id, spot.free_data, spot.free_slot};
+	if (!tree(v) || v->read_errors)
+		v->replay.child = 0;
+	st_unmark_all(v);
 }
