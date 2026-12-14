@@ -640,7 +640,7 @@ int sg_format(sieffs_volume_t *v) {
 
 /* The 80-byte journal contains twenty four-byte slots. A completed
  * operation clears its state byte. Require a completely erased suffix. */
-static int idle(const sieffs_volume_t *v) {
+static int idle(const sieffs_volume_t *v, uint32_t *offset) {
 	uint8_t b[80];
 	rec_loc_t loc;
 	if (st_locate(v, 1, &loc) || loc.size != sizeof(b) ||
@@ -651,10 +651,54 @@ static int idle(const sieffs_volume_t *v) {
 		i += 4;
 	if (i == sizeof(b))
 		return 0;
+	if (offset)
+		*offset = i;
 	for (; i < sizeof(b); i++)
 		if (b[i] != 0xff)
 			return 0;
 	return 1;
+}
+
+/* Stock SGOLD operation 0x0b restores a missing link using the current
+ * header. Unlink before changing it: stock will not remove a stale link
+ * in another parent or refresh the old hash in the same directory. */
+int sg_rename(sieffs_volume_t *v, const sieffs_hdr_t *target, uint32_t data, uint32_t slot,
+              const dir_spot_t *spot) {
+	uint32_t off;
+	rec_loc_t loc;
+	uint8_t op[] = {0xff, 0x0b, 0, 0};
+	uint8_t state = 0x55;
+	int r = sg_encode(&target->name, NULL);
+	if (r < 0)
+		return r;
+	if (!idle(v, &off) || st_locate(v, 1, &loc)) {
+		v->readonly = 1;
+		return SIEFFS_ERR_IO;
+	}
+	half(op + 2, target->id);
+	if ((r = st_patch_record(v, &loc, off, op, sizeof(op))) ||
+	    (r = st_patch_record(v, &loc, off, &state, 1)) ||
+	    (r = sg_entry(v, data, slot, 0, NULL)) ||
+	    (r = sg_hdr_write(v, target)))
+		goto failed;
+	r = spot ? dir_add_at(v, target->parent, spot, target->id, &target->name)
+	         : sg_entry(v, data, slot, target->id, &target->name);
+	if (r)
+		goto failed;
+	if (off == 76) {
+		uint8_t erased[80];
+		memset(erased, 0xff, sizeof(erased));
+		r = st_write_record(v, 1, erased, sizeof(erased));
+	} else if (!(r = st_locate(v, 1, &loc))) {
+		/* GC may have moved the journal since preparation. */
+		state = 0;
+		r = st_patch_record(v, &loc, off, &state, 1);
+	}
+	if (!r)
+		return 0;
+failed:
+	v->readonly = 1;
+	return r;
 }
 
 /* Schedule headers in a bitset, without recursion or allocating a second
@@ -729,7 +773,7 @@ static int tree(sieffs_volume_t *v) {
 }
 
 int sg_check(sieffs_volume_t *v) {
-	int ok = idle(v) && tree(v);
+	int ok = idle(v, NULL) && tree(v);
 	st_unmark_all(v);
 	return ok;
 }

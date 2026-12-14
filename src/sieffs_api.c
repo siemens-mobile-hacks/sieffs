@@ -728,13 +728,9 @@ int sieffs_rename(sieffs_volume_t *vol, const char *from, const char *to) {
 			return SIEFFS_OK;
 		target = hdr;
 		target.name = pt.name;
-		if ((r = obj_hdr_write(vol, &target)))
-			return r;
-		if (vol->layout == SIEFFS_LAYOUT_SGOLD && (r = sg_entry(vol, data_id, slot, hdr.id, &pt.name))) {
-			if (obj_hdr_write(vol, &hdr))
-				vol->readonly = 1;
-		}
-		return r;
+		if (vol->layout == SIEFFS_LAYOUT_SGOLD)
+			return sg_rename(vol, &target, data_id, slot, NULL);
+		return obj_hdr_write(vol, &target);
 	}
 	if (r == SIEFFS_OK) {
 		if (is_dir(&hdr) != is_dir(&target))
@@ -745,8 +741,14 @@ int sieffs_rename(sieffs_volume_t *vol, const char *from, const char *to) {
 	} else if (pending_name(vol, pt.dir, &pt.name)) {
 		return SIEFFS_ERR_EXIST;
 	}
+	if (vol->layout == SIEFFS_LAYOUT_SGOLD) {
+		target = hdr;
+		target.parent = pt.dir;
+		target.name = pt.name;
+		return sg_rename(vol, &target, data_id, slot, hdr.parent == pt.dir ? NULL : &spot);
+	}
 	/* A hash collision leaves the existing slot exactly right for the new name. */
-	if (vol->layout != SIEFFS_LAYOUT_SGOLD && hdr.parent == pt.dir &&
+	if (hdr.parent == pt.dir &&
 	    nm_hash(hdr.name.units, hdr.name.len) == nm_hash(pt.name.units, pt.name.len)) {
 		hdr.name = pt.name;
 		return obj_hdr_write(vol, &hdr);
@@ -763,27 +765,15 @@ int sieffs_rename(sieffs_volume_t *vol, const char *from, const char *to) {
 	 * its new name by now. Stopped between them, the file is found by its header's name until
 	 * a mount mends its entries. A destination entry that is refused puts the old header back:
 	 * the file is where it was, under its old name. */
-	if (vol->layout == SIEFFS_LAYOUT_SGOLD && hdr.parent == pt.dir) {
-		r = sg_entry(vol, data_id, slot, hdr.id, &pt.name);
-		if (r && obj_hdr_write(vol, &hdr))
-			vol->readonly = 1;
-		return r;
-	}
 	r = dir_add_at(vol, pt.dir, &spot, hdr.id, &pt.name);
 	if (r) {
-		if (obj_hdr_write(vol, &hdr)) {
+		if (obj_hdr_write(vol, &hdr))
 			vol->by_name = 1;
-			if (vol->layout == SIEFFS_LAYOUT_SGOLD)
-				vol->readonly = 1;
-		}
 		return r;
 	}
 	r = remove_entry(vol, data_id, slot);
-	if (r) {
+	if (r)
 		vol->by_name = 1;
-		if (vol->layout == SIEFFS_LAYOUT_SGOLD)
-			vol->readonly = 1;
-	}
 	return r;
 }
 

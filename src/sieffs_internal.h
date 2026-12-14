@@ -144,6 +144,7 @@ int sg_equal(const uint16_t *, uint32_t, const sieffs_name_t *);
 int sg_find(const sieffs_volume_t *, uint32_t, uint32_t, const sieffs_name_t *, uint32_t *, uint32_t *,
             sieffs_hdr_t *, dir_spot_t *);
 int sg_entry(sieffs_volume_t *, uint32_t, uint32_t, uint32_t, const sieffs_name_t *);
+int sg_rename(sieffs_volume_t *, const sieffs_hdr_t *, uint32_t, uint32_t, const dir_spot_t *);
 int sg_extend(sieffs_volume_t *, uint32_t, uint32_t, uint32_t);
 
 /* sieffs_store.c */
