@@ -96,9 +96,9 @@ the stock firmware and node-sie-ffs read a volume the driver wrote.
   blocks end so) the driver's next record starts a byte later, and an entry of a record at an
   odd offset is patched in whole words, the byte beside it programmed as it is.
 - **Capacity and free space.** `sieffs_statvfs` and `sieffsimg info` estimate file data bytes
-  using the same limit as writes. They leave one block for reclaims and room for two headers
-  and four parts, then account for each piece and its part using the volume's record layout.
-  On the S75 dump this gives 28,350,012 bytes total and 10,012,800 free. Many small files,
+  using the same limit as writes. They leave one block for reclaims and room for two headers,
+  four parts and a directory record on ELKA and SGOLD2. They account for each piece and
+  its part using the volume's record layout. Many small files,
   fragmentation or a shortage of record ids or index slots can leave less room for data.
   `sieffs_obex_space` and `sieffsimg obex-info` reproduce the stock firmware's OBEX figures
   (F13), including its larger reserve. The EL71 dump gives 17,573,880 bytes total and
@@ -150,8 +150,8 @@ the stock firmware and node-sie-ffs read a volume the driver wrote.
   buffer (`SIEFFS_ERR_OVERFLOW`).
 - **A file's data stops a little before the volume's limit.** A data record is refused
   (`SIEFFS_ERR_NOSPC`) when it would leave less than the room of two headers and four parts
-  below `vol->capacity_usable`: the writes that end a file, its header and its last parts, and a
-  rename's header, still go in on a volume its data has filled.
+  below `vol->capacity_usable`. ELKA and SGOLD2 also reserve the cost of one directory
+  record so cleanup of a failed upload can replace the whole record atomically.
 - **Time.** The driver stamps what it writes with the time the caller last gave
   (`sieffs_set_clock`); it has no clock. The FAT time word is the firmware's.
 - **Stock operation journal** (J1). The driver checks the first nonzero state in

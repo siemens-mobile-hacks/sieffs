@@ -128,10 +128,11 @@ int main(int argc, char **argv) {
 	if (!strcmp(argv[3], "create")) {
 		assert(!sieffs_mount(&vol, &sim.flash, &cfg));
 		assert(!sieffs_format(&vol));
-		/* Two maximum headers and four parts (separate ELKA FIT slots). */
+		/* Two maximum headers, four parts and one directory replacement. */
 		uint32_t reserve = cfg.layout == SIEFFS_LAYOUT_ELKA ?
 		        (SIEFFS_NAME_MAX == 64 ? 960 : SIEFFS_NAME_MAX == 126 ? 1472 : 2368) :
 		        (SIEFFS_NAME_MAX == 64 ? 456 : SIEFFS_NAME_MAX == 126 ? 704 : 1224);
+		reserve += cfg.layout == SIEFFS_LAYOUT_ELKA ? 544 : 272;
 		assert(vol.capacity_usable - st_data_limit(&vol) == reserve);
 		grow(path);
 		relocate(path);

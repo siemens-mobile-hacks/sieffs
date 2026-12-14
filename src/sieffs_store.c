@@ -158,9 +158,12 @@ uint32_t st_cost(const sieffs_volume_t *vol, uint32_t size) {
 	return is_elka(vol) ? st_fit_size(vol, size) + data_size(vol, size) : size + 16;
 }
 
-/* Data records leave room for the headers and links that complete a write. */
+/* Leave room for closing a write and for replacing the directory record
+ * when a failed upload must be unlinked before another reclaim can help. */
 uint32_t st_data_limit(const sieffs_volume_t *vol) {
 	uint32_t reserve = 2 * st_cost(vol, HDR_SIZE + 2 * SIEFFS_NAME_MAX) + 4 * st_cost(vol, PART_SIZE);
+	if (vol->layout != SIEFFS_LAYOUT_SGOLD)
+		reserve += st_cost(vol, DIR_RECORD);
 	return vol->capacity_usable > reserve ? vol->capacity_usable - reserve : 0;
 }
 

@@ -63,9 +63,10 @@ at lookup.
 On ELKA a 242-unit header fits inline in 512 bytes. At 243 units the
 header moves to a single-program region. Adding the first part to an
 existing file then replaces the header through the normal copy-on-write
-path. The data-space reserve covers two maximum headers and four parts.
-It grows from 1472 to 2368 bytes on ELKA and from 704 to 1224 bytes on
-SGOLD2.
+path. The data-space reserve covers two maximum headers, four parts
+and one copy of a directory record for unlink. Raising the name limit
+from 126 to 256 increases it from 2016 to 2912 bytes on ELKA and from
+976 to 1496 bytes on SGOLD2.
 
 The older SGOLD reader remains read-only. Its separate host packer keeps
 the legacy 128-byte encoded-name limit, including a UTF-8 marker where
