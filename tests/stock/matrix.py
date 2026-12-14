@@ -5,6 +5,7 @@ import argparse
 from concurrent.futures import ThreadPoolExecutor
 import os
 from pathlib import Path
+import shlex
 import shutil
 import subprocess
 import tempfile
@@ -22,6 +23,28 @@ def report(directory):
     for f in files:
         print(f"{f.stem:24} {f.read_text().strip()}", flush=True)
     return int(any(f.read_text().strip() != "PASS" for f in files))
+
+
+def fixed_clock(tools):
+    """Use perf.sh's fixed virtual clock with an unmodified local emulator build."""
+    root = Path(os.getenv("PMB_EMU", ROOT.parent / "pmb887x-emu-master")).resolve()
+    qemu = root / "build/qemu-install/bin/qemu-system-arm"
+    boards = root / "bsp/lib/data/board"
+    if not boards.is_dir() or not os.access(qemu, os.X_OK):
+        raise SystemExit(f"SIEFFS_FIXED_CLOCK needs a built PMB_EMU checkout at {root}")
+    print(f"Fixed EL71/S75 guest clock using {root}", flush=True)
+    launcher = tools / "pmb887x-emu"
+    shutil.copy2(root / "build/pmb887x-emu", launcher)
+    (tools / "boards").symlink_to(boards, target_is_directory=True)
+    wrapper = tools / "qemu/bin/qemu-system-arm"
+    wrapper.parent.mkdir(parents=True)
+    wrapper.write_text(
+        '#!/bin/bash\n'
+        'set -- "${@/precise-clocks=on/shift=3,sleep=off}"\n'
+        f'exec {shlex.quote(str(qemu))} "$@"\n'
+    )
+    wrapper.chmod(0o700)
+    return str(launcher)
 
 
 def run(args):
@@ -48,6 +71,9 @@ def run(args):
     tools = Path(tempfile.mkdtemp(prefix="tools-", dir=directory))
     for suffix in (("", "-cuts") if set(phones) & {"cx70", "sl65"} else ("",)):
         shutil.copy2(str(source) + suffix, tools / ("sieffsimg" + suffix))
+    fixed = None
+    if os.getenv("SIEFFS_FIXED_CLOCK") == "1" and set(phones) & {"el71", "s75"}:
+        fixed = fixed_clock(tools)
     workers = min(len(phones), jobs)
     tasks = [(phone, suite) for suite in suites for phone in phones]
 
@@ -69,6 +95,8 @@ def run(args):
                    SIEFFS_STOCK_TOOL=str(tools / "sieffsimg"),
                    SIE_FFS_TEST_FULLFLASHES=str(inputs), SIEFFS_STOCK_JOBS=str(jobs // workers))
         emulator = env.get("SIEFFS_STOCK_EMU_" + phone.upper())
+        if fixed and phone in ("el71", "s75"):
+            emulator = fixed
         if emulator:
             env["SIE_FFS_E2E_EMU"] = emulator
         log = directory / (key + ".log")

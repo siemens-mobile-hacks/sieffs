@@ -96,6 +96,14 @@ wallpaper and [SL65 display dimensions](../../doc/sgold-stock-test.md).
 EL71 and S75 also compare their ready screens. The runner never modifies
 the emulator.
 
+For EL71 and S75, host load can trigger stock radio panics before the
+first OBEX request. To run those models with the same fixed guest clock
+as the benchmark, set `SIEFFS_FIXED_CLOCK=1` and `PMB_EMU` to the checkout
+containing `build/pmb887x-emu` and `build/qemu-install/bin/qemu-system-arm`.
+This takes precedence over the emulator path for these two models.
+The runner uses a private launcher copy and passes `shift=3,sleep=off`
+to QEMU. Ready screens and file comparisons stay enabled.
+
 - `driver-cuts`: from a directory `/t` the driver wrote, a new file, a replace, a delete, a
   rename, a move to another directory, a populated folder move and a reclaim,
   each cut after a few of its flash operations
