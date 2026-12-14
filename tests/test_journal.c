@@ -268,12 +268,33 @@ static void other_writer(sieffs_layout_t layout, int torn) {
 	sim_free(&nor);
 }
 
+/* Dot names are ordinary files, but stock op 4 replay defers them.
+ * Never begin such a transaction, regardless of which name is special. */
+static void dot_moves(sieffs_layout_t layout) {
+	setup(layout);
+	const char *dots[] = {"/.", "/.."};
+	for (unsigned i = 0; i < 2; ++i) {
+		long before = nor.ops;
+		assert(sieffs_rename(&vol, names[0], dots[i]) == SIEFFS_ERR_INVAL);
+		assert(nor.ops == before && !vol.readonly);
+		put(dots[i], second);
+		before = nor.ops;
+		assert(sieffs_rename(&vol, dots[i], names[1]) == SIEFFS_ERR_INVAL);
+		assert(nor.ops == before && !vol.readonly);
+		verify_file(dots[i], second);
+		verify_file(names[0], original);
+	}
+	assert(!sieffs_unmount(&vol) && !nor.failed);
+	sim_free(&nor);
+}
+
 int main(void) {
 	for (int torn = 0; torn <= 1; torn++) {
 		other_writer(SIEFFS_LAYOUT_ELKA, torn);
 		other_writer(SIEFFS_LAYOUT_SGOLD2, torn);
 	}
 	for (unsigned layout = SIEFFS_LAYOUT_ELKA; layout <= SIEFFS_LAYOUT_SGOLD2; layout++) {
+		dot_moves(layout);
 		for (unsigned op = 0; op < 4; op++) {
 			long writes = driver_cut(layout, op, -1);
 			fprintf(stderr, "driver cuts layout %u operation %u: %ld writes\n", layout, op, writes);

@@ -139,7 +139,9 @@ the stock firmware and node-sie-ffs read a volume the driver wrote.
 - **Paths.** The firmware takes `\` and `/` as separators and `X:` for a drive (D2); the driver
   takes `/` only, one volume at a time, with paths of up to 511 UTF-8 bytes (a longer one is
   `SIEFFS_ERR_NAMETOOLONG`). `.` and `..` are
-  ordinary names, as they are to the firmware.
+  ordinary names, as they are to the firmware. On ELKA and SGOLD2 the
+  driver refuses a journaled rename to or from either name before writing
+  because it defers replay of these names to stock.
 - **Sizes.** A record is at most 4096 bytes, so a piece size of at most 4096, and a name at most
   126 UTF-16 units, as the firmware's. A file is at most 2 GiB less one byte, and its chain
   needs two ids per piece it has, of the 65536 ids a volume has. The driver's scratch is

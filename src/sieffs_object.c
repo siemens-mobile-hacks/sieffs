@@ -2115,7 +2115,7 @@ static int rename_tree(sieffs_volume_t *vol, const sieffs_hdr_t *file) {
 }
 
 /* Do not resurrect a path component the UTF-8 API cannot name uniquely. */
-static int rename_name(const sieffs_name_t *name) {
+int obj_replay_name(const sieffs_name_t *name) {
 	if (!obj_valid_name(name) || (name->units[0] == '.' &&
 	    (name->len <= 2 && name->units[name->len - 1] == '.')))
 		return 0;
@@ -2137,7 +2137,7 @@ int obj_replay_rename(sieffs_volume_t *vol, uint32_t id, int write) {
 	uint32_t d, s, dest = ID_NONE, slot = 0;
 	int found = 0;
 	if (id < FIRST_ID || id > ID_MAX || (id & 1) || obj_hdr_read(vol, id, &file) ||
-	    !rename_name(&file.name) || file.parent < ROOT_ID || (file.parent & 1))
+	    !obj_replay_name(&file.name) || file.parent < ROOT_ID || (file.parent & 1))
 		return 0;
 	if (file.parent == id || obj_hdr_read(vol, file.parent, &hdr) ||
 	    !is_dir(&hdr) || dir_start(vol, &hdr, &it))

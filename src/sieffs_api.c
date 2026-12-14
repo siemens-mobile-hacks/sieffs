@@ -805,6 +805,9 @@ int sieffs_rename(sieffs_volume_t *vol, const char *from, const char *to) {
 	/* Stock op 4 (doc/stock-journal.md). Until the new header commits,
 	 * the old one determines the recovered path. Never publish two aliases.
 	 * For a rename within a directory reuse the old entry in its own record. */
+	/* A cut can leave either header in control of journal replay. */
+	if (!obj_replay_name(&hdr.name) || !obj_replay_name(&pt.name))
+		return SIEFFS_ERR_INVAL;
 	int same = hdr.parent == pt.dir;
 	if (!same && (r = dir_reserve(vol, pt.dir, &spot)))
 		return r;
