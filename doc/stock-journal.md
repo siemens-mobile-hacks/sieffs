@@ -267,6 +267,19 @@ These checks used a same-directory rename, an intact header and a parent with
 room. They do not establish the outcomes for a torn header, a full parent,
 cross-directory moves or other firmware versions.
 
+**Moving a populated directory.** On copies of EL71 v41 and S75 v40 in
+pmb887x-emu, we staged op 4 in slot 0 for a move from `/x/old` to `/y/new`.
+Each directory had room. Stock firmware exposed exactly one copy of the
+5,207-byte child file `abc` through OBEX in all eight boots. After shutdown
+its ID and contents still matched the original in each image.
+
+| Last completed step before boot | Path after stock replay |
+|---|---|
+| Begin op 4 | `/x/old/abc` |
+| Clear source entry | `/x/old/abc` |
+| Write new directory header | `/y/new/abc` |
+| Link destination, leave op 4 active | `/y/new/abc` |
+
 On SieFFS 249de53, moving a second file to the name still claimed by the
 header succeeded during this gap. After stock replay, enumeration returned
 two entries with that name, 27 and 12 bytes. Lookup read only the 12-byte file.

@@ -26,8 +26,9 @@ for the optional Symbian profile and ABI requirements.
   rewrite with `O_TRUNC` can leave the old file, an empty file or committed new data.
   On mount, the driver selects the same records as the stock firmware. It uses the tree
   to repair interrupted renames, half-cleared entries and unreachable records
-  when the evidence is consistent (`doc/differences.md`). A supported ELKA file rename
-  is recovered before ordinary writes resume. An unresolved stock operation
+  when the evidence is consistent (`doc/differences.md`). ELKA and SGOLD2 use
+  stock journal operation 4 for file and directory moves and recover validated
+  moves before ordinary writes resume. SGOLD uses its own operation 0x0b. An unresolved stock operation
   makes the volume read-only to preserve the state needed for stock replay.
   Check `vol.readonly` even when mount succeeds. A clean mount or a mount with
   `cfg.readonly` writes nothing.

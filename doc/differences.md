@@ -153,22 +153,17 @@ the stock firmware and node-sie-ffs read a volume the driver wrote.
 - **Time.** The driver stamps what it writes with the time the caller last gave
   (`sieffs_set_clock`); it has no clock. The FAT time word is the firmware's.
 - **Stock operation journal** (J1). The driver checks the first nonzero state in
-  record 1 before repairing the FIT or the tree. A writable ELKA mount can
-  finish an interrupted file rename (op 4). It verifies the index and tree,
-  the surviving header and file chain, the current parent and the absence of
-  competing names. It restores a missing entry by replacing one directory
-  record, verifies the replacement and only then completes the journal slot.
-  A retry with the entry already present skips insertion. At slot 19 the
-  journal is replaced with an erased record. The driver leaves unresolved
-  cases read-only, including explicit format. These include interrupted
-  unlinks, other operations, conflicting names, no available slot, a pending
-  writer, record 2, an incomplete file or additional FIT repairs. The driver
-  creates no journal entries for its own writes. A cut of power in one of the
-  driver's own operations leaves what its order of writes leaves: never a volume the firmware
-  refuses (the stock cut suite, `tests/stock`), but entries the phone lists and cannot open (a
-  delete cut between its hash and its id, a rename cut before its new entry), records no entry
-  leads to, or a header whose size is behind its data. The driver's next mount mends the first
-  two (below); the phone, booted first, shows such a file until then.
+  record 1 before repairing the FIT or the tree. On ELKA and SGOLD2 it
+  checks the index, the surviving header, the current parent and the tree
+  including the proposed entry. A read-only mount can show that entry
+  without writing. A writable mount restores a missing link by replacing
+  one directory record, verifies the result and then completes op 4.
+  A retry with the entry present skips insertion. At slot 19 the driver
+  replaces the journal with an erased record. Other pending operations,
+  conflicting names, missing space for a link, record 2 and inconsistent
+  data leave the volume read-only. A writer in record 4 blocks replay if
+  it owns the target or if its file chain disagrees with its stored size.
+  Unrelated complete files stay in record 4 for stock to process.
 - **The mount mends what a cut left in an operation, where the firmware's journal would**
   (`obj_check`). It walks the tree from the root: an entry whose hash a cut cleared without its
   id is cleared, the file deleted; a file renamed without its new entry gets it, and its old one
@@ -188,22 +183,17 @@ the stock firmware and node-sie-ffs read a volume the driver wrote.
   marks a visited record. During the read-only walk, the first 4 KiB of scratch holds
   one pending bit per even record ID so deep directories need no recursive calls or
   repeated sweeps of the whole index.
-- **A rename the power failed in.** The firmware clears the source entry, writes the header, then
-  the destination entry (D1). In a same-directory rename with neither entry present,
-  EL71 v45 uses the surviving header to put the old or new name back in the parent
-  when a slot is available (stock-journal.md, op 4).
-  The driver, with no journal, writes the header, then the new entry, then clears the old one.
-  A cut between the first two leaves the file with its new name
-  and only its old entry, whose hash is the old name's. Until a mount mends it, the driver finds
-  the entry by the header's name, so the file is openable under its new name; once the mount has
-  mended every entry, names are found by their hash alone, as the firmware finds them. The stock firmware lists it under
-  the new name but cannot open it, as it finds a file by its name's hash (the emulator, a cut after
-  the rename's sixth operation): the flash is the same, the driver reads more of it. A cut
-  between the last two leaves the old entry in place beside the new one; it is not listed, does
-  not open, and stays until the block is reclaimed. Across directories, a cut before the new
-  entry lists the file in its old directory under its new name, and it opens there. A new entry the space or the flash refuses has the old
-  header written back, so that the file stays where it was under its old name; only when that is
-  refused too is it left as a cut leaves it.
+- **Interrupted moves on ELKA and SGOLD2.** For a cross-directory move
+  the driver first reserves a destination slot. It publishes the active
+  op 4 in a replacement journal record, clears the source entry, rewrites
+  the header, installs the destination and finishes the operation. The
+  surviving header determines which name and parent replay restores
+  ([stock tests](stock-journal.md)). A same-directory rename with an
+  unchanged hash needs only a header update. Clearing a directory entry,
+  including during unlink, replaces the whole record so a power cut cannot
+  leave a live ID with its hash cleared. Unlink still removes the records
+  separately. An interruption can leave unreachable records for a later
+  writable mount to reclaim.
 - **A file cut short ends its last record where the file ends**, as the firmware's shrink
   does. The driver kept the last piece's record at its old length (reads stopped at the
   header's size): the firmware grows a file only from a last record shorter than the size it
@@ -291,9 +281,8 @@ driver had written, each from the fullflash the volume came from:
   a delete and a new directory (49 images): the firmware boots on all of them and lists what the
   driver lists, with two exceptions, both since dealt with. Where both an old and a new complete
   record of one id were on the flash (a cut between W1 steps 5 and 6), the firmware read the old
-  one and the driver the new one: the driver now takes the firmware's (W4). A rename cut after
-  its sixth operation is listed under its new name by both, but the firmware cannot read it
-  (above).
+  one and the driver the new one: the driver now takes the firmware's (W4). The old rename sequence could
+  leave a file listed under its new name with the old hash after six operations.
 - In the tests, a model of the firmware's mount written from its decompilation
   (`tests/fw_model.c`) is run over every volume the tests leave, after every cut of power of the
   power test and a second cut after every operation the driver does next, and over cuts that
@@ -307,12 +296,12 @@ driver had written, each from the fullflash the volume came from:
   driver had written.
 - The stock suite (`tests/stock`), on the EL71 and the S75 from their dumps, up to 14 emulators
   at once:
-  - **Driver cuts:** a new file, a rewrite, a delete, a rename and a move across directories,
+  - **Driver cuts before journalled moves:** a new file, a rewrite, a delete, a rename and a move across directories,
     and a reclaim, each cut at its first, second, third, middle and last flash operations.
     Each image went to the phone first, and the driver first then a write. The firmware booted
     on every image. Booted first, it listed and read what the driver read, but for three cuts
     on both phones: a delete after its first program, a rename after its sixth, a move after
-    its eighth. There it lists a file it cannot open until the driver's next mount mends it
+    its eighth. There it listed a file it could not open until the next driver mount repaired it
     (`obj_check`). Mounted first, the driver mended them, and the firmware then read what the
     driver read.
   - **Phone cuts:** the phone's own new file, rewrite, delete and rename, cut at tenths of
