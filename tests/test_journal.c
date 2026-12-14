@@ -178,7 +178,108 @@ static long replay(unsigned slot, int after, long cut) {
 	return writes;
 }
 
+/* Interrupt the driver itself, including replacement of the journal,
+ * directory records and object header. A read-only inspection must agree
+ * with replay without programming a single byte. */
+static long driver_cut(sieffs_layout_t layout, unsigned operation, long cut) {
+	const char *from = operation == 2 ? "/d" : names[0];
+	const char *to = operation == 2 ? "/moved" : operation == 1 ? "/new.txt" : names[1];
+	const char *old_file = names[0], *new_file = operation == 2 ? "/moved/old.txt" : to;
+	sieffs_hdr_t h;
+	sieffs_stat_t st;
+	path_t p;
+	setup(layout);
+	assert(!resolve(&vol, from, &p));
+	assert(!lookup(&vol, &p, &h, NULL, NULL, NULL));
+	uint32_t id = h.id;
+	long before = nor.ops;
+	if (cut >= 0)
+		sim_cut(&nor, before + cut);
+	int result = operation == 3 ? sieffs_unlink(&vol, from) : sieffs_rename(&vol, from, to);
+	long writes = nor.ops - before;
+	sim_cut(&nor, -1);
+	assert(cut >= 0 || !result);
+	long as_cut = nor.ops;
+	int old = 0;
+	for (int ro = 1; ro >= 0; --ro) {
+		cfg.readonly = ro;
+		mount_volume();
+		assert(vol.readonly == ro);
+		int exists = sieffs_stat(&vol, from, &st) == 0;
+		if (ro)
+			old = exists;
+		assert(old == exists);
+		if (operation != 3) {
+			assert(sieffs_stat(&vol, to, &st) == (old ? SIEFFS_ERR_NOENT : 0));
+			verify_file(old ? old_file : new_file, original);
+		} else if (old) {
+			verify_file(old_file, original);
+		}
+		if (old || operation != 3) {
+			assert(!resolve(&vol, old ? from : to, &p));
+			assert(!lookup(&vol, &p, &h, NULL, NULL, NULL) && h.id == id);
+		}
+		verify_file(!old && operation == 2 ? "/moved/incoming.txt" : incoming, second);
+		assert(result || !old);
+		if (ro)
+			assert(nor.ops == as_cut);
+		assert(!sieffs_unmount(&vol));
+	}
+	assert(!nor.failed);
+	sim_free(&nor);
+	return writes;
+}
+
+/* Stock snapshots may carry unrelated writers in record 4. Their
+ * complete chains need no size repair and their list must survive. */
+static void other_writer(sieffs_layout_t layout, int torn) {
+	uint8_t list[100], after[100];
+	sieffs_hdr_t h;
+	path_t path;
+	setup(layout);
+	assert(!resolve(&vol, incoming, &path));
+	assert(!lookup(&vol, &path, &h, NULL, NULL, NULL));
+	memset(list, 0xff, sizeof(list));
+	for (unsigned b = 0; b < 4; b++)
+		list[96 + b] = h.id >> (8 * b);
+	assert(!st_write_record(&vol, 4, list, sizeof(list)));
+	if (torn) {
+		h.size++;
+		assert(!obj_hdr_write(&vol, &h));
+		long before = nor.ops;
+		assert(sieffs_rename(&vol, names[0], names[1]) == SIEFFS_ERR_IO);
+		assert(nor.ops == before);
+		verify_file(names[0], original);
+	} else {
+		stage(2, 4, 1);
+		assert(!sieffs_unmount(&vol));
+		mount_volume();
+		assert(!vol.readonly);
+		verify_file(names[1], original);
+		assert(!sieffs_rename(&vol, names[1], names[0]));
+		verify_file(names[0], original);
+		verify_file(incoming, second);
+	}
+	get_record(4, after, sizeof(after));
+	assert(!memcmp(after, list, sizeof(list)));
+	assert(!sieffs_unmount(&vol));
+	sim_free(&nor);
+}
+
 int main(void) {
+	for (int torn = 0; torn <= 1; torn++) {
+		other_writer(SIEFFS_LAYOUT_ELKA, torn);
+		other_writer(SIEFFS_LAYOUT_SGOLD2, torn);
+	}
+	for (unsigned layout = SIEFFS_LAYOUT_ELKA; layout <= SIEFFS_LAYOUT_SGOLD2; layout++) {
+		for (unsigned op = 0; op < 4; op++) {
+			long writes = driver_cut(layout, op, -1);
+			fprintf(stderr, "driver cuts layout %u operation %u: %ld writes\n", layout, op, writes);
+			for (long cut = 0; cut < writes; ++cut)
+				driver_cut(layout, op, cut);
+		}
+	}
+
 	setup(SIEFFS_LAYOUT_ELKA);
 	stage(2, 0, 0);
 	assert(!sieffs_unmount(&vol));
@@ -216,7 +317,7 @@ int main(void) {
 		sieffs_layout_t layout;
 	} defer[] = {
 		{7, PLAIN, SIEFFS_LAYOUT_ELKA}, {10, PLAIN, SIEFFS_LAYOUT_ELKA},
-		{99, PLAIN, SIEFFS_LAYOUT_ELKA}, {4, PLAIN, SIEFFS_LAYOUT_SGOLD2},
+		{99, PLAIN, SIEFFS_LAYOUT_ELKA}, {4, CONFLICT, SIEFFS_LAYOUT_SGOLD2},
 		{4, CONFLICT, SIEFFS_LAYOUT_ELKA}, {4, RECORD2, SIEFFS_LAYOUT_ELKA},
 		{4, OPEN_WRITER, SIEFFS_LAYOUT_ELKA}, {4, MISSING_DATA, SIEFFS_LAYOUT_ELKA},
 		{4, BAD_JOURNAL, SIEFFS_LAYOUT_ELKA}, {4, GAP, SIEFFS_LAYOUT_ELKA},

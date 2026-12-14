@@ -133,26 +133,28 @@ static int journal_pending(sieffs_volume_t *vol, uint32_t *rename, unsigned *off
 	return 1; /* stock rewrites the journal instead of clearing slot 19 */
 }
 
-/* Only op 4 on ELKA is confirmed. Record 2 would describe another
- * operation, and any writer in record 4 needs stock's size replay. */
-static int replay_rename(sieffs_volume_t *vol, uint32_t id, unsigned offset) {
+/* Record 2 describes a separate operation. Stock images can list unrelated
+ * open files in record 4. Preserve that list and require their stored sizes
+ * to match every piece so that stock size replay is a no-op. */
+static int journal_ready(sieffs_volume_t *vol, uint32_t target) {
 	rec_loc_t loc;
-	uint8_t b[160];
-	uint32_t check_id = 0;
-	unsigned check_offset = 0;
-	if (st_index_get(vol, 2, &loc) || st_locate(vol, 4, &loc) || loc.size != 100 ||
-	    st_read_record(vol, &loc, 0, b, 100))
+	uint8_t b[100];
+	if (st_index_get(vol, 2, &loc) || st_locate(vol, 4, &loc) || loc.size != sizeof(b) ||
+	    st_read_record(vol, &loc, 0, b, sizeof(b)))
 		return 0;
-	for (unsigned i = 0; i < 100; i += 4)
-		if (get32(b + i) && get32(b + i) != ID_NONE)
+	for (unsigned i = 0; i < sizeof(b); i += 4) {
+		uint32_t id = get32(b + i);
+		if (id && id != ID_NONE && (id == target || !obj_writer_intact(vol, id)))
 			return 0;
-	if (st_locate(vol, CONFIG_ID, &loc) || loc.size < 8 || st_read_record(vol, &loc, 0, b, 8) ||
-	    get32(b + 4) != vol->chunk_size || !journal_pending(vol, &check_id, &check_offset) ||
-	    check_id != id || check_offset != offset || !obj_replay_rename(vol, id))
-		return 0;
-	/* Publish and verify the entry before ending the journal. Re-locate
-	 * record 1 since allocation can move it. Slot 19 wraps by replacement. */
+	}
+	return !st_locate(vol, CONFIG_ID, &loc) && loc.size >= 8 && !st_read_record(vol, &loc, 0, b, 8) &&
+	       get32(b + 4) == vol->chunk_size;
+}
+
+static int journal_end(sieffs_volume_t *vol, unsigned offset) {
+	rec_loc_t loc;
 	if (offset == 19 * 8) {
+		uint8_t b[160];
 		for (unsigned i = 0; i < sizeof(b); i++)
 			b[i] = 0xFF;
 		if (st_write_record(vol, 1, b, sizeof(b)))
@@ -160,6 +162,37 @@ static int replay_rename(sieffs_volume_t *vol, uint32_t id, unsigned offset) {
 	} else if (st_locate(vol, 1, &loc) || st_patch_record(vol, &loc, offset, (const uint8_t[]){0, 0}, 2))
 		return 0;
 	return !journal_pending(vol, NULL, NULL);
+}
+
+static int replay_rename(sieffs_volume_t *vol, uint32_t id, unsigned offset, int write) {
+	uint32_t check_id = 0;
+	unsigned check_offset = 0;
+	if (!journal_ready(vol, id) || !journal_pending(vol, &check_id, &check_offset) ||
+	    check_id != id || check_offset != offset || !obj_replay_rename(vol, id, write))
+		return 0;
+	return !write || journal_end(vol, offset);
+}
+
+/* Replace the journal as a whole, just as stock replaces it on wrap.
+ * This publishes the operation, id and state together. Re-read the exact
+ * active slot before allowing the only source entry to be removed. */
+static int journal_begin(sieffs_volume_t *vol, uint32_t id) {
+	uint8_t b[160];
+	uint32_t check_id = 0;
+	unsigned offset = 0;
+	if (!journal_ready(vol, id) || journal_pending(vol, NULL, NULL))
+		return SIEFFS_ERR_IO;
+	for (unsigned i = 8; i < sizeof(b); i++)
+		b[i] = 0xFF;
+	put32(b, 0x00043333u);
+	put32(b + 4, id);
+	int r = st_write_record(vol, 1, b, sizeof(b));
+	if (r || !journal_pending(vol, &check_id, &offset) || check_id != id || offset) {
+		if (journal_pending(vol, NULL, NULL))
+			vol->cfg.readonly = vol->readonly = 1;
+		return r ? r : SIEFFS_ERR_IO;
+	}
+	return 0;
 }
 
 /* A false end of chain makes a whole file tail appear unreachable. Only repeat
@@ -344,25 +377,33 @@ int sieffs_mount(sieffs_volume_t *vol, const sieffs_flash_t *flash, const sieffs
 	/* A read that failed may have hidden what a repair needs: nothing more is written. */
 	if (vol->read_errors)
 		vol->readonly = 1;
-	/* Resume only on a clean, independently confirmed index. On any
-	 * failure leave the stock operation in charge, with no object repair. */
-	if (pending && rename && !cfg->readonly && !damaged && !refused && !vol->read_errors &&
-	    vol->layout == SIEFFS_LAYOUT_ELKA && !vol->repairs && vol->resume == 0xFFFF) {
+	/* A valid op 4 with one unlinked header can be viewed without
+	 * mutation. Complete any interrupted FIT updates only after a
+	 * second scan and validation of that projected tree. */
+	if (pending && rename && !damaged && !refused && !vol->read_errors && vol->resume == 0xFFFF) {
 		uint32_t records = vol->nrecords, formatted = vol->nformatted;
 		vol->verify_reads = 1;
 		vol->readonly = 0;
 		r = st_scan(vol, 0);
-		if (!r && !vol->repairs && vol->resume == 0xFFFF && vol->nrecords == records &&
-		    vol->nformatted == formatted && replay_rename(vol, rename, offset)) {
-			pending = 0;
-			vol->cfg.readonly = 0;
-		} else {
-			vol->readonly = 1;
-			vol->verify_reads = 0;
-			if (st_scan(vol, 0) || !vol->nformatted)
-				return mount_failed(vol, SIEFFS_ERR_IO);
+		int valid = !r && vol->resume == 0xFFFF && vol->nrecords == records &&
+		            vol->nformatted == formatted && replay_rename(vol, rename, offset, 0);
+		if (valid && !cfg->readonly) {
+			vol->replay.child = 0;
+			if (vol->repairs)
+				r = st_scan(vol, 1);
+			if (!r && !vol->read_errors && !vol->readonly && vol->resume == 0xFFFF &&
+			    vol->nrecords == records && vol->nformatted == formatted &&
+			    replay_rename(vol, rename, offset, 1)) {
+				pending = 0;
+				vol->cfg.readonly = 0;
+			} else {
+				valid = 0;
+			}
 		}
+		vol->readonly = pending;
 		vol->verify_reads = 0;
+		if (!valid && (st_scan(vol, 0) || !vol->nformatted))
+			return mount_failed(vol, SIEFFS_ERR_IO);
 	}
 	/* A repair the flash or the space refuses is left for later and the volume mounts: failing
 	 * the mount would fail every boot, with nothing to delete to make room. A block that does not
@@ -755,27 +796,48 @@ int sieffs_rename(sieffs_volume_t *vol, const char *from, const char *to) {
 		hdr.name = pt.name;
 		return obj_hdr_write(vol, &hdr);
 	}
-	/* 1: the header as a new record, with the new name and directory. The firmware clears the
-	 * source entry first (D1), which its journal makes safe; without one, a cut there would
-	 * leave the file with no entry at all. */
+	/* Stock op 4 (doc/stock-journal.md). Until the new header commits,
+	 * the old one determines the recovered path. Never publish two aliases.
+	 * For a rename within a directory reuse the old entry in its own record. */
+	int same = hdr.parent == pt.dir;
+	if (!same && (r = dir_reserve(vol, pt.dir, &spot)))
+		return r;
+	/* A longer name may need more space. Refuse it before removing
+	 * anything so even a full volume remains available for deletion. */
+	uint32_t before = st_cost(vol, HDR_SIZE + 2u * hdr.name.len);
+	uint32_t after = st_cost(vol, HDR_SIZE + 2u * pt.name.len);
+	if (after > before && vol->total_bytes + (after - before) > vol->capacity_usable)
+		return SIEFFS_ERR_NOSPC;
+	if ((r = journal_begin(vol, hdr.id)))
+		return r;
 	target = hdr;
 	target.parent = pt.dir;
 	target.name = pt.name;
-	if ((r = obj_hdr_write(vol, &target)))
-		return r;
-	/* 2: the entry in the destination; 3: the entry in the source, where it was: the header has
-	 * its new name by now. Stopped between them, the file is found by its header's name until
-	 * a mount mends its entries. A destination entry that is refused puts the old header back:
-	 * the file is where it was, under its old name. */
-	r = dir_add_at(vol, pt.dir, &spot, hdr.id, &pt.name);
+	r = dir_replace(vol, data_id, slot, hdr.id, 0, NULL);
+	if (!r)
+		r = obj_hdr_write(vol, &target);
+	if (!r)
+		r = dir_replace(vol, same ? data_id : spot.free_data, same ? slot : spot.free_slot,
+		                same ? 0 : ID_NONE, hdr.id, &pt.name);
+	if (!r && !journal_end(vol, 0))
+		r = SIEFFS_ERR_IO;
 	if (r) {
-		if (obj_hdr_write(vol, &hdr))
-			vol->by_name = 1;
-		return r;
+		/* The journal still owns the object. Until the next writable
+		 * mount, expose the same name as a read-only remount. Both
+		 * slots were reserved above, and no other writer can use them. */
+		vol->readonly = vol->cfg.readonly = 1;
+		vol->name_next = 0;
+		if (!obj_hdr_read(vol, hdr.id, &target)) {
+			int moved = target.parent == pt.dir && nm_identical(&target.name, &pt.name);
+			if (moved || (target.parent == hdr.parent && nm_identical(&target.name, &hdr.name))) {
+				vol->replay = (struct sieffs_name_hint){target.parent,
+					nm_hash(target.name.units, target.name.len), hdr.id,
+					!same && moved ? spot.free_data : data_id,
+					!same && moved ? spot.free_slot : slot};
+				vol->changes++;
+			}
+		}
 	}
-	r = remove_entry(vol, data_id, slot);
-	if (r)
-		vol->by_name = 1;
 	return r;
 }
 
@@ -924,6 +986,7 @@ int sieffs_readdir(sieffs_dir_t *dir, sieffs_dirent_t *entry) {
 			if (st_locate(dir->vol, dir->data_id, &loc) || loc.size != DIR_RECORD ||
 			    st_read_record(dir->vol, &loc, 0, dir->entries, DIR_RECORD))
 				return SIEFFS_ERR_IO;
+			dir_project(dir->vol, dir->data_id, dir->entries);
 			dir->seen = dir->vol->changes;
 		}
 		e = dir->entries + dir->entry * ENTRY_SIZE;

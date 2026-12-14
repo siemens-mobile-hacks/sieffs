@@ -3759,7 +3759,8 @@ static int t_review3_dirs(void) {
 			sim_free(&sim);
 		}
 	}
-	/* The old entry's clear refused (its last two programs): listed once, under the new name. */
+	/* A refusal after the new entry is published leaves its journal active.
+	 * Nothing else can write until a mount finishes that operation. */
 	{
 		long programs;
 		if (r3_rename_setup(&sim, &cfg))
@@ -3775,6 +3776,9 @@ static int t_review3_dirs(void) {
 		fail_program_from = -1;
 		EQ(listed_as("/a", "new"), 1);
 		EQ(listed_as("/a", "old"), 0);
+		EQ(sieffs_unlink(&vol, "/a/new"), SIEFFS_ERR_ROFS);
+		OK(sieffs_mount(&vol, &sim.flash, &cfg));
+		EQ(listed_as("/a", "new"), 1);
 		OK(sieffs_unlink(&vol, "/a/new"));
 		EQ(count("/a"), 0);
 		OK(sieffs_mount(&vol, &sim.flash, &cfg));

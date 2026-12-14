@@ -214,6 +214,16 @@ int obj_records_delete(sieffs_volume_t *vol, const sieffs_hdr_t *hdr) {
 
 
 
+/* A read-only mount can expose the same entry stock would restore without
+ * writing it. The record and slot are established during mount only. */
+void dir_project(const sieffs_volume_t *vol, uint32_t data_id, uint8_t *data) {
+	if (data_id == vol->replay.data && vol->replay.child) {
+		uint8_t *e = data + vol->replay.slot * ENTRY_SIZE;
+		put32(e, vol->replay.child);
+		put32(e + 4, 0xFFFF0000u | vol->replay.hash);
+	}
+}
+
 int dir_load(dir_it_t *it, uint32_t data_id) {
 	rec_loc_t loc;
 	int r = st_locate(it->vol, data_id, &loc);
@@ -222,8 +232,10 @@ int dir_load(dir_it_t *it, uint32_t data_id) {
 	if (loc.size != DIR_RECORD)
 		return SIEFFS_ERR_INVAL;
 	r = st_read_record(it->vol, &loc, 0, it->rec, DIR_RECORD);
-	if (!r)
+	if (!r) {
+		dir_project(it->vol, data_id, it->rec);
 		it->data_id = data_id;
+	}
 	return r;
 }
 
@@ -459,8 +471,10 @@ static int dir_grow(sieffs_volume_t *vol, sieffs_hdr_t *dir, uint32_t last, uint
 		return SIEFFS_ERR_NOSPC;
 	for (uint32_t i = 0; i < DIR_RECORD; i++)
 		b[i] = 0xFF;
-	put32(b, child);
-	put32(b + 4, 0xFFFF0000u | nm_hash(name->units, name->len));
+	if (name) {
+		put32(b, child);
+		put32(b + 4, 0xFFFF0000u | nm_hash(name->units, name->len));
+	}
 	r = st_write_record(vol, part + 1, b, DIR_RECORD);
 	if (!r) {
 		p.id = part;
@@ -511,6 +525,44 @@ static int dir_reuse(sieffs_volume_t *vol, uint32_t data_id, uint32_t *slot) {
 		return SIEFFS_ERR_IO;
 	*slot = lowest;
 	return st_write_record(vol, data_id, b, DIR_RECORD);
+}
+
+/* Prepare the destination before the journal owns a cross-directory
+ * move. Replay must be able to publish the header in an existing record. */
+int dir_reserve(sieffs_volume_t *vol, uint32_t parent, dir_spot_t *spot) {
+	if (spot->free_data != ID_NONE)
+		return 0;
+	if (spot->reuse_data != ID_NONE) {
+		spot->free_data = spot->reuse_data;
+		return dir_reuse(vol, spot->reuse_data, &spot->free_slot);
+	}
+	if (!spot->whole)
+		return SIEFFS_ERR_IO;
+	sieffs_hdr_t dir;
+	int r = obj_hdr_read(vol, parent, &dir);
+	if (!r)
+		r = dir_grow(vol, &dir, spot->last, ID_NONE, NULL);
+	if (!r)
+		r = dir_walk(vol, parent, dir.next, NULL, -1, NULL, NULL, NULL, spot);
+	return r ? r : spot->free_data == ID_NONE ? SIEFFS_ERR_IO : 0;
+}
+
+/* Replace the complete directory record. An in-place hash clear followed
+ * by the id clear leaves a listed but unreadable file on EL71 and S75. */
+int dir_replace(sieffs_volume_t *vol, uint32_t data_id, uint32_t slot, uint32_t before,
+                uint32_t child, const sieffs_name_t *name) {
+	rec_loc_t loc;
+	uint8_t *data = vol->scratch;
+	if (slot >= DIR_ENTRIES || st_locate(vol, data_id, &loc) || loc.size != DIR_RECORD ||
+	    st_read_record(vol, &loc, 0, data, DIR_RECORD))
+		return SIEFFS_ERR_IO;
+	uint8_t *entry = data + slot * ENTRY_SIZE;
+	if (get32(entry) != before)
+		return SIEFFS_ERR_IO;
+	put32(entry, child);
+	put32(entry + 4, 0xFFFF0000u | (name ? nm_hash(name->units, name->len) : 0));
+	vol->name_next = 0;
+	return st_write_record(vol, data_id, data, DIR_RECORD);
 }
 
 /* Lists a child in a directory where a walk of it found room (dir_walk()): its first free entry,
@@ -674,7 +726,8 @@ int create(sieffs_volume_t *vol, const path_t *p, uint16_t attr, sieffs_hdr_t *h
 /* Removes a file or an empty directory whose entry is at data_id and slot (lookup()): its entry
  * first, so that nothing leads to its records, then the records. */
 int remove_object(sieffs_volume_t *vol, uint32_t data_id, uint32_t slot, const sieffs_hdr_t *hdr) {
-	int r = entry_write(vol, data_id, slot, 0, NULL);
+	int r = vol->layout == SIEFFS_LAYOUT_SGOLD ? entry_write(vol, data_id, slot, 0, NULL)
+	                                             : dir_replace(vol, data_id, slot, hdr->id, 0, NULL);
 	if (r)
 		return r;
 	return obj_records_delete(vol, hdr);
@@ -2017,17 +2070,15 @@ static int mark_reached(sieffs_volume_t *vol, int *unsure, sieffs_hdr_t *hdr) {
 
 /* J1 op 4. The header survives the gap between clearing the source and
  * installing the destination. Require every piece and back-link. */
-static int rename_chain(sieffs_volume_t *vol, const sieffs_hdr_t *file, int linked) {
+static int rename_chain(sieffs_volume_t *vol, const sieffs_hdr_t *file) {
 	uint32_t id = file->id, next = file->next, left = file->size;
 	rec_loc_t loc;
 	for (;;) {
-		if (!linked && !st_mark(vol, id))
-			return 0;
 		uint32_t size = left > vol->chunk_size ? vol->chunk_size : left;
 		int r = st_locate(vol, id + 1, &loc);
 		if (!size && r == SIEFFS_ERR_NOENT)
 			return next == ID_NONE;
-		if (r || loc.size != size || (!linked && !st_mark(vol, id + 1)))
+		if (r || loc.size != size)
 			return 0;
 		left -= size;
 		if (!left)
@@ -2040,14 +2091,20 @@ static int rename_chain(sieffs_volume_t *vol, const sieffs_hdr_t *file, int link
 	}
 }
 
+int obj_writer_intact(sieffs_volume_t *vol, uint32_t id) {
+	sieffs_hdr_t file;
+	return id >= FIRST_ID && id <= ID_MAX && !(id & 1) && !obj_hdr_read(vol, id, &file) &&
+	       !is_dir(&file) && rename_chain(vol, &file);
+}
+
 /* No unrelated tree repairs while the stock journal owns the rename. */
-static int rename_tree(sieffs_volume_t *vol, const sieffs_hdr_t *file, int *linked) {
+static int rename_tree(sieffs_volume_t *vol, const sieffs_hdr_t *file) {
 	sieffs_hdr_t hdr;
 	int unsure = 0;
 	int ok = !mark_reached(vol, &unsure, &hdr) && !unsure && st_marked(vol, file->parent);
-	*linked = st_marked(vol, file->id);
-	if (ok)
-		ok = rename_chain(vol, file, *linked);
+	ok = ok && st_marked(vol, file->id);
+	if (ok && !is_dir(file))
+		ok = rename_chain(vol, file);
 	for (uint32_t i = 0; ok && i < vol->nslots; i++) {
 		uint32_t id = index_id(vol->keys[i]);
 		if (id != ID_NONE && id >= FIRST_ID && !(vol->vals[i] & REACHED))
@@ -2074,15 +2131,15 @@ static int rename_name(const sieffs_name_t *name) {
 
 /* Restore at most one entry in an existing directory record. A cut after
  * publishing its replacement can leave the entry already linked. */
-int obj_replay_rename(sieffs_volume_t *vol, uint32_t id) {
+int obj_replay_rename(sieffs_volume_t *vol, uint32_t id, int write) {
 	sieffs_hdr_t file, hdr;
 	dir_it_t it;
 	uint32_t d, s, dest = ID_NONE, slot = 0;
-	int linked, found = 0;
+	int found = 0;
 	if (id < FIRST_ID || id > ID_MAX || (id & 1) || obj_hdr_read(vol, id, &file) ||
-	    is_dir(&file) || !rename_name(&file.name) || file.parent < ROOT_ID || (file.parent & 1))
+	    !rename_name(&file.name) || file.parent < ROOT_ID || (file.parent & 1))
 		return 0;
-	if (!rename_tree(vol, &file, &linked) || obj_hdr_read(vol, file.parent, &hdr) ||
+	if (file.parent == id || obj_hdr_read(vol, file.parent, &hdr) ||
 	    !is_dir(&hdr) || dir_start(vol, &hdr, &it))
 		return 0;
 	uint32_t hash = 0xFFFF0000u | nm_hash(file.name.units, file.name.len);
@@ -2103,14 +2160,22 @@ int obj_replay_rename(sieffs_volume_t *vol, uint32_t id) {
 			return 0;
 		}
 	}
-	if (it.err || found != linked || vol->read_errors)
+	if (it.err || vol->read_errors || (!found && dest == ID_NONE))
 		return 0;
-	if (found)
+	/* Verify the complete tree as it would look after publishing this
+	 * entry. This also checks a moved directory's entire subtree. */
+	if (!found)
+		vol->replay = (struct sieffs_name_hint){file.parent, hash, id, dest, slot};
+	if (!rename_tree(vol, &file)) {
+		vol->replay.child = 0;
+		return 0;
+	}
+	if (found || !write)
 		return 1;
-	if (dest == ID_NONE || dir_load(&it, dest))
+	int r = dir_load(&it, dest);
+	vol->replay.child = 0;
+	if (r)
 		return 0;
-	put32(it.rec + slot * ENTRY_SIZE, id);
-	put32(it.rec + slot * ENTRY_SIZE + 4, hash);
 	if (st_write_record(vol, dest, it.rec, DIR_RECORD))
 		return 0;
 	rec_loc_t loc;

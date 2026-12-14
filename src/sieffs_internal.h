@@ -186,7 +186,12 @@ static inline const uint32_t *mount_slots(const sieffs_volume_t *vol) {
 }
 
 void st_unmark_all(sieffs_volume_t *vol);
-int obj_replay_rename(sieffs_volume_t *vol, uint32_t id);
+int obj_writer_intact(sieffs_volume_t *vol, uint32_t id);
+int obj_replay_rename(sieffs_volume_t *vol, uint32_t id, int write);
+void dir_project(const sieffs_volume_t *vol, uint32_t data_id, uint8_t *data);
+int dir_reserve(sieffs_volume_t *vol, uint32_t parent, dir_spot_t *spot);
+int dir_replace(sieffs_volume_t *vol, uint32_t data_id, uint32_t slot, uint32_t before,
+                uint32_t child, const sieffs_name_t *name);
 int obj_check(sieffs_volume_t *vol, int fix);
 
 /* sieffs_name.c */
