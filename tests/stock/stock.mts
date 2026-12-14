@@ -15,7 +15,7 @@ import { pathToFileURL } from "node:url";
 const SIEFFS = path.resolve(path.dirname(new URL(import.meta.url).pathname), "../..");
 const NSF = process.env.NODE_SIE_FFS ?? "/workspace/node-sie-ffs";
 const FULLFLASHES = process.env.SIEFFS_STOCK_FULLFLASHES ?? "/workspace/fullflashes";
-const TOOL = path.join(SIEFFS, "build/sieffsimg");
+const TOOL = process.env.SIEFFS_STOCK_TOOL ?? path.join(SIEFFS, "build/sieffsimg");
 const WORK = process.env.SIEFFS_STOCK_WORK ?? fs.mkdtempSync(path.join(os.tmpdir(), "sieffs-stock-"));
 
 fs.mkdirSync(WORK, { recursive: true });
@@ -152,15 +152,27 @@ class TornDirectory extends Error {}
 
 function driverView(v: Volume, image: string, dir: string): View {
     const view: View = new Map();
+    if (dir === "/c") {
+        // mvdir moves a file to the volume root. Opening it as a directory
+        // hides a successful move behind NOTDIR.
+        const file = image + ".read-c";
+        const got = tool(v, image, ["get", dir, file], { SIEFFSIMG_RO: "1" });
+        if (got.status === 1 && /open -> -3\b/.test(got.err)) return view;
+        must(got, "read " + dir);
+        const data = fs.readFileSync(file);
+        fs.unlinkSync(file);
+        return new Map([[dir, digest(data)]]);
+    }
     const result = tool(v, image, ["hash", dir], { SIEFFSIMG_RO: "1" });
-    if (dir === "/c" && result.status === 1 && /open directory -> -(3|5)\b/.test(result.err)) return view;
     if (v.offsets && result.status === 1 && /read directory -> -2\b/.test(result.err))
         throw new TornDirectory("invalid SGOLD directory " + dir);
     must(result, "read " + dir);
     for (const line of result.out.split("\n")) {
         const [p, size, hash, err] = line.split("\t");
         if (p) {
-            view.set(p, size === "ERROR" || err ? "ERROR" : `${size} ${hash}`);
+            if (view.has(p) || err || !/^\d+$/.test(size) || !/^[0-9a-f]{8}$/.test(hash))
+                throw new Error("invalid or duplicate driver result " + line);
+            view.set(p, `${size} ${hash}`);
         }
     }
     return view;
@@ -176,30 +188,40 @@ function listedOnly(view: View): View {
     }));
 }
 
+function digest(data: Buffer): string {
+    return data.length + " " + fnv(data).toString(16).padStart(8, "0");
+}
+
 // What the phone lists and reads under dir (/Data is the volume's root)
 async function phoneView(session: any, dir: string): Promise<View> {
     const view: View = new Map();
+    const listed = new Set<string>();
     const walk = async (d: string) => {
-        for (const e of await session.obex.readDir(`/Data${d}`)) {
+        for (const e of await session.obex.readDir(d ? `/Data${d}` : "/Data")) {
             const p = `${d}/${e.name}`;
+            if (!d && p.toLowerCase() !== dir) continue;
+            if (listed.has(p)) throw new Error("duplicate directory entry " + p);
+            listed.add(p);
             if (process.env.SIEFFS_STOCK_VERBOSE) {
                 console.log(`  ${new Date().toISOString().slice(11, 19)} ${p} ${e.size}`);
             }
             if (e.isDir) {
+                if (!d) throw new Error(p + " should be a file");
                 await walk(p);
             } else if (e.size > GET_MAX) {
                 view.set(p, `${e.size} listed`);
             } else {
                 try {
                     const data = await session.obex.getFile(`/Data${p}`);
-                    view.set(p, `${data.length} ${fnv(data).toString(16).padStart(8, "0")}`);
-                } catch {
-                    view.set(p, "ERROR");
+                    if (e.size !== data.length) throw new Error("received " + digest(data));
+                    view.set(p, digest(data));
+                } catch (error) {
+                    view.set(p, `GET failed (listed ${e.size} bytes, ${String(error)})`);
                 }
             }
         }
     };
-    await walk(dir);
+    await walk(dir === "/c" ? "" : dir);
     return view;
 }
 
@@ -324,6 +346,7 @@ const DRIVER_OPS: Record<string, (v: Volume) => string[]> = {
     rm:      () => ["rm", "/t/c"],
     mv:      () => ["mv", "/t/b", "/t/b2"],
     mvdir:   () => ["mv", "/t/c", "/c"],
+    folder:  () => ["mv", "/t/d", "/t/into/d"],
     gc:      () => ["gc"],
 };
 
@@ -347,17 +370,62 @@ function cutView(v: Volume, image: string, dirs: string[]): View | undefined {
 
 async function driverCuts(v: Volume): Promise<void> {
     const base = fresh(v, "driver-base");
-    setup(v, base);
-    const baseData = fs.readFileSync(base);
+    const originals = setup(v, base);
     const cases: Promise<void>[] = [];
+    const selected = process.env.SIEFFS_STOCK_CUTS?.split(",");
+    for (const entry of selected ?? []) {
+        if (!/^[a-z]+:[1-9][0-9]*$/.test(entry) || !Object.hasOwn(DRIVER_OPS, entry.split(":")[0]))
+            throw new Error("Invalid SIEFFS_STOCK_CUTS entry " + entry);
+    }
     for (const [op, args] of Object.entries(DRIVER_OPS)) {
+        const requested = selected?.filter(x => x.startsWith(op + ":")).map(x => Number(x.split(":")[1]));
+        if (requested && !requested.length) continue;
+        try {
+            prepare(op, args, requested);
+        } catch (error) {
+            check(false, `${v.phone.device} ${op}: ${error}`);
+        }
+    }
+    await finishCases(cases);
+
+    function prepare(op: string, args: (v: Volume) => string[], requested?: number[]) {
         const probe = fresh(v, `driver-${op}-probe`);
-        fs.writeFileSync(probe, baseData);
+        fs.copyFileSync(base, probe);
+        const dirs = op === "mvdir" ? ["/t", "/c"] : ["/t"];
+        const files = new Map(originals);
+        if (op === "folder") {
+            for (const d of ["/t/d", "/t/into", "/t/d/sub"]) must(tool(v, probe, ["mkdir", d]), d);
+            for (const file of ["/t/d/f", "/t/d/sub/g", "/t/into/h"]) {
+                const data = bytes(file, 101);
+                files.set(file, data);
+                must(tool(v, probe, ["put", file, local("in", data)]), file);
+            }
+        }
+        const baseData = fs.readFileSync(probe);
+        // A refused torn mount gives us no driver view. Check both possible
+        // complete outcomes independently so two broken views can't agree.
+        const allowed: View[] = [];
+        if (["rm", "mv", "mvdir", "folder"].includes(op)) {
+            const old: View = new Map([...files].map(([name, data]) => [name, digest(data)]));
+            const next = new Map(old);
+            const [, src, dest] = args(v);
+            for (const [name, hash] of old) {
+                if (name === src || name.startsWith(src + "/")) {
+                    next.delete(name);
+                    if (dest) next.set(dest + name.slice(src.length), hash);
+                }
+            }
+            allowed.push(old, next);
+        }
         const measured = tool(v, probe, args(v), { SIEFFSIMG_CUT: "100000000" });
         must(measured, op + " probe");
         const total = Number(measured.err.match(/(\d+) flash operations/)?.[1] ?? 0);
         if (!total && op !== "gc") throw new Error(op + " no measured writes");
-        const points = [...new Set([1, 2, 3, Math.floor(total / 3), Math.floor(total * 2 / 3), total - 2, total - 1])]
+        if (requested?.some(j => j >= total)) throw new Error(op + " cut must precede " + total);
+        // Keep cut 8 even if a reservation or erase shifts the total.
+        const extra = v.offsets && ["mv", "mvdir", "folder"].includes(op) ? [8] : [];
+        const points = [...new Set(requested ?? [1, 2, 3, Math.floor(total / 3), ...extra,
+            Math.floor(total * 2 / 3), total - 2, total - 1])]
             .filter((j) => j > 0 && j < total);
         console.log(`${op}: ${total} flash operations; cuts after ${points.join(", ")}`);
         for (const j of points) {
@@ -365,11 +433,12 @@ async function driverCuts(v: Volume): Promise<void> {
             fs.writeFileSync(cut, baseData);
             const stopped = tool(v, cut, args(v), { SIEFFSIMG_CUT: String(j) });
             if (!stopped.err.includes("then the cut")) throw new Error(op + " missed cut " + j);
-            const asCut = cutView(v, cut, ["/t", "/c"]);
+            fs.copyFileSync(cut, path.join(path.dirname(cut), "as-cut.bin"));
+            const asCut = cutView(v, cut, dirs);
             // The phone first: its boot repairs what the cut left, and the driver then reads the same
             const phoneFirst = fresh(v, `driver-${op}-${j}-phone`);
             fs.copyFileSync(cut, phoneFirst);
-            cases.push(phoneCase(v, phoneFirst, `${v.phone.device} ${op} cut after ${j}, the phone first`, asCut, true));
+            cases.push(phoneCase(v, phoneFirst, `${v.phone.device} ${op} cut after ${j}, the phone first`, asCut, true, dirs, allowed));
             // The driver first: its mount repairs, and it writes a file
             const after = tool(v, cut, ["put", "/t/after", local("after", bytes("after", 100))]);
             if (v.offsets && after.status === 1 && /(?:mount -> -(?:2|9)|open -> -9)\b/.test(after.err)) {
@@ -379,35 +448,51 @@ async function driverCuts(v: Volume): Promise<void> {
             }
             check(asCut !== undefined, op + " accepted an edit on an unreadable directory");
             must(after, "put /t/after");
-            const written = new Map([...driverView(v, cut, "/t"), ...driverView(v, cut, "/c")]);
+            const written = new Map(dirs.flatMap(d => [...driverView(v, cut, d)]));
             check(written.get("/t/after") === `100 ${fnv(bytes("after", 100)).toString(16).padStart(8, "0")}`, `${op} cut after ${j}: the driver wrote /t/after`);
-            cases.push(phoneCase(v, cut, `${v.phone.device} ${op} cut after ${j}, the driver first`, written, false));
+            cases.push(phoneCase(v, cut, `${v.phone.device} ${op} cut after ${j}, the driver first`, written, false, dirs,
+                allowed.map(view => new Map(view).set("/t/after", digest(bytes("after", 100))))));
         }
     }
-    await finishCases(cases);
 }
 
-// Boots the phone, which must list and read under /t and /c what the driver reads; with phoneFirst,
-// the driver must read the same of what the phone's boot left.
-async function phoneCase(v: Volume, image: string, what: string, expect: View | undefined, phoneFirst: boolean, dirs = ["/t", "/c"]): Promise<void> {
+// Retain both pristine and post-boot images on any disagreement.
+async function phoneCase(v: Volume, image: string, what: string, expect: View | undefined, phoneFirst: boolean,
+                         dirs = ["/t"], allowed: View[] = []): Promise<void> {
+    const dir = path.dirname(image);
+    let input = path.join(dir, "before-boot.bin");
+    for (let n = 2; fs.existsSync(input); n++) input = path.join(dir, `before-boot-${n}.bin`);
+    fs.copyFileSync(image, input, fs.constants.COPYFILE_EXCL);
+    const constraints = [];
+    if (expect) constraints.push("driver " + show(listedOnly(expect)));
+    if (allowed.length) constraints.push("complete state " + allowed.map(show).join(" or "));
+    const expected = constraints.join(" and ") || "post-boot driver view";
     const { session, panic } = await boot(v, image);
-    if (!check(!!session, `${what}: the phone boots (${panic})`)) {
-        return;
-    }
+    if (!check(!!session, `${what}: boot failed (${panic}); expected ${expected}; image ${input}`)) return;
     let seen: View = new Map();
     try {
-        for (const d of dirs) {
-            seen = new Map([...seen, ...await phoneView(session, d).catch((e) => d === dirs[0] ? Promise.reject(e) : new Map())]);
-        }
+        for (const d of dirs) seen = new Map([...seen, ...await phoneView(session, d)]);
+    } catch (error) {
+        check(false, `${what}: OBEX error ${error}; expected ${expected}; image ${input}`);
+        return;
     } finally {
         await endSession(session);
     }
-    const ok = expect === undefined ? phoneFirst : check(same(seen, listedOnly(expect)), `${what}: the phone reads ${show(seen)}; the driver ${show(expect)}`);
+    let ok = check(![...seen.values()].some(value => value.startsWith("GET failed")) &&
+                   (!expect || same(seen, listedOnly(expect))) &&
+                   (!allowed.length || allowed.some(view => same(view, seen))),
+                   `${what}: phone reads ${show(seen)}; expected ${expected}; image ${input}`);
     if (phoneFirst) {
-        const after = listedOnly(new Map(dirs.flatMap((d) => [...driverView(v, image, d)])));
-        check(same(after, seen), `${what}: after the phone's boot the driver reads ${show(after)}; the phone ${show(seen)}`);
+        try {
+            const after = listedOnly(new Map(dirs.flatMap(d => [...driverView(v, image, d)])));
+            ok = check(same(after, seen), `${what}: post-boot driver reads ${show(after)}; phone ${show(seen)}; image ${image}`) && ok;
+        } catch (error) {
+            check(false, `${what}: post-boot driver error ${error}; phone ${show(seen)}; image ${image}`);
+            return;
+        }
     }
     if (ok) {
+        fs.unlinkSync(input);
         console.log(`ok ${what}: ${show(seen)}`);
     }
 }
@@ -776,6 +861,7 @@ console.log(`work in ${WORK}, ${JOBS} emulators at most`);
 const SUITES: Record<string, (v: Volume, key: string) => Promise<void>> = {
     "driver-cuts": driverCuts, "phone-cuts": phoneCuts, roundtrip, order,
 };
+if (process.env.SIEFFS_STOCK_CUTS && suite !== "driver-cuts") throw new Error("SIEFFS_STOCK_CUTS needs driver-cuts");
 if (suite === "perf") {
     if (!["el71", "s75"].includes(which) || !process.env.BENCH_QEMU) throw new Error("Use perf.sh el71 or perf.sh s75");
     SUITES.perf = perf;

@@ -5,6 +5,7 @@ import argparse
 from concurrent.futures import ThreadPoolExecutor
 import os
 from pathlib import Path
+import shutil
 import subprocess
 import tempfile
 import time
@@ -36,6 +37,17 @@ def run(args):
     print(f"Results in {directory}", flush=True)
     harness = Path(os.getenv("NODE_SIE_FFS", ROOT.parent / "node-sie-ffs")).resolve()
     inputs = Path(os.getenv("SIEFFS_STOCK_FULLFLASHES", ROOT.parent / "fullflashes")).resolve()
+    cuts = os.environ.get("SIEFFS_STOCK_CUTS")
+    if cuts and (args.suite != "driver-cuts" or args.resume):
+        raise SystemExit("Use SIEFFS_STOCK_CUTS with a fresh driver-cuts run")
+    if (directory / "cuts.txt").exists():
+        raise SystemExit("A filtered run cannot resume as a full run")
+    if cuts:
+        (directory / "cuts.txt").write_text(cuts + "\n")
+    source = Path(os.getenv("SIEFFS_STOCK_TOOL", ROOT / "build/sieffsimg"))
+    tools = Path(tempfile.mkdtemp(prefix="tools-", dir=directory))
+    for suffix in (("", "-cuts") if set(phones) & {"cx70", "sl65"} else ("",)):
+        shutil.copy2(str(source) + suffix, tools / ("sieffsimg" + suffix))
     workers = min(len(phones), jobs)
     tasks = [(phone, suite) for suite in suites for phone in phones]
 
@@ -54,14 +66,16 @@ def run(args):
         mark(key, "RUNNING")
         print("RUN", key, flush=True)
         env = dict(os.environ, NODE_SIE_FFS=str(harness), SIEFFS_STOCK_FULLFLASHES=str(inputs),
+                   SIEFFS_STOCK_TOOL=str(tools / "sieffsimg"),
                    SIE_FFS_TEST_FULLFLASHES=str(inputs), SIEFFS_STOCK_JOBS=str(jobs // workers))
         emulator = env.get("SIEFFS_STOCK_EMU_" + phone.upper())
         if emulator:
             env["SIE_FFS_E2E_EMU"] = emulator
         log = directory / (key + ".log")
-        with log.open("a") as out, tempfile.TemporaryDirectory(dir=directory, prefix=key+"-") as scratch:
+        scratch = tempfile.mkdtemp(dir=directory, prefix=key+"-")
+        with log.open("a") as out:
             env["SIEFFS_STOCK_WORK"] = scratch
-            print(time.ctime(), "starting", key, file=out, flush=True)
+            print(time.ctime(), "starting", key, tools, file=out, flush=True)
             try:
                 ret = subprocess.run([harness / "node_modules/.bin/tsx", ROOT / "tests/stock/stock.mts",
                                       suite, phone], cwd=ROOT, env=env, stdout=out, stderr=subprocess.STDOUT)
@@ -69,6 +83,10 @@ def run(args):
             except OSError as error:
                 print(error, file=out)
                 result = "FAIL (launch)"
+        if result == "PASS":
+            shutil.rmtree(scratch)
+        else:
+            print("Retained failed inputs in", scratch, flush=True)
         mark(key, result)
         print(result, key, flush=True)
 

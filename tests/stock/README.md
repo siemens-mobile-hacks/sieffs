@@ -37,7 +37,9 @@ originals through their physical block maps and compare every file hash
 with a temporary logical copy. Only the temporary copy receives edits.
 Each writable drive gets create, overwrite, read, stat, rename and delete
 checks for empty, boundary and multipart files, including accented and
-Cyrillic names. The original tree and input SHA-256 must still match.
+Cyrillic names. The tests verify same-folder and cross-folder file moves,
+then rename populated folders and check that child file IDs remain stable.
+The original tree and input SHA-256 must still match.
 
 CX75 v13 Data has 71 usable blocks and fails the mount integrity check.
 The test expects refusal without edits for this exact input. The three
@@ -70,6 +72,23 @@ command returns success only after all scheduled suites pass. The runner
 divides `SIEFFS_STOCK_JOBS` (default 16) among simultaneous suites. Reserve
 tens of GiB of temporary space and allow several hours for all power cuts.
 
+Each run copies its image tools into the results directory before launching
+workers. Set `SIEFFS_STOCK_TOOL` to select a prebuilt `sieffsimg` with the
+matching `sieffsimg-cuts` alongside it for SGOLD. Failed suites retain their
+private working trees. For driver cuts, `driver-OP-N/as-cut.bin` holds the
+raw interruption. In a failed boot comparison, `before-boot.bin` holds the
+input to the emulator and the stock-named file records the result. The
+`-phone` directory tests stock first. The other tests another driver edit
+before boot. Successful suites remove their scratch directories.
+
+To repeat particular flash operation numbers, use a fresh filtered run.
+Operation counts depend on the image and driver revision. A filtered run
+cannot be resumed as a full run.
+
+```sh
+SIEFFS_STOCK_CUTS=rm:1,mv:6,mvdir:7,folder:1 make test-stock STOCK_PHONE=el71 STOCK_SUITE=driver-cuts
+```
+
 Set `SIEFFS_STOCK_EMU_SL65` or the corresponding uppercase model suffix
 to override the executable per phone. The SGOLD tests wait for the phone
 to serve a known file over OBEX. This avoids depending on the exact
@@ -78,7 +97,8 @@ EL71 and S75 also compare their ready screens. The runner never modifies
 the emulator.
 
 - `driver-cuts`: from a directory `/t` the driver wrote, a new file, a replace, a delete, a
-  rename, a move to another directory and a reclaim, each cut after a few of its flash operations
+  rename, a move to another directory, a populated folder move and a reclaim,
+  each cut after a few of its flash operations
   (`sieffsimg` with `SIEFFSIMG_CUT`). Each cut image is booted twice: as it is, when the phone
   must list and read what the driver reads of it read only, and the driver then what the phone
   left; and after the driver's mount and one more file, when the phone must read what the driver
@@ -86,6 +106,9 @@ the emulator.
   The public CLI still refuses to combine SGOLD output and cut injection.
   When SGOLD refuses an interrupted edit, the test checks that the refusal
   preserved the image and compares the recovered stock view after boot.
+  For deletes and moves it also requires a complete old or new file tree.
+  The move to `/c` checks the root listing and reads the destination as a
+  file. A listed file that fails OBEX GET always fails the comparison.
 - `phone-cuts`: the phone pushes, replaces, deletes and renames over OBEX, and the emulator is
   stopped part way: QEMU on `SIGTERM` stops the CPU and completes the flash writes it was given,
   so the fullflash is what a cut of power leaves. The driver's view of it, read only, must be what
@@ -108,11 +131,10 @@ the emulator.
 The EL71 panics in `l1bbcsg` in about a third of its boots in the emulator, before anything is
 sent to it; such a boot is tried again on the image as it was, up to four times.
 
-Expected failures: a delete cut after its first program, a rename cut after its sixth and a
-move cut after its eighth, with the phone booted first. The phone lists a file it cannot open,
-until the driver's next mount mends it (`doc/differences.md`, "No operation journal"). With the
-driver first they pass. `SIEFFS_STOCK_VERBOSE=1` prints each file the phone is asked for or
-sent.
+Previously the phone could list an unreadable file or serve both paths
+after an interrupted move. These are regression checks. Any disagreement
+fails the suite, including when the same cut passes with the driver booted
+first. `SIEFFS_STOCK_VERBOSE=1` prints the individual file requests.
 
 ## Read and write benchmarks
 
