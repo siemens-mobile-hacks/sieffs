@@ -2097,15 +2097,17 @@ int obj_writer_intact(sieffs_volume_t *vol, uint32_t id) {
 	       !is_dir(&file) && rename_chain(vol, &file);
 }
 
-/* No unrelated tree repairs while the stock journal owns the rename. */
-static int rename_tree(sieffs_volume_t *vol, const sieffs_hdr_t *file) {
+/* No unrelated tree repairs while the stock journal owns the rename. A rename whose entry is
+ * already published writes nothing to the tree: objects nothing reaches, such as a create a cut
+ * stopped, are left to obj_check once the journal ends. */
+static int rename_tree(sieffs_volume_t *vol, const sieffs_hdr_t *file, int published) {
 	sieffs_hdr_t hdr;
 	int unsure = 0;
 	int ok = !mark_reached(vol, &unsure, &hdr) && !unsure && st_marked(vol, file->parent);
 	ok = ok && st_marked(vol, file->id);
 	if (ok && !is_dir(file))
 		ok = rename_chain(vol, file);
-	for (uint32_t i = 0; ok && i < vol->nslots; i++) {
+	for (uint32_t i = 0; ok && !published && i < vol->nslots; i++) {
 		uint32_t id = index_id(vol->keys[i]);
 		if (id != ID_NONE && id >= FIRST_ID && !(vol->vals[i] & REACHED))
 			ok = 0;
@@ -2166,7 +2168,7 @@ int obj_replay_rename(sieffs_volume_t *vol, uint32_t id, int write) {
 	 * entry. This also checks a moved directory's entire subtree. */
 	if (!found)
 		vol->replay = (struct sieffs_name_hint){file.parent, hash, id, dest, slot};
-	if (!rename_tree(vol, &file)) {
+	if (!rename_tree(vol, &file, found)) {
 		vol->replay.child = 0;
 		return 0;
 	}

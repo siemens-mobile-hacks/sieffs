@@ -334,6 +334,38 @@ int main(void) {
 	assert(!sieffs_unmount(&vol) && !nor.failed);
 	sim_free(&nor);
 
+	/* The E71 case: the entry is published, and an unrelated mkdir stopped before its entry.
+	 * The replay writes nothing to the tree, so the orphan doesn't keep the volume read only:
+	 * the journal ends and obj_check mends the orphan. */
+	setup(SIEFFS_LAYOUT_ELKA);
+	existing = stage(2, 4, 1);
+	assert(!obj_hdr_read(&vol, existing, &file));
+	assert(!obj_hdr_read(&vol, file.parent, &parent));
+	assert(!dir_add(&vol, &parent, existing, &file.name));
+	{
+		path_t p;
+		sieffs_hdr_t h;
+		uint32_t dir, index;
+		assert(!sieffs_mkdir(&vol, "/orphan"));
+		assert(!resolve(&vol, "/orphan", &p));
+		assert(!lookup(&vol, &p, &h, &dir, &index, NULL));
+		assert(!remove_entry(&vol, dir, index));
+	}
+	assert(!sieffs_unmount(&vol));
+	mount_volume();
+	verify_replay(existing, 1, 2);
+	assert(vol.mended >= 1);
+	{
+		sieffs_stat_t st;
+		assert(sieffs_stat(&vol, "/orphan", &st) == SIEFFS_ERR_NOENT);
+	}
+	assert(!sieffs_mkdir(&vol, "/orphan"));
+	assert(!sieffs_unmount(&vol));
+	mount_volume();
+	assert(!vol.readonly && !vol.mended);
+	assert(!sieffs_unmount(&vol) && !nor.failed);
+	sim_free(&nor);
+
 	enum { PLAIN, CONFLICT, RECORD2, OPEN_WRITER, MISSING_DATA, BAD_JOURNAL, GAP, DOT, DOTDOT, SLASH, SURROGATE };
 	static const struct {
 		unsigned op, reason;
