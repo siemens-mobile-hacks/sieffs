@@ -72,6 +72,10 @@ static void cuts(const char *dest, unsigned off) {
 		assert((cut == count) == !r);
 		sim_cut(&sim, -1);
 		ops = sim.ops;
+		if (r) {
+			assert(v.readonly && sieffs_format(&v) == SIEFFS_ERR_ROFS);
+			assert(ops == sim.ops);
+		}
 		r = sieffs_mount(&v, &sim.flash, &cfg);
 		assert(ops == sim.ops && !sim.failed);
 		if (r)

@@ -461,7 +461,9 @@ int sieffs_format(sieffs_volume_t *vol) {
 	int r;
 	if (!vol || !vol->flash)
 		return SIEFFS_ERR_INVAL;
-	if (vol->cfg.readonly)
+	/* A failed SGOLD move can leave a committed operation on disk.
+	 * Only a clean mount or an explicitly opted-in blank drive may format. */
+	if (vol->cfg.readonly || (vol->layout == SIEFFS_LAYOUT_SGOLD && vol->readonly && vol->nformatted))
 		return SIEFFS_ERR_ROFS;
 	if (vol->layout == SIEFFS_LAYOUT_SGOLD && vol->chunk_size != 1024 && vol->chunk_size != 2048)
 		return SIEFFS_ERR_INVAL;
