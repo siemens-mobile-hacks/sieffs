@@ -222,7 +222,8 @@ static int check_objects(sieffs_volume_t *vol) {
 		vol->repairs = repairs;
 		vol->verify_reads = 0;
 	}
-	vol->mended = n > 0 ? (uint32_t)n : 0;
+	if (n > 0)
+		vol->mended += (uint32_t)n;
 	return SIEFFS_OK;
 }
 
@@ -387,6 +388,9 @@ int sieffs_mount(sieffs_volume_t *vol, const sieffs_flash_t *flash, const sieffs
 		r = st_scan(vol, 0);
 		int valid = !r && vol->resume == 0xFFFF && vol->nrecords == records &&
 		            vol->nformatted == formatted && replay_rename(vol, rename, offset, 0);
+		/* Like obj_check, count work found even if a flash write fails. */
+		if (valid)
+			vol->mended++;
 		if (valid && !cfg->readonly) {
 			vol->replay.child = 0;
 			if (vol->repairs)

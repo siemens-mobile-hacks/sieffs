@@ -166,11 +166,13 @@ static long replay(unsigned slot, int after, long cut) {
 		assert(sieffs_rename(&vol, incoming, names[after]) == SIEFFS_ERR_ROFS);
 	} else {
 		verify_replay(id, after, slot);
+		if (cut < 0)
+			assert(vol.mended == 1);
 		assert(!sieffs_unmount(&vol));
 		long done = nor.ops;
 		mount_volume();
 		verify_replay(id, after, slot);
-		assert(nor.ops == done);
+		assert(nor.ops == done && !vol.mended);
 	}
 	assert(!sieffs_unmount(&vol) && !nor.failed);
 	long writes = nor.ops - before;
