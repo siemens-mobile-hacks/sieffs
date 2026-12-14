@@ -542,7 +542,9 @@ int sg_find(const sieffs_volume_t *v, uint32_t parent, uint32_t next, const sief
 		for (uint32_t k = 0; k < DIR_ENTRIES; k++) {
 			uint32_t cid = word(b + 4 * k);
 			if (!cid || cid == SG_END) {
-				if (spot && spot->free_data == ID_NONE) {
+				/* A projection must not cover up a partially cleared slot
+				 * before tree() has a chance to validate it. */
+				if (spot && spot->free_data == ID_NONE && word(b + 4 * k + 2) == cid) {
 					spot->free_data = id + 1;
 					spot->free_slot = k;
 				}

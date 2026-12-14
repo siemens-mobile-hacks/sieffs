@@ -129,6 +129,43 @@ static void check_name(const char *text, const char *expected, uint16_t hash) {
 	assert(sg_stored_hash(encoded) == hash);
 }
 
+/* Only a complete empty slot can host the read-only view of a pending
+ * rename. A bad hash on an otherwise free slot must remain visible to
+ * the tree check even if it is the first slot in the directory. */
+static void pending_slot(unsigned bs) {
+	sieffs_hdr_t h;
+	rec_loc_t loc;
+	uint32_t data, slot;
+	sieffs_name_t name;
+	assert(!nm_from_utf8("keep", &name));
+	assert(sg_find(&v, 6, ID_NONE, &name, &data, &slot, &h, NULL) == 1);
+	assert(!st_locate(&v, data, &loc));
+	uint8_t *entry = sim.data + loc.block * bs + loc.data + slot * 4;
+	assert(!st_locate(&v, 1, &loc));
+	uint8_t *op = sim.data + loc.block * bs + loc.data;
+	uint8_t saved[4];
+	memcpy(saved, entry, 4);
+	memcpy(op, (uint8_t[]){0x55, 0x0b, (uint8_t)h.id, (uint8_t)(h.id >> 8)}, 4);
+	long ops = sim.ops;
+	for (unsigned i = 0; i < 2; ++i) {
+		cfg.readonly = i;
+		for (unsigned k = 0; k < 2; ++k) {
+			memset(entry, k ? 0xff : 0, 4);
+			assert(!sieffs_mount(&v, &sim.flash, &cfg) && v.readonly && v.replay.child == h.id);
+			check("keep", "contents", 8);
+			entry[2] ^= 1;
+			assert(!sieffs_mount(&v, &sim.flash, &cfg) && v.readonly && !v.replay.child);
+			sieffs_stat_t st;
+			assert(sieffs_stat(&v, "keep", &st) == SIEFFS_ERR_NOENT);
+			assert(sieffs_format(&v) == SIEFFS_ERR_ROFS && sim.ops == ops);
+		}
+	}
+	cfg.readonly = 0;
+	memcpy(entry, saved, 4);
+	memset(op, 0xff, 4);
+	reopen();
+}
+
 static void run(unsigned chunk, unsigned bs, unsigned nb) {
 	sim_init(&sim, bs, nb, 0);
 	cfg.chunk_size = chunk;
@@ -154,6 +191,7 @@ static void run(unsigned chunk, unsigned bs, unsigned nb) {
 	reopen();
 	cuts("x/moved", 0);
 	if (nb == NB) {
+		pending_slot(bs);
 		cuts("renamed", 0);
 		for (unsigned i = 0; i < 19; i++)
 			assert(!sieffs_rename(&v, i & 1 ? "X" : "x", i & 1 ? "x" : "X"));
