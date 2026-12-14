@@ -5,7 +5,7 @@
  *   sieffsimg IMAGE OFFSET BLOCK_SIZE NBLOCKS ELKA|SGOLD2|SGOLD NAME CHUNK ls [PATH]
  *   sieffsimg ... get PATH OUT          writes a file of the volume to OUT
  *   sieffsimg ... put PATH IN           writes IN to the volume as PATH
- *   sieffsimg ... mkdir PATH | rm PATH | mv FROM TO | stat PATH
+ *   sieffsimg ... mkdir PATH | rm PATH | mv FROM TO | stat PATH | file-id PATH
  *   sieffsimg ... tree DIR           makes DIR's tree in the volume, file for file
  *   sieffsimg ... format [tree DIR] | gc | info | obex-info
  *
@@ -301,6 +301,9 @@ int main(int argc, char **argv) {
 		fprintf(stderr, "usage: sieffsimg IMAGE OFFSET BLOCK_SIZE NBLOCKS ELKA|SGOLD2|SGOLD NAME CHUNK COMMAND [ARGS]\n");
 		return 2;
 	}
+	/* A file identity probe must not replay the very operation being checked. */
+	if (!strcmp(argv[8], "file-id"))
+		ro = 1;
 	const char *output = getenv("SIEFFSIMG_SGOLD_OUT");
 	int incompatible = ro;
 #ifndef SIEFFS_TEST_SGOLD_CUTS
@@ -396,6 +399,15 @@ int main(int argc, char **argv) {
 			sieffs_statvfs(&vol, &total, &freeb);
 		printf("formatted %d readonly %d records %u chunk %u total %u free %u repairs %u mended %u\n",
 		       sieffs_formatted(&vol), vol.readonly, vol.nrecords, vol.chunk_size, total, freeb, vol.repairs, vol.mended);
+		return 0;
+	}
+	if (!strcmp(argv[8], "file-id") && argc == 10) {
+		if ((r = sieffs_open(&vol, argv[9], SIEFFS_O_RDONLY, NULL, &f)))
+			return fail("open", r);
+		uint32_t id = f.id;
+		if ((r = sieffs_close(&f)))
+			return fail("close", r);
+		printf("%u\n", id);
 		return 0;
 	}
 	if (!strcmp(argv[8], "stat") && argc == 10) {

@@ -45,7 +45,7 @@ def exercise(src, data, digest, platform, volume, tmp):
         for a in offsets:
             f.write(memoryview(data)[a:a + block])
 
-    def run(*cmd, original=False, edit=False, refused=False):
+    def run(*cmd, original=False, edit=False, refused=False, absent=False):
         require(not (original and edit), "original is read only")
         env = ENV.copy()
         if original:
@@ -56,6 +56,10 @@ def exercise(src, data, digest, platform, volume, tmp):
             env["SIEFFSIMG_SGOLD_OUT"] = str(other)
         r = subprocess.run([TOOL, src if original else logical, "0", str(block), str(count),
                             layout, name, str(chunk), *cmd], capture_output=True, env=env)
+        if absent:
+            require(cmd[0] == "file-id" and r.returncode == 1 and b"open -> -3" in r.stderr,
+                    f"{cmd[1]} still present or unreadable: {r.stderr[:160]!r}")
+            return
         if refused:
             require(r.returncode == 1 and b"mount -> -2" in r.stderr, "expected damaged mount refusal")
             return
@@ -90,7 +94,7 @@ def exercise(src, data, digest, platform, volume, tmp):
         result = tmp / "result"
         file = folder + "/" + filename
         target = folder + "/renamed"
-        for n in (length, 7 + i):
+        for n in (length, 7 + i, length):
             payload = bytes((k + n) % 251 for k in range(n))
             source.write_bytes(payload)
             run("put", file, source, edit=True)
@@ -98,11 +102,30 @@ def exercise(src, data, digest, platform, volume, tmp):
             run("get", file, result)
             require(result.read_bytes() == payload, "file readback mismatch")
             result.unlink()
-        run("mv", file, target, edit=True)
-        run("get", target, result)
-        require(result.read_bytes() == payload, "rename changed bytes")
-        result.unlink()
-        run("rm", target, edit=True)
+        # Every command mounts again. A replacement copy can have the right
+        # contents but lose the original header ID or leave a second entry.
+        identity = run("file-id", file)
+        require(identity.strip().isdigit(), "missing header id")
+        for dest in (target, "/SieFFSMoved", file):
+            run("mv", file, dest, edit=True)
+            run("file-id", file, absent=True)
+            require(run("file-id", dest) == identity, "move changed header id")
+            run("get", dest, result)
+            require(result.read_bytes() == payload, "move changed bytes")
+            result.unlink()
+            file = dest
+        if i == 2:
+            moved = "/SieFFSTransit"
+            for parent, dest in ((folder, moved), (moved, folder)):
+                run("mv", parent, dest, edit=True)
+                run("file-id", file, absent=True)
+                file = dest + "/" + filename
+                require(run("file-id", file) == identity, "directory move changed child id")
+                run("get", file, result)
+                require(result.read_bytes() == payload, "directory move changed child bytes")
+                result.unlink()
+        run("rm", file, edit=True)
+        run("file-id", file, absent=True)
     run("rm", folder, edit=True)
     require(sorted(run("hash").splitlines()) == tree, "existing files changed")
     require(run("ls") == run("ls", original=True), "root directory changed")
