@@ -829,7 +829,30 @@ int st_format_block(sieffs_volume_t *vol, uint32_t bi, int count_up) {
 	return format_block_as(vol, bi, count);
 }
 
-/* Erases a block and formats its header with the erase counter given. */
+/* Whether a block reads all ones; its header first, which a formatted block has programmed. */
+static int block_blank(const sieffs_volume_t *vol, uint32_t bi) {
+	uint32_t bs = vol->flash->block_size, base = block_off(vol, bi), hdr = header_off(vol);
+	uint32_t w[16];
+	for (uint32_t pass = 0; pass < 2; pass++)
+		for (uint32_t off = pass ? 0 : hdr; off < (pass ? bs : hdr + 16); off += sizeof(w)) {
+			uint32_t n = bs - off < sizeof(w) ? bs - off : (uint32_t)sizeof(w);
+			if (st_read(vol, base + off, w, n))
+				return 0;
+			for (uint32_t i = 0; i < n / 4; i++)
+				if (w[i] != 0xFFFFFFFFu)
+					return 0;
+		}
+	return 1;
+}
+
+/*
+ * Erases a block and formats its header with the erase counter given. A block that reads all ones
+ * is not erased first: the stock firmware erases it (FFS_FormatBlockHeader), which on a region
+ * erased just before (FW89's Erase drives) costs a second erase of every block. An erase cut late
+ * can leave weakly erased cells that read as ones, but the chips' erase programs every cell to 0
+ * before erasing, so a cut erase almost always reads non-blank; a header program the flash
+ * refuses is tried again below with a real erase.
+ */
 static int format_block_as(sieffs_volume_t *vol, uint32_t bi, uint32_t count) {
 	vol->place_block = 0;
 	sieffs_block_t *b = &vol->blocks[bi];
@@ -842,7 +865,7 @@ static int format_block_as(sieffs_volume_t *vol, uint32_t bi, uint32_t count) {
 	 * header would name no volume, and the next mount would leave the block alone. */
 	r = SIEFFS_ERR_IO;
 	for (int tries = 0; r && tries < 2; tries++) {
-		r = block_erase(vol, bi);
+		r = tries == 0 && block_blank(vol, bi) ? SIEFFS_OK : block_erase(vol, bi);
 		if (!r)
 			r = header_write(vol, bi, count);
 	}
