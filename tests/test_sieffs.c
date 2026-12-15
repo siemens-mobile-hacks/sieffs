@@ -258,6 +258,17 @@ static int wr(sieffs_file_t *f, const void *buf, uint32_t len) {
 	return r == (int)len ? SIEFFS_OK : r;
 }
 
+/* The flash's program, and a program that refuses the first call made through it. */
+static int (*first_program)(sieffs_flash_t *f, uint32_t off, const void *buf, uint32_t len);
+static int refuse_first(sieffs_flash_t *f, uint32_t off, const void *buf, uint32_t len) {
+	static void *refused;
+	if (refused != f->ctx) {
+		refused = f->ctx;
+		return SIEFFS_ERR_IO;
+	}
+	return first_program(f, off, buf, len);
+}
+
 /* ---------------------------------------------------------------- the tests, on one layout */
 
 static int t_empty(void) {
@@ -278,8 +289,8 @@ static int t_empty(void) {
 	EQ(sim.ops, 0);
 	OK(sieffs_format(&vol));
 	EQ(sieffs_formatted(&vol), 1);
-	/* An erased block is formatted without an erase. */
-	EQ(sim.erases, 0);
+	/* Every block is erased before its format, as the firmware does. */
+	EQ(sim.erases, (long)sim.nblocks);
 	EQ(sieffs_stat(&vol, "/", &st), SIEFFS_OK);
 	EQ(st.attributes & 0x10, 0x10);
 	OK(sieffs_opendir(&vol, "/", &d));
@@ -303,7 +314,14 @@ static int t_empty(void) {
 	OK(sieffs_mount(&vol, &sim.flash, &cfg));
 	FIRMWARE_TAKES(&sim, &cfg, 1);
 	sim_free(&sim);
-	/* A block with any byte not erased is erased before its format, wherever the byte is. */
+	/* With cfg.trust_blank an erased block is formatted without an erase; a block with any byte
+	 * not erased is erased, wherever the byte is. */
+	cfg.trust_blank = 1;
+	sim_init(&sim, phone ? phone->block_size : BS, phone ? phone->count : NB, RULES);
+	OK(sieffs_mount(&vol, &sim.flash, &cfg));
+	OK(sieffs_format(&vol));
+	EQ(sim.erases, 0);
+	sim_free(&sim);
 	sim_init(&sim, phone ? phone->block_size : BS, phone ? phone->count : NB, RULES);
 	sim.data[sim.block_size + sim.block_size / 2] = 0xFE;
 	sim.data[3 * sim.block_size - 1] = 0x00;
@@ -311,6 +329,21 @@ static int t_empty(void) {
 	OK(sieffs_format(&vol));
 	EQ(sim.erases, 2);
 	EQ(sim.data[sim.block_size + sim.block_size / 2], 0xFF);
+	cfg.trust_blank = 0;
+	OK(sieffs_mount(&vol, &sim.flash, &cfg));
+	EQ(sieffs_formatted(&vol), 1);
+	FIRMWARE_TAKES(&sim, &cfg, 1);
+	sim_free(&sim);
+	/* A header program the flash refuses is tried again after an erase, trusted blank or not. */
+	cfg.trust_blank = 1;
+	sim_init(&sim, phone ? phone->block_size : BS, phone ? phone->count : NB, RULES);
+	first_program = sim.flash.program;
+	sim.flash.program = refuse_first;
+	OK(sieffs_mount(&vol, &sim.flash, &cfg));
+	OK(sieffs_format(&vol));
+	EQ(sim.erases, 1);
+	sim.flash.program = first_program;
+	cfg.trust_blank = 0;
 	OK(sieffs_mount(&vol, &sim.flash, &cfg));
 	EQ(sieffs_formatted(&vol), 1);
 	FIRMWARE_TAKES(&sim, &cfg, 1);

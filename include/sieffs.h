@@ -150,6 +150,13 @@ typedef struct sieffs_config {
 	/* Experimental SGOLD edits on private volumes and disposable copies.
 	 * Zero keeps the original read-only behaviour. readonly takes priority. */
 	uint8_t sgold_write;
+	/*
+	 * Format a block that reads all FF without erasing it, at the mount's repair and at
+	 * sieffs_format(). Zero erases every block formatted, as the firmware does: an erase cut by
+	 * power late can leave weak cells that read as ones. Set it only when the caller has itself
+	 * erased every block of the volume to completion since power on, and mounts to format them.
+	 */
+	uint8_t trust_blank;
 } sieffs_config_t;
 
 #define SIEFFS_WEAR_SPREAD 64

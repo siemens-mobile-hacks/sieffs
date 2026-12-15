@@ -10,13 +10,16 @@ the stock firmware and node-sie-ffs read a volume the driver wrote.
   firmware's. The order is the firmware's but for the root's two records: its record of entries
   goes before its header, so that a cut of power between them leaves no root without entries. A
   format closes every open handle, and is refused on a `cfg.readonly` mount.
-- **A block that reads all `FF` is formatted without an erase**, by the format and the mount's
-  repair alike; the firmware erases every block it formats (`FFS_FormatBlockHeader`, M1). So a
-  region erased just before (FW89's Erase drives: 157 blocks of 256 KiB on the EL71, about a
-  second each) is not erased twice. The header written is the same, erase counter included. An
-  erase cut by power could leave weak cells that read as ones, but the chips program every cell
-  to 0 before they erase, so a cut erase reads blank only when it had nearly finished; a header
-  program the flash refuses has its format tried again with an erase, as always.
+- **A block that reads all `FF` is formatted without an erase, when the caller asks**
+  (`cfg.trust_blank`), by the format and the mount's repair alike; the firmware erases every
+  block it formats (`FFS_FormatBlockHeader`, M1), and so does the driver by default. The caller
+  sets it only when it has erased every block of the volume to completion itself since power on,
+  just before the mount that formats: FW89's Erase drives (157 blocks of 256 KiB on the EL71,
+  about a second each), so the region is not erased twice. Its own erase finished, so no block
+  can read blank over weak cells as one left by an erase cut late by power can; that is why the
+  default, a format after a boot that may follow such a cut, erases. The header written is the
+  same, erase counter included, and a header program the flash refuses has its format tried
+  again with an erase, as always.
 - **Stock partitions, where the phone keeps them.** The driver takes one run of blocks: a
   volume that lies in two runs (the S75's `FFS_0`) is a run that covers both. In FW89,
   `tools/fw89.py --data-fs sieffs --data-stock` mounts the phone's three partitions unformatted,

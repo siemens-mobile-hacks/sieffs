@@ -170,7 +170,7 @@ static void run(unsigned chunk, unsigned bs, unsigned nb) {
 	sim_init(&sim, bs, nb, 0);
 	cfg.chunk_size = chunk;
 	assert(!sieffs_mount(&v, &sim.flash, &cfg) && !sieffs_formatted(&v));
-	assert(!sieffs_format(&v) && sim.erases == 0);
+	assert(!sieffs_format(&v));
 	reopen();
 	assert(!sieffs_mkdir(&v, "x"));
 	put("keep", "contents", 8);
@@ -290,7 +290,7 @@ static void run(unsigned chunk, unsigned bs, unsigned nb) {
 		buf[0] = (uint8_t)i;
 		put("y/test", buf, n);
 	}
-	assert(sim.erases > 0 && !sim.failed);
+	assert(sim.erases > nb && !sim.failed);
 	reopen();
 	check("y/test", buf, n);
 	check("keep", "contents", 8);

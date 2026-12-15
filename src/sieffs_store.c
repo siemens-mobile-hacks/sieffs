@@ -846,12 +846,11 @@ static int block_blank(const sieffs_volume_t *vol, uint32_t bi) {
 }
 
 /*
- * Erases a block and formats its header with the erase counter given. A block that reads all ones
- * is not erased first: the stock firmware erases it (FFS_FormatBlockHeader), which on a region
- * erased just before (FW89's Erase drives) costs a second erase of every block. An erase cut late
- * can leave weakly erased cells that read as ones, but the chips' erase programs every cell to 0
- * before erasing, so a cut erase almost always reads non-blank; a header program the flash
- * refuses is tried again below with a real erase.
+ * Erases a block and formats its header with the erase counter given. With cfg.trust_blank a block
+ * that reads all ones is not erased first: the caller erased it to completion itself, and the
+ * firmware's erase (FFS_FormatBlockHeader) would be a second one. Without it the block is erased
+ * as the firmware does, since an erase cut late can read as ones over weak cells. A header
+ * program the flash refuses is tried again below with a real erase.
  */
 static int format_block_as(sieffs_volume_t *vol, uint32_t bi, uint32_t count) {
 	vol->place_block = 0;
@@ -865,7 +864,7 @@ static int format_block_as(sieffs_volume_t *vol, uint32_t bi, uint32_t count) {
 	 * header would name no volume, and the next mount would leave the block alone. */
 	r = SIEFFS_ERR_IO;
 	for (int tries = 0; r && tries < 2; tries++) {
-		r = tries == 0 && block_blank(vol, bi) ? SIEFFS_OK : block_erase(vol, bi);
+		r = tries == 0 && vol->cfg.trust_blank && block_blank(vol, bi) ? SIEFFS_OK : block_erase(vol, bi);
 		if (!r)
 			r = header_write(vol, bi, count);
 	}
