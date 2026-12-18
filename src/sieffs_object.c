@@ -1998,11 +1998,12 @@ static void schedule_header(sieffs_volume_t *vol, uint32_t id, uint32_t *first) 
 /*
  * Marks what the root leads to, and counts the entries check_entries() mends in the directories
  * reached. A reached directory is read once, a file's header once: from its directory's entry.
- * Anything on the way that does not read makes the check unsure.
+ * Anything on the way that does not read makes the check unsure. Of the count, *chains is the
+ * files whose write or truncation stopped (mark_chain()).
  */
-static int mark_reached(sieffs_volume_t *vol, int *unsure, sieffs_hdr_t *hdr) {
+static int mark_reached(sieffs_volume_t *vol, int *unsure, sieffs_hdr_t *hdr, int *chains) {
 	sieffs_hdr_t child;
-	int n = 0;
+	int n = 0, c = 0;
 	uint32_t first = PENDING_BYTES;
 	memset(vol->scratch, 0, PENDING_BYTES);
 	schedule_header(vol, ROOT_ID, &first);
@@ -2022,7 +2023,7 @@ static int mark_reached(sieffs_volume_t *vol, int *unsure, sieffs_hdr_t *hdr) {
 				*unsure = 1;
 			continue;
 		}
-		n += mark_chain(vol, hdr, unsure);
+		c += mark_chain(vol, hdr, unsure);
 		if (!is_dir(hdr))
 			continue;
 		if (dir_start(vol, hdr, &it)) {
@@ -2060,12 +2061,14 @@ static int mark_reached(sieffs_volume_t *vol, int *unsure, sieffs_hdr_t *hdr) {
 			if (is_dir(&child))
 				schedule_header(vol, cid, &first);
 			else if (st_mark(vol, cid))
-				n += mark_chain(vol, &child, unsure);
+				c += mark_chain(vol, &child, unsure);
 		}
 		if (it.err)
 			*unsure = 1;
 	}
-	return n;
+	if (chains)
+		*chains = c;
+	return n + c;
 }
 
 /* J1 op 4. The header survives the gap between clearing the source and
@@ -2097,21 +2100,17 @@ int obj_writer_intact(sieffs_volume_t *vol, uint32_t id) {
 	       !is_dir(&file) && rename_chain(vol, &file);
 }
 
-/* No unrelated tree repairs while the stock journal owns the rename. A rename whose entry is
- * already published writes nothing to the tree: objects nothing reaches, such as a create a cut
- * stopped, are left to obj_check once the journal ends. */
-static int rename_tree(sieffs_volume_t *vol, const sieffs_hdr_t *file, int published) {
+/* No unrelated tree repairs while the stock journal owns the rename. What another writer's cut
+ * left takes no part in the link: objects nothing reaches, such as a create a cut stopped or the
+ * pieces of a new file not linked yet, and chains past their file's size, an append that stopped.
+ * obj_check mends them once the journal ends. The renamed file's own chain must be whole. */
+static int rename_tree(sieffs_volume_t *vol, const sieffs_hdr_t *file) {
 	sieffs_hdr_t hdr;
-	int unsure = 0;
-	int ok = !mark_reached(vol, &unsure, &hdr) && !unsure && st_marked(vol, file->parent);
+	int unsure = 0, chains = 0;
+	int ok = mark_reached(vol, &unsure, &hdr, &chains) == chains && !unsure && st_marked(vol, file->parent);
 	ok = ok && st_marked(vol, file->id);
 	if (ok && !is_dir(file))
 		ok = rename_chain(vol, file);
-	for (uint32_t i = 0; ok && !published && i < vol->nslots; i++) {
-		uint32_t id = index_id(vol->keys[i]);
-		if (id != ID_NONE && id >= FIRST_ID && !(vol->vals[i] & REACHED))
-			ok = 0;
-	}
 	st_unmark_all(vol);
 	return ok && !vol->read_errors && !vol->readonly;
 }
@@ -2168,7 +2167,7 @@ int obj_replay_rename(sieffs_volume_t *vol, uint32_t id, int write) {
 	 * entry. This also checks a moved directory's entire subtree. */
 	if (!found)
 		vol->replay = (struct sieffs_name_hint){file.parent, hash, id, dest, slot};
-	if (!rename_tree(vol, &file, found)) {
+	if (!rename_tree(vol, &file)) {
 		vol->replay.child = 0;
 		return 0;
 	}
@@ -2213,7 +2212,7 @@ int obj_check(sieffs_volume_t *vol, int fix) {
 			return r;
 		n += r;
 	}
-	n += mark_reached(vol, &unsure, &hdr);
+	n += mark_reached(vol, &unsure, &hdr, NULL);
 	/* What did not read cannot be told dead: nothing is mended or deleted. */
 	if (vol->read_errors != errors) {
 		st_unmark_all(vol);
@@ -2245,7 +2244,7 @@ int obj_check(sieffs_volume_t *vol, int fix) {
 		}
 		st_unmark_all(vol);
 		unsure = 0;
-		(void)mark_reached(vol, &unsure, &hdr);
+		(void)mark_reached(vol, &unsure, &hdr, NULL);
 		if (vol->read_errors != errors)
 			unsure = 1;
 	}

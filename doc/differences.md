@@ -170,11 +170,11 @@ the stock firmware and node-sie-ffs read a volume the driver wrote.
   including the proposed entry. A read-only mount can show that entry
   without writing. A writable mount restores a missing link by replacing
   one directory record, verifies the result and then completes op 4.
-  A retry with the entry present skips insertion. It writes nothing to the
-  tree, so objects nothing reaches, such as a create that a cut stopped
-  before its entry, don't block it: the journal ends and `obj_check` mends
-  them. A link that still has to be written requires every object to be
-  reached. At slot 19 the driver
+  A retry with the entry present skips insertion. Objects nothing reaches,
+  such as a create that a cut stopped before its entry or the pieces of a
+  new file another writer had not linked yet, take no part in the link
+  and don't block it: the journal ends and `obj_check` mends them. At slot
+  19 the driver
   replaces the journal with an erased record. Other pending operations,
   conflicting names, missing space for a link, record 2 and inconsistent
   data leave the volume read-only. A writer in record 4 blocks replay if

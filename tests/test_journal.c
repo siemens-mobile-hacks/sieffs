@@ -366,6 +366,62 @@ int main(void) {
 	assert(!sieffs_unmount(&vol) && !nor.failed);
 	sim_free(&nor);
 
+	/* FW89's nor-data test: the entry is not published yet, and another thread was writing the
+	 * system log. A new log's first pieces are on the flash ahead of its header, which nothing
+	 * reaches; an append to an old log has linked parts past the size its header still gives.
+	 * Neither touches the link: the replay links the entry, and obj_check deletes the new log's
+	 * records or ends the old log's chain at its size. Also with a mkdir stopped before its entry. */
+	for (int append = 0; append <= 1; append++) {
+		for (int dir_too = 0; dir_too <= 1; dir_too++) {
+			for (int after = 0; after <= 1; after++) {
+				static char log[5000];
+				sieffs_file_t f;
+				sieffs_stat_t st;
+				sieffs_hdr_t h;
+				setup(SIEFFS_LAYOUT_ELKA);
+				memset(log, 'L', sizeof(log));
+				if (append) {
+					assert(!sieffs_open(&vol, "/log.txt", SIEFFS_O_WRONLY | SIEFFS_O_CREAT, piece, &f));
+					assert(sieffs_write(&f, log, 3000) == 3000);
+					assert(!sieffs_close(&f));
+				}
+				assert(!sieffs_open(&vol, "/log.txt", SIEFFS_O_WRONLY | SIEFFS_O_CREAT, piece, &f));
+				if (append)
+					assert(sieffs_seek(&f, 0, SIEFFS_SEEK_END) == 3000);
+				assert(sieffs_write(&f, log, sizeof(log)) == (int)sizeof(log));
+				if (append) {
+					assert(!obj_hdr_read(&vol, f.id, &h) && h.size == 3000);
+				} else {
+					rec_loc_t loc;
+					assert(st_index_get(&vol, f.id + 1, &loc) && obj_hdr_read(&vol, f.id, &h));
+				}
+				if (dir_too) {
+					path_t p;
+					uint32_t dir, index;
+					assert(!sieffs_mkdir(&vol, "/orphan"));
+					assert(!resolve(&vol, "/orphan", &p));
+					assert(!lookup(&vol, &p, &h, &dir, &index, NULL));
+					assert(!remove_entry(&vol, dir, index));
+				}
+				existing = stage(2, 4, after);
+				/* The power goes: the log is never closed. */
+				mount_volume();
+				verify_replay(existing, after, 2);
+				assert(vol.mended >= 1);
+				if (append)
+					assert(!sieffs_stat(&vol, "/log.txt", &st) && st.size == 3000);
+				else
+					assert(sieffs_stat(&vol, "/log.txt", &st) == SIEFFS_ERR_NOENT);
+				assert(sieffs_stat(&vol, "/orphan", &st) == SIEFFS_ERR_NOENT);
+				assert(!sieffs_unmount(&vol));
+				mount_volume();
+				assert(!vol.readonly && !vol.mended);
+				assert(!sieffs_unmount(&vol) && !nor.failed);
+				sim_free(&nor);
+			}
+		}
+	}
+
 	enum { PLAIN, CONFLICT, RECORD2, OPEN_WRITER, MISSING_DATA, BAD_JOURNAL, GAP, DOT, DOTDOT, SLASH, SURROGATE };
 	static const struct {
 		unsigned op, reason;
