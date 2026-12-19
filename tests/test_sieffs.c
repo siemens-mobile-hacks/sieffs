@@ -269,6 +269,21 @@ static int refuse_first(sieffs_flash_t *f, uint32_t off, const void *buf, uint32
 	return first_program(f, off, buf, len);
 }
 
+/* A chip's blank check that finds block weak_block not completely erased (an erase cut late: the
+ * block reads all FF), and every other block that reads all FF blank. */
+static uint32_t weak_block = UINT32_MAX;
+static long blank_checks;
+static int chip_blank(sieffs_flash_t *f, uint32_t i) {
+	nor_sim_t *s = f->ctx;
+	blank_checks++;
+	if (i == weak_block)
+		return 0;
+	for (uint32_t k = 0; k < s->block_size; k++)
+		if (s->data[i * s->block_size + k] != 0xFF)
+			return 0;
+	return 1;
+}
+
 /* ---------------------------------------------------------------- the tests, on one layout */
 
 static int t_empty(void) {
@@ -347,6 +362,34 @@ static int t_empty(void) {
 	OK(sieffs_mount(&vol, &sim.flash, &cfg));
 	EQ(sieffs_formatted(&vol), 1);
 	FIRMWARE_TAKES(&sim, &cfg, 1);
+	sim_free(&sim);
+	/* A chip with a blank check: a block that reads all FF and passes it is formatted without
+	 * an erase; one that reads all FF but fails it (an erase cut late) is erased, and so is one
+	 * with any byte not erased, which is not checked. The same blocks as the default's. */
+	sim_init(&sim, phone ? phone->block_size : BS, phone ? phone->count : NB, RULES);
+	sim.flash.blank = chip_blank;
+	weak_block = 1;
+	blank_checks = 0;
+	sim.data[3 * sim.block_size - 1] = 0x00;
+	OK(sieffs_mount(&vol, &sim.flash, &cfg));
+	OK(sieffs_format(&vol));
+	EQ(sim.erases, 2);
+	EQ(blank_checks, (long)sim.nblocks - 1);
+	OK(sieffs_mount(&vol, &sim.flash, &cfg));
+	EQ(sieffs_formatted(&vol), 1);
+	EQ(vol.repairs, 0);
+	FIRMWARE_TAKES(&sim, &cfg, 1);
+	{
+		/* Byte for byte what the format that erases every block writes. */
+		nor_sim_t ref;
+		sim_init(&ref, sim.block_size, sim.nblocks, RULES);
+		OK(sieffs_mount(&vol, &ref.flash, &cfg));
+		OK(sieffs_format(&vol));
+		EQ(ref.erases, (long)ref.nblocks);
+		EQ(memcmp(ref.data, sim.data, sim.size), 0);
+		sim_free(&ref);
+	}
+	weak_block = UINT32_MAX;
 	sim_free(&sim);
 	return 0;
 }

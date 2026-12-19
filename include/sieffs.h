@@ -88,6 +88,13 @@ typedef struct sieffs_flash {
 	uint32_t base;
 	uint32_t block_size;
 	uint32_t nblocks;
+	/*
+	 * Optional, NULL when the chip has none: the chip's own check that block i is completely
+	 * erased (the blank check, 0xBC and 0xD0, of Intel and ST chips of the performance command
+	 * set). Returns 1 when the chip finds the block blank, else 0. A block that reads all FF and
+	 * passes it is formatted without an erase.
+	 */
+	int (*blank)(struct sieffs_flash *f, uint32_t i);
 } sieffs_flash_t;
 
 typedef struct sieffs_block {
@@ -152,9 +159,10 @@ typedef struct sieffs_config {
 	uint8_t sgold_write;
 	/*
 	 * Format a block that reads all FF without erasing it, at the mount's repair and at
-	 * sieffs_format(). Zero erases every block formatted, as the firmware does: an erase cut by
-	 * power late can leave weak cells that read as ones. Set it only when the caller has itself
-	 * erased every block of the volume to completion since power on, and mounts to format them.
+	 * sieffs_format(). Zero erases every block formatted, as the firmware does, unless the
+	 * flash's blank check passes it: an erase cut by power late can leave weak cells that read
+	 * as ones. Set it only when the caller has itself erased every block of the volume to
+	 * completion since power on, and mounts to format them.
 	 */
 	uint8_t trust_blank;
 } sieffs_config_t;

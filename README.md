@@ -75,7 +75,10 @@ Stack numbers are per function and exclude callees and interrupt handlers. See t
 ```c
 #include "sieffs.h"
 
-sieffs_flash_t flash = { my_ctx, my_read, my_program, my_erase, base, block_size, nblocks };
+sieffs_flash_t flash = { my_ctx, my_read, my_program, my_erase, base, block_size, nblocks,
+                         my_blank };       /* optional, NULL: the chip's blank check, 1 when it
+                                              finds a block completely erased (no erase before
+                                              its format then) */
 sieffs_config_t cfg = { 0 };
 sieffs_volume_t vol = {0};
 

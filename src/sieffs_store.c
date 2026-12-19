@@ -846,11 +846,24 @@ static int block_blank(const sieffs_volume_t *vol, uint32_t bi) {
 }
 
 /*
- * Erases a block and formats its header with the erase counter given. With cfg.trust_blank a block
- * that reads all ones is not erased first: the caller erased it to completion itself, and the
- * firmware's erase (FFS_FormatBlockHeader) would be a second one. Without it the block is erased
- * as the firmware does, since an erase cut late can read as ones over weak cells. A header
- * program the flash refuses is tried again below with a real erase.
+ * A block that reads all ones and whose erase is known to have completed: the caller erased it
+ * itself (cfg.trust_blank), or the chip's blank check passes it. An erase cut late by power can
+ * read as ones over weak cells, which only the chip's check tells apart.
+ */
+static int erased_to_completion(sieffs_volume_t *vol, uint32_t bi) {
+	sieffs_flash_t *f = (sieffs_flash_t *)vol->flash;
+	if (!vol->cfg.trust_blank && !f->blank)
+		return 0;
+	if (!block_blank(vol, bi))
+		return 0;
+	return vol->cfg.trust_blank || f->blank(f, bi) == 1;
+}
+
+/*
+ * Erases a block and formats its header with the erase counter given. A block erased to
+ * completion already (erased_to_completion()) is not erased first: the firmware's erase
+ * (FFS_FormatBlockHeader) would be a second one. Any other block is erased as the firmware does.
+ * A header program the flash refuses is tried again below with a real erase.
  */
 static int format_block_as(sieffs_volume_t *vol, uint32_t bi, uint32_t count) {
 	vol->place_block = 0;
@@ -864,7 +877,7 @@ static int format_block_as(sieffs_volume_t *vol, uint32_t bi, uint32_t count) {
 	 * header would name no volume, and the next mount would leave the block alone. */
 	r = SIEFFS_ERR_IO;
 	for (int tries = 0; r && tries < 2; tries++) {
-		r = tries == 0 && vol->cfg.trust_blank && block_blank(vol, bi) ? SIEFFS_OK : block_erase(vol, bi);
+		r = tries == 0 && erased_to_completion(vol, bi) ? SIEFFS_OK : block_erase(vol, bi);
 		if (!r)
 			r = header_write(vol, bi, count);
 	}

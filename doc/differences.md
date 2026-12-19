@@ -20,6 +20,15 @@ the stock firmware and node-sie-ffs read a volume the driver wrote.
   default, a format after a boot that may follow such a cut, erases. The header written is the
   same, erase counter included, and a header program the flash refuses has its format tried
   again with an erase, as always.
+- **A block that reads all `FF` is also formatted without an erase when the chip says it is
+  completely erased** (`flash.blank`, the blank check of the Intel and ST chips of the performance
+  command set: 0xBC, 0xD0, SR5; the EL71's M58PR512LE). The datasheet describes the check as
+  telling "whether a main array block has been completely erased" and asks for an erase after
+  an erase that power stopped (M58PR256LE/512LE/001LE datasheet, Rev 2, September 2007, sections
+  4.17 and 4.6), which is the case the default erase covers: an erase cut late reads as `FF` but
+  fails the check, and is erased. A block with any byte not `FF` is erased without a check. A
+  chip without the check (`blank` NULL) has every block erased, unless `cfg.trust_blank`. The
+  header written is the same as after an erase.
 - **Stock partitions, where the phone keeps them.** The driver takes one run of blocks: a
   volume that lies in two runs (the S75's `FFS_0`) is a run that covers both. In FW89,
   `tools/fw89.py --data-fs sieffs --data-stock` mounts the phone's three partitions unformatted,
