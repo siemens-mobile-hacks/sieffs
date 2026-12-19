@@ -21,6 +21,7 @@
 #define PART_SIZE    12u
 #define ENTRY_SIZE   8u
 #define DIR_RECORD   256u
+#define SG_DIRECTORY 128u   /* SGOLD's record of a directory's entries */
 #define DIR_ENTRIES  32u
 #define ID_NONE      0xFFFFFFFFu
 #define ID_MAX       0xFFFEu

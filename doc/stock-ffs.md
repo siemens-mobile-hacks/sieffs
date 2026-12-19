@@ -277,7 +277,12 @@ or directory, a **part** (the 12-byte record that chains a file's or a directory
   is not freed, and a new entry then goes over slot 0, which may be taken: an in-place write that
   would set bits, which stops the phone. The driver clears in the same two programs: before,
   it wrote the 8 bytes in one program, the id first, and a cut could leave the second kind.
-  *(Decompilation: `a056b070`, `a056ba4c`, `a06284d4`.)*
+  *(Decompilation: `a056b070`, `a056ba4c`, `a06284d4`.)* Both clears are programs into the
+  directory record where it is: `FUN_a0565974` with 2 bytes at `slot × 8 + 4`, then
+  `FUN_a05659d8` at `slot × 8`, each a request to the flash task (`FUN_a04f2e18`) that it
+  waits for; no record is written, so clearing the entry needs no free room. *(Ghidra
+  /EL71: the calls at `a056b0e8` and `a056b100`; callers of `a056b070` at `a0568f34`,
+  `a05698f4`, `a0569cb4`, `a056c7cc`.)*
 
 ## The operation journal
 

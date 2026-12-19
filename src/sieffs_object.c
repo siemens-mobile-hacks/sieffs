@@ -724,10 +724,13 @@ int create(sieffs_volume_t *vol, const path_t *p, uint16_t attr, sieffs_hdr_t *h
 }
 
 /* Removes a file or an empty directory whose entry is at data_id and slot (lookup()): its entry
- * first, so that nothing leads to its records, then the records. */
+ * first, so that nothing leads to its records, then the records. The new record of entries takes
+ * the room every other write leaves for it (delete_need()). */
 int remove_object(sieffs_volume_t *vol, uint32_t data_id, uint32_t slot, const sieffs_hdr_t *hdr) {
+	vol->deleting = 1;
 	int r = vol->layout == SIEFFS_LAYOUT_SGOLD ? entry_write(vol, data_id, slot, 0, NULL)
 	                                             : dir_replace(vol, data_id, slot, hdr->id, 0, NULL);
+	vol->deleting = 0;
 	if (r)
 		return r;
 	return obj_records_delete(vol, hdr);

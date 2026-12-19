@@ -171,6 +171,23 @@ the stock firmware and node-sie-ffs read a volume the driver wrote.
   (`SIEFFS_ERR_NOSPC`) when it would leave less than the room of two headers and four parts
   below `vol->capacity_usable`. ELKA and SGOLD2 also reserve the cost of one directory
   record so cleanup of a failed upload can replace the whole record atomically.
+- **A full volume can always delete.** The firmware deletes by clearing the entry in place
+  (D3), which takes no room. The driver's deletion writes its directory's record anew (256
+  bytes, 128 on SGOLD) so that a cut never leaves a listed file it cannot read, and that
+  record needs a gap of its own: on ELKA 576 bytes of a block, on SGOLD2 288. Counting bytes
+  is not enough, as the bytes a full volume has left can lie in gaps too small for it. So
+  every other write goes only where, once written, one of these remains: another block with
+  records and a gap that takes the record, the written block's own gap, or an empty block
+  besides the one kept for reclaims (B2). When none does, a reclaim runs if it can make room
+  for both, else the write is refused (`SIEFFS_ERR_NOSPC`). Unlink and rmdir take that room;
+  the empty block kept for reclaims is never taken for it. The format on the flash is the
+  firmware's: only where records go changes. Writes are refused a little earlier, and only
+  on a volume whose free room is spread over small gaps: what stays unused is less than the
+  room of the refused record and of a directory record (2,688 bytes on ELKA for a piece of
+  2048, 2,368 on SGOLD2). Before, an upload refused on a full volume could be listed by its
+  close with no gap left for the record its deletion writes, and nothing to reclaim either:
+  the file stayed and could not be deleted (`tests`, "delete_room"). A volume an earlier
+  driver left so stays so until something else frees a gap.
 - **Time.** The driver stamps what it writes with the time the caller last gave
   (`sieffs_set_clock`); it has no clock. The FAT time word is the firmware's.
 - **Stock operation journal** (J1). The driver checks the first nonzero state in

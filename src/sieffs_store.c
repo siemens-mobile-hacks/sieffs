@@ -1166,6 +1166,31 @@ static uint32_t room_needed(const sieffs_volume_t *vol, uint32_t size) {
 }
 
 /*
+ * What a deletion needs of a block: it replaces its directory's whole record (D3), where the
+ * firmware clears the entry in place. Every other write leaves room for one, outside the empty
+ * block kept for reclaims (B2), so that a full volume can still delete.
+ */
+static uint32_t delete_need(const sieffs_volume_t *vol) {
+	return room_needed(vol, vol->layout == SIEFFS_LAYOUT_SGOLD ? SG_DIRECTORY : DIR_RECORD);
+}
+
+/* The room for a deletion, the blocks place() counted: those with records and a gap that takes
+ * one, and the empty ones. Kept by the record of the size in block b when another block of
+ * records takes the deletion, or b itself after the record, or an empty block other than b and
+ * the one kept for reclaims. lasting says whether it holds through more records in b. */
+typedef struct {
+	uint32_t need, gaps, empty;
+} delete_room_t;
+
+static int delete_room_kept(const sieffs_volume_t *vol, const delete_room_t *d, const sieffs_block_t *b,
+                            uint32_t size, int *lasting) {
+	uint32_t gap = b->fit_next - b->data_end;
+	uint32_t others = d->gaps - (b->nentries && gap >= d->need);
+	*lasting = others || d->empty - !b->nentries >= 2;
+	return vol->deleting || *lasting || gap >= room_needed(vol, size) + d->need;
+}
+
+/*
  * The block a record a reclaim moves goes to (B3): with GC_TO_SPARE the empty block kept for it,
  * as wear levelling wants; else the fullest block that fits it, the least erased of equals, as the
  * firmware's moves find theirs (B1), and the empty block only when no other fits.
@@ -1199,12 +1224,13 @@ static int place_moved(const sieffs_volume_t *vol, uint32_t need, uint32_t *bloc
  * Whether the reclaim st_gc() runs next can make room for a record of the size: else it is not
  * run, as it would cost an erase and give nothing. The block it reclaims is empty after; its live
  * records go to the gaps of the other blocks, and what does not fit them to the empty block, which
- * keeps the rest of its room. The record needs that rest, or the whole of an empty block when
- * nothing went to it. The gaps are counted as if the records filled them to their last byte.
+ * keeps the rest of its room. The record needs that rest, with the room for a deletion unless it
+ * is one (delete_need()), or the whole of an empty block when nothing went to it. The gaps are
+ * counted as if the records filled them to their last byte.
  */
 static int reclaim_helps(const sieffs_volume_t *vol, uint32_t size) {
 	uint32_t n = vol->flash->nblocks, src, spare = n, absorbed = 0, spill, live, room = empty_room(vol);
-	uint32_t need = room_needed(vol, size);
+	uint32_t need = room_needed(vol, size) + (vol->deleting ? 0 : delete_need(vol));
 	if (vol->resume != 0xFFFF)
 		return 1;
 	src = gc_pick(vol);
@@ -1263,7 +1289,8 @@ static int place(sieffs_volume_t *vol, uint32_t size, uint32_t *block) {
 	 * that block, which is the empty one from then on. */
 	for (int pass = 0; pass < 3; pass++) {
 		uint32_t best = n, best_free = 0, empty = 0, dead = 0, largest = 0, gap = 0;
-		int r;
+		delete_room_t d = {delete_need(vol), 0, 0};
+		int r, lasting;
 		/* Count the spares while choosing the fullest block. Only retry
 		 * with per-candidate checks if the first choice cannot be used. */
 		for (int checked = 0; checked < 2; checked++) {
@@ -1282,6 +1309,10 @@ static int place(sieffs_volume_t *vol, uint32_t size, uint32_t *block) {
 				if ((b->flags & SIEFFS_BF_GC) || b->fit_next < b->data_end)
 					continue;
 				uint32_t free = b->fit_next - b->data_end;
+				if (!checked) {
+					d.empty += !b->nentries;
+					d.gaps += b->nentries && free >= d.need;
+				}
 				if (free < need) {
 					if (free > gap)
 						gap = free;
@@ -1290,7 +1321,8 @@ static int place(sieffs_volume_t *vol, uint32_t size, uint32_t *block) {
 				if (best != n && (free > best_free ||
 				    (free == best_free && b->erase_count >= vol->blocks[best].erase_count)))
 					continue;
-				if (checked && ((dead && empty == 1 && !b->nentries) || !fw_room_kept(vol, bi, size)))
+				if (checked && ((dead && empty == 1 && !b->nentries) ||
+				                !delete_room_kept(vol, &d, b, size, &lasting) || !fw_room_kept(vol, bi, size)))
 					continue;
 				best = bi;
 				best_free = free;
@@ -1303,10 +1335,11 @@ static int place(sieffs_volume_t *vol, uint32_t size, uint32_t *block) {
 				 * remaining empty block can hold all live bytes of any
 				 * other block if both bounds below hold (W6). */
 				int taking_empty = !chosen->nentries;
-				if (dead && empty == 1 && taking_empty)
+				if ((dead && empty == 1 && taking_empty) || !delete_room_kept(vol, &d, chosen, size, &lasting))
 					continue;
 				uint32_t room = empty_room(vol);
-				if (empty > (uint32_t)taking_empty && largest <= room &&
+				/* The hint holds while only its block loses room. */
+				if (lasting && empty > (uint32_t)taking_empty && largest <= room &&
 				    chosen->valid_bytes + st_cost(vol, size) <= room) {
 					vol->place_block = best + 1;
 					vol->place_gap = gap;

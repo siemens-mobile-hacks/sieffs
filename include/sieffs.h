@@ -199,6 +199,7 @@ typedef struct sieffs_volume {
 	uint8_t layout;
 	uint8_t readonly;
 	uint8_t in_gc;
+	uint8_t deleting;     /* a deletion's directory record is being written: it may use the room kept for it */
 	uint8_t verify_reads; /* compare fresh reads during object recovery */
 	uint32_t place_block, place_gap; /* last best fit and largest gap it skipped, or zero for no hint */
 	uint16_t spare;     /* the block a reclaim moves to, 0xFFFF for none (B2) */

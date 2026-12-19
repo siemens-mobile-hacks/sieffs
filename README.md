@@ -122,6 +122,11 @@ writing needs its piece buffer, and is not moved until it is closed. A write pas
 fills what lies between with zeros. The driver is not reentrant: one caller at a time per volume is the
 caller's to see to.
 
+A full volume can always delete: every write leaves room for the directory record an `unlink`
+or `rmdir` writes, outside the empty block kept for reclaims, and is refused
+(`SIEFFS_ERR_NOSPC`) a little earlier than the bytes alone would say when it cannot
+(`doc/differences.md`, "A full volume can always delete").
+
 A flash port programs as its chip takes it. On the EL71 that is words at even addresses, and the
 regions of 1 KiB of the index area are in the chip's control mode, which the driver's layout
 keeps to (`tests/nor_sim.c` enforces both rules; `tools/trace-ops.py TRACE LO HI rules` replays

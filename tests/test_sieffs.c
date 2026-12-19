@@ -4569,6 +4569,91 @@ static int t_rewrite(void) {
 	return 0;
 }
 
+/* Writes a file in steps until done or refused, then closes it: an upload refused part way still
+ * lists what it wrote when its close can. Returns the write's result, else the close's. */
+static int upload(const char *path, uint32_t size, uint32_t step) {
+	static char data[16384];
+	sieffs_file_t f;
+	int r = sieffs_open(&vol, path, SIEFFS_O_WRONLY | SIEFFS_O_CREAT | SIEFFS_O_TRUNC, piece, &f);
+	if (r)
+		return r;
+	fill(data, path, sizeof(data));
+	for (uint32_t done = 0; !r && done < size; done += step) {
+		uint32_t n = size - done < step ? size - done : step;
+		int w = sieffs_write(&f, data, n);
+		r = w == (int)n ? SIEFFS_OK : w < 0 ? w : SIEFFS_ERR_IO;
+	}
+	int c = sieffs_close(&f);
+	return r ? r : c;
+}
+
+/*
+ * A full volume can always delete. A deletion replaces its directory's record, so it needs room
+ * for one record outside the empty block kept for reclaims, even when the bytes the volume has
+ * left are spread over gaps too small for it. Fills volumes of many shapes until every write is
+ * refused, refused uploads listed, then deletes every file.
+ */
+static int t_delete_room(void) {
+	sieffs_config_t cfg;
+	nor_sim_t sim;
+	static sieffs_block_t small[16];
+	static uint8_t listed[600];
+	char path[32];
+	group = "delete_room";
+	for (uint32_t round = 0; round < 24; round++) {
+		uint32_t seed = round * 2654435761u + 1, n = 0, refused = 0;
+		cfg_of(&cfg, (sieffs_layout_t)layout_under_test, CHUNK);
+		cfg.blocks = small;
+		sim_init(&sim, 0x10000, 16, RULES);
+		OK(sieffs_mount(&vol, &sim.flash, &cfg));
+		OK(sieffs_format(&vol));
+		memset(listed, 0, sizeof(listed));
+		/* Large files first, then smaller ones into what is left, with some deleted on the way
+		 * so that reclaims run; the steps end on uneven piece boundaries, as uploads do. */
+		for (uint32_t limit = 60000; n < sizeof(listed) && limit >= 16; n++) {
+			seed = seed * 1103515245u + 12345u;
+			uint32_t size = 1 + (seed >> 8) % limit, step = 1000 + (seed >> 4) % 15000;
+			snprintf(path, sizeof(path), "/f%03u", (unsigned)n);
+			int r = upload(path, size, step);
+			listed[n] = exists(path);
+			if (r == SIEFFS_ERR_NOSPC) {
+				if (++refused % 3 == 0)
+					limit /= 2;
+				if (round % 3 == 0 && refused == 2)
+					for (uint32_t k = round % 5; k < n; k += 5)
+						if (listed[k]) {
+							snprintf(path, sizeof(path), "/f%03u", (unsigned)k);
+							OK(sieffs_unlink(&vol, path));
+							listed[k] = 0;
+						}
+				continue;
+			}
+			OK(r);
+		}
+		for (uint32_t i = 0; i < 2 * n; i++) {
+			uint32_t k = i < n ? (i * 7 + round) % n : i - n;
+			if (!listed[k])
+				continue;
+			snprintf(path, sizeof(path), "/f%03u", (unsigned)k);
+			int r = sieffs_unlink(&vol, path);
+			if (r) {
+				failures++;
+				printf("FAIL delete_room: round %u, %s not deleted (%d) on a full volume\n",
+				       (unsigned)round, path, r);
+				sim_free(&sim);
+				return -1;
+			}
+			listed[k] = 0;
+			checks++;
+		}
+		EQ(count("/"), 0);
+		EQ(sim.failed, 0);
+		FIRMWARE_TAKES(&sim, &cfg, 1);
+		sim_free(&sim);
+	}
+	return 0;
+}
+
 typedef int (*test_fn)(void);
 static const struct { const char *name; test_fn fn; } tests[] = {
 	{"transient", t_transient}, {"detached", t_detached},
@@ -4582,7 +4667,7 @@ static const struct { const char *name; test_fn fn; } tests[] = {
 	{"wear", t_wear}, {"hint", t_hint}, {"rename_full", t_rename_full}, {"bad_block", t_bad_block},
 	{"torn_header", t_torn_header}, {"rec4", t_rec4}, {"handles2", t_handles2}, {"edges", t_edges},
 	{"review2_cost", t_review2_cost}, {"review3_mount", t_review3_mount}, {"review3_dirs", t_review3_dirs},
-	{"review3_full", t_review3_full}, {"review3_cost", t_review3_cost},
+	{"review3_full", t_review3_full}, {"review3_cost", t_review3_cost}, {"delete_room", t_delete_room},
 };
 
 

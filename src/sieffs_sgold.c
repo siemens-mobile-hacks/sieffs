@@ -6,7 +6,6 @@
 
 #define SG_ROOT 6u
 #define SG_END 0xffffu
-#define SG_DIRECTORY 128u
 
 static uint16_t word(const uint8_t *p) {
 	return (uint16_t)(p[0] | (uint32_t)p[1] << 8);
