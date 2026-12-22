@@ -241,7 +241,11 @@ the stock firmware and node-sie-ffs read a volume the driver wrote.
   repeated sweeps of the whole index.
 - **SGOLD has repairs of its own**, for its 16-bit records and its journal operation 0x0b
   ([list](sgold.md#after-a-cut-of-power)). They accept less than `obj_check` does: what one
-  interrupted operation cannot explain leaves the volume read-only.
+  interrupted operation cannot explain leaves the volume read-only. The exception is two or
+  more whole files no directory lists, in a tree that is otherwise consistent. Stock CX70 v56
+  starts and writes on such a volume and leaves them for ever. So does the driver: it neither
+  lists nor deletes them. Parts of a file whose header is gone are deleted, as after one cut:
+  a new file could get the header's id, and those parts with it.
 - **Interrupted moves on ELKA and SGOLD2.** For a cross-directory move
   the driver first reserves a destination slot. It publishes the active
   op 4 in a replacement journal record, clears the source entry, rewrites

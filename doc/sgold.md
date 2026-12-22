@@ -66,6 +66,7 @@ mount finds what one interrupted operation leaves, it repairs it:
 | a block being reclaimed | the reclaim is finished |
 | records nothing leads to, of one new or deleted file or empty directory | deleted |
 | whole parts nothing leads to, the first naming the last whole piece of a file as the one before it | linked to it again |
+| two or more whole files or empty directories no directory lists | kept as they are, and the volume is writable |
 | a link in a header or a part not all of whose bits were programmed | written whole, if exactly one part leads back to it |
 | an active move without its entry | the entry of the current header is installed, and the slot closed |
 | a move prepared but not active, or a slot only partly programmed | its id is cleared (`FF 0B 00 00`), which no move has, then the slot is closed |
@@ -77,7 +78,7 @@ mount costs nothing. `vol.mended` counts the repairs, and `vol.repairs` those
 of the FIT.
 
 Anything else leaves the volume read-only, or fails the mount, with nothing
-written, and prevents format: two headers nothing leads to, a directory with
+written, and prevents format: a directory that lost its tail, a directory with
 files nothing leads to, an entry without its header, a wrong name hash, a
 missing piece in the middle of a file, two blocks without a header or a block
 of another volume, or a journal operation of the stock's other than a move.

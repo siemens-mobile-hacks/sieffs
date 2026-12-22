@@ -884,6 +884,68 @@ static int tree(sieffs_volume_t *v) {
 	return 1;
 }
 
+/* The object a part belongs to is a directory, or can't be told. */
+static int of_directory(const sieffs_volume_t *v, uint32_t id) {
+	for (uint32_t n = 0; n < v->nrecords; n++) {
+		sieffs_hdr_t h;
+		uint32_t data, next;
+		if (!header(v, id, &h, &data))
+			return is_dir(&h);
+		if (sg_part_read(v, id, &id, &next))
+			break;
+	}
+	return 1;
+}
+
+static int lost_header(const sieffs_volume_t *v, uint32_t k, sieffs_hdr_t *h, uint32_t *data) {
+	uint32_t id = index_id(v->keys[k]);
+	return id != ID_NONE && id >= 8 && !(id & 1) && !(v->vals[k] & REACHED) && !header(v, id, h, data);
+}
+
+/*
+ * The stock leaves what a cut of power stopped for ever, so a volume it used can hold several
+ * files no directory lists. One operation leaves one at most: more are marked as reached, which
+ * keeps them. Returns 0 when one is not whole, or when a directory lost its tail, whose files
+ * they then are.
+ */
+static int keep_lost(sieffs_volume_t *v) {
+	sieffs_hdr_t h;
+	uint32_t data, prev, next;
+	int headers = 0;
+	for (uint32_t k = 0; k < v->nslots; k++)
+		headers += lost_header(v, k, &h, &data);
+	if (headers < 2)
+		return 1;
+	for (uint32_t k = 0; k < v->nslots; k++) {
+		if (!lost_header(v, k, &h, &data))
+			continue;
+		next = h.next == SG_END ? ID_NONE : h.next;
+		if (data != h.id + 1 ||
+		    (is_dir(&h) ? sg_find(v, h.id, next, NULL, NULL, NULL, NULL, NULL) != 1 : measure(v, &h, data)))
+			return 0;
+		(void)st_mark(v, h.id);
+		if (!st_mark(v, data) && (is_dir(&h) || h.size))
+			return 0;
+		while (next != ID_NONE) {
+			uint32_t id = next;
+			if (sg_part_read(v, id, &prev, &next) || !st_mark(v, id) || !st_mark(v, id + 1))
+				return 0;
+		}
+	}
+	for (uint32_t k = 0; k < v->nslots; k++) {
+		uint32_t id = index_id(v->keys[k]);
+		if (id == ID_NONE || id < 8 || (id & 1) || (v->vals[k] & REACHED))
+			continue;
+		if (sg_part_read(v, id, &prev, &next) || (st_marked(v, prev) && of_directory(v, prev)))
+			return 0;
+	}
+	return 1;
+}
+
+static int walk(sieffs_volume_t *v) {
+	return tree(v) && keep_lost(v);
+}
+
 /*
  * A link is patched from erased to a new part that is there already, and a cut can leave it with
  * more bits than the part's id. When a single link of the volume leads nowhere, and a single part
@@ -1020,21 +1082,21 @@ static int survey(sieffs_volume_t *v, plan_t *p) {
 	p->journal = journal(v, &p->offset, &id);
 	if (p->journal == JOURNAL_BAD || (p->journal == JOURNAL_ACTIVE && !find_moved(v, id)))
 		return -1;
-	if (!tree(v)) {
+	if (!walk(v)) {
 		st_unmark_all(v);
-		if (p->journal != JOURNAL_IDLE || v->read_errors || !torn_link(v) || !tree(v))
+		if (p->journal != JOURNAL_IDLE || v->read_errors || !torn_link(v) || !walk(v))
 			return -1;
 	}
 	p->unreached = unreached(v);
 	if (p->unreached > 0 && p->journal == JOURNAL_IDLE && !v->torn_holder && detached_tail(v)) {
 		st_unmark_all(v);
-		if (tree(v) && !unreached(v)) {
+		if (walk(v) && !unreached(v)) {
 			p->unreached = 0;
 		} else {
 			/* Part of the tail is gone already: so is the rest. */
 			v->torn_holder = 0;
 			st_unmark_all(v);
-			if (!tree(v))
+			if (!walk(v))
 				return -1;
 		}
 	}

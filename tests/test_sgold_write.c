@@ -173,6 +173,117 @@ static void pending_slot(unsigned bs) {
 	reopen();
 }
 
+static uint8_t *raw(unsigned bs, uint32_t id) {
+	rec_loc_t loc;
+	assert(!st_locate(&v, id, &loc));
+	return sim.data + loc.block * bs + loc.data;
+}
+
+static uint32_t unlist(unsigned bs, const char *path) {
+	sieffs_hdr_t h;
+	uint32_t data;
+	assert(!sg_lookup(&v, path, &h, &data));
+	sieffs_hdr_t parent;
+	assert(!sg_hdr_read(&v, h.parent, &parent));
+	for (uint32_t id = parent.id;;) {
+		uint8_t *entries = raw(bs, id + 1);
+		for (unsigned k = 0; k < 32; k++) {
+			if ((entries[k * 4] | entries[k * 4 + 1] << 8) == (int)h.id) {
+				memset(entries + k * 4, 0, 4);
+				return h.id;
+			}
+		}
+		uint32_t prev, next;
+		if (id == parent.id)
+			next = parent.next;
+		else
+			assert(!sg_part_read(&v, id, &prev, &next));
+		id = next;
+	}
+}
+
+/* What a stock phone's stopped deletion of several files leaves: the volume stays writable, whole
+ * files are kept, and the parts of one whose header is gone are deleted. */
+static void lost(unsigned bs) {
+	uint8_t buf[8192];
+	sieffs_stat_t st;
+	sieffs_hdr_t h;
+	rec_loc_t loc;
+	uint32_t data;
+	unsigned n = cfg.chunk_size * 2 + 9;
+	memset(buf, 0x5a, sizeof(buf));
+	uint8_t *saved = malloc(sim.size);
+	assert(saved);
+	memcpy(saved, sim.data, sim.size);
+	assert(!sieffs_mkdir(&v, "lost"));
+	put("lost/half", buf, n);
+	put("lost/one", buf, n);
+	put("lost/two", buf, n);
+	put("lost/empty", "", 0);
+	uint32_t half = unlist(bs, "lost/half"), one = unlist(bs, "lost/one");
+	assert(!sg_hdr_read(&v, half, &h));
+	uint32_t tail = h.next;
+	assert(!st_locate(&v, half, &loc) && !st_delete_record(&v, &loc));
+	/* One whole file: what one stopped deletion leaves. */
+	uint8_t *left = malloc(sim.size);
+	assert(left);
+	memcpy(left, sim.data, sim.size);
+	assert(!sieffs_mount(&v, &sim.flash, &cfg) && !v.readonly && v.mended);
+	assert(st_locate(&v, one, &loc) == SIEFFS_ERR_NOENT);
+	memcpy(sim.data, left, sim.size);
+	uint32_t keys_of[3] = {one};
+	cfg.readonly = 1;
+	assert(!sieffs_mount(&v, &sim.flash, &cfg));
+	cfg.readonly = 0;
+	keys_of[1] = unlist(bs, "lost/two");
+	keys_of[2] = unlist(bs, "lost/empty");
+	memcpy(left, sim.data, sim.size);
+	for (long cut = 0;; cut++) {
+		memcpy(sim.data, left, sim.size);
+		sim_cut(&sim, sim.ops + cut);
+		int r = sieffs_mount(&v, &sim.flash, &cfg), whole = !r && !v.readonly;
+		sim_cut(&sim, -1);
+		assert(!sieffs_mount(&v, &sim.flash, &cfg) && !v.readonly);
+		assert(st_locate(&v, tail, &loc) == SIEFFS_ERR_NOENT);
+		assert(st_locate(&v, half + 1, &loc) == SIEFFS_ERR_NOENT);
+		for (unsigned i = 0; i < 3; i++)
+			assert(!sg_hdr_read(&v, keys_of[i], &h) && h.size == (i == 2 ? 0 : n));
+		reopen();
+		if (whole)
+			break;
+	}
+	/* Work beside them, then an ordinary cut deletion and a cut append. */
+	put("lost/new", buf, n);
+	cuts("x/moved", 0);
+	assert(!sieffs_unlink(&v, "lost/new"));
+	assert(!sieffs_rmdir(&v, "lost"));
+	put("tail", buf, cfg.chunk_size);
+	assert(!sg_lookup(&v, "tail", &h, &data));
+	put("other", buf, n);
+	reopen();
+	check("tail", buf, cfg.chunk_size);
+	for (unsigned i = 0; i < 3; i++)
+		assert(!sg_hdr_read(&v, keys_of[i], &h));
+	assert(sieffs_stat(&v, "lost/one", &st) == SIEFFS_ERR_NOENT);
+
+	/* A directory that lost its tail: the files in it are not leftovers. */
+	memcpy(sim.data, saved, sim.size);
+	assert(!sieffs_mount(&v, &sim.flash, &cfg));
+	assert(!sieffs_mkdir(&v, "long"));
+	for (unsigned i = 0; i < 36; i++) {
+		char path[16];
+		snprintf(path, sizeof(path), "long/%u", i);
+		put(path, "", 0);
+	}
+	assert(!sg_lookup(&v, "long", &h, &data) && h.next != 0xffff);
+	memset(raw(bs, h.id) + 14, 0xff, 2);
+	refuse();
+	memcpy(sim.data, saved, sim.size);
+	free(left);
+	free(saved);
+	reopen();
+}
+
 static void run(unsigned chunk, unsigned bs, unsigned nb) {
 	sim_init(&sim, bs, nb, 0);
 	cfg.chunk_size = chunk;
@@ -198,6 +309,7 @@ static void run(unsigned chunk, unsigned bs, unsigned nb) {
 	reopen();
 	cuts("x/moved", 0);
 	if (nb == NB) {
+		lost(bs);
 		pending_slot(bs);
 		cuts("renamed", 0);
 		for (unsigned i = 0; i < 19; i++)
