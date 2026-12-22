@@ -169,8 +169,18 @@ int st_index_get(const sieffs_volume_t *vol, uint32_t id, rec_loc_t *loc);
 int st_index_put(sieffs_volume_t *vol, uint32_t id, const rec_loc_t *loc);
 void st_index_remove(sieffs_volume_t *vol, uint32_t id);
 int st_repair_blocks(sieffs_volume_t *vol);
+void st_finish_move(sieffs_volume_t *vol);
 int st_read_record(const sieffs_volume_t *vol, const rec_loc_t *loc, uint32_t off, void *buf, uint32_t len);
 int st_write_record(sieffs_volume_t *vol, uint32_t id, const void *data, uint32_t len);
+/* A record a caller is about to write, in place of the one of its id. Records whose ids are not
+ * given out yet take the numbers above ID_MAX, odd for those of data. */
+typedef struct rec_need {
+	uint32_t id, size;
+} rec_need_t;
+#define NEED_NEW_PART 0x10000u
+#define NEED_NEW_DATA 0x10001u
+#define ST_RESERVE_MAX 8
+int st_reserve(sieffs_volume_t *vol, const rec_need_t *need, uint32_t n);
 int st_delete_record(sieffs_volume_t *vol, const rec_loc_t *loc);
 int st_patch_record(sieffs_volume_t *vol, const rec_loc_t *loc, uint32_t off, const void *data, uint32_t len);
 int st_format_block(sieffs_volume_t *vol, uint32_t block, int count_up);
@@ -192,6 +202,8 @@ int obj_replay_name(const sieffs_name_t *name);
 int obj_replay_rename(sieffs_volume_t *vol, uint32_t id, int write);
 void dir_project(const sieffs_volume_t *vol, uint32_t data_id, uint8_t *data);
 int dir_reserve(sieffs_volume_t *vol, uint32_t parent, dir_spot_t *spot);
+int dir_reserve_need(sieffs_volume_t *vol, uint32_t parent, const dir_spot_t *spot, rec_need_t *need,
+                     uint32_t *n, uint32_t *data);
 int dir_replace(sieffs_volume_t *vol, uint32_t data_id, uint32_t slot, uint32_t before,
                 uint32_t child, const sieffs_name_t *name);
 int obj_check(sieffs_volume_t *vol, int fix);

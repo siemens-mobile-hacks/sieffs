@@ -1221,16 +1221,16 @@ static int place_moved(const sieffs_volume_t *vol, uint32_t need, uint32_t *bloc
 }
 
 /*
- * Whether the reclaim st_gc() runs next can make room for a record of the size: else it is not
+ * Whether the reclaim st_gc() runs next can make NEED bytes of room for records: else it is not
  * run, as it would cost an erase and give nothing. The block it reclaims is empty after; its live
  * records go to the gaps of the other blocks, and what does not fit them to the empty block, which
  * keeps the rest of its room. The record needs that rest, with the room for a deletion unless it
  * is one (delete_need()), or the whole of an empty block when nothing went to it. The gaps are
  * counted as if the records filled them to their last byte.
  */
-static int reclaim_helps(const sieffs_volume_t *vol, uint32_t size) {
+static int reclaim_helps(const sieffs_volume_t *vol, uint32_t need) {
 	uint32_t n = vol->flash->nblocks, src, spare = n, absorbed = 0, spill, live, room = empty_room(vol);
-	uint32_t need = room_needed(vol, size) + (vol->deleting ? 0 : delete_need(vol));
+	need += vol->deleting ? 0 : delete_need(vol);
 	if (vol->resume != 0xFFFF)
 		return 1;
 	src = gc_pick(vol);
@@ -1263,9 +1263,9 @@ static int reclaim_helps(const sieffs_volume_t *vol, uint32_t size) {
  * ones stay empty, the least erased of equals (B1). The one empty block of a volume is not taken
  * while another block has dead records to reclaim: it is where a reclaim puts what does not fit
  * elsewhere (B2). When no block fits, blocks are reclaimed until one does, as long as a reclaim
- * can make the room.
+ * can make the room; without RECLAIMS the answer is SIEFFS_ERR_NOSPC.
  */
-static int place(sieffs_volume_t *vol, uint32_t size, uint32_t *block) {
+static int place(sieffs_volume_t *vol, uint32_t size, uint32_t *block, int reclaims) {
 	uint32_t n = vol->flash->nblocks;
 	uint32_t need = room_needed(vol, size);
 	if (vol->in_gc)
@@ -1350,7 +1350,7 @@ static int place(sieffs_volume_t *vol, uint32_t size, uint32_t *block) {
 			*block = best;
 			return SIEFFS_OK;
 		}
-		if (!reclaim_helps(vol, size))
+		if (!reclaims || !reclaim_helps(vol, need))
 			return SIEFFS_ERR_NOSPC;
 		r = st_gc(vol);
 		if (r)
@@ -1443,6 +1443,212 @@ static int retire_slot(sieffs_volume_t *vol, uint32_t off, uint32_t state) {
 	return r;
 }
 
+/* A block's worth of room stays in hand for the reclaims (B2); a record of STORAGE bytes that
+ * replaces one of BEFORE takes the difference. */
+static int over_limit(const sieffs_volume_t *vol, uint32_t id, uint32_t storage, uint32_t before) {
+	uint32_t limit = id & 1 ? st_data_limit(vol) : vol->capacity_usable;
+	return storage > before && vol->total_bytes + (storage - before) > limit;
+}
+
+/* The block and the FIT slot the next record of LEN bytes takes. The first entry of a block is the
+ * top one; the next goes right under what is there, and the record's data slots under it. The slot
+ * under those is where the firmware's scan of the block will end (W2): one a fault left written
+ * would stop the firmware, and the driver's mount, once the record is above it. Such a block takes
+ * nothing more until it is reclaimed. */
+static int next_slot(sieffs_volume_t *vol, uint32_t len, int reclaims, uint32_t *block, uint32_t *fit) {
+	for (uint32_t tries = 0;; tries++) {
+		uint32_t below, word;
+		int r = tries > vol->flash->nblocks ? SIEFFS_ERR_NOSPC : place(vol, len, block, reclaims);
+		if (r)
+			return r;
+		sieffs_block_t *b = &vol->blocks[*block];
+		*fit = b->nentries ? b->fit_next - unit(vol) : fit_top(vol);
+		below = *fit - st_fit_size(vol, len);
+		if (below < b->data_end + data_size(vol, len))
+			return SIEFFS_OK;
+		/* A read the flash refuses here refuses the write: it is written nowhere else. */
+		if (rd32(vol, block_off(vol, *block) + below, &word))
+			return SIEFFS_ERR_IO;
+		if (word == F_FREE)
+			return SIEFFS_OK;
+		b->fit_next = b->data_end;
+	}
+}
+
+/* Counts a valid record of LEN bytes with its entry at FIT into its block and the volume. */
+static void count_record(sieffs_volume_t *vol, sieffs_block_t *b, uint32_t fit, uint32_t len) {
+	uint32_t storage = st_cost(vol, len);
+	/* What the block holds ends at this record's lowest slot. */
+	b->fit_next = fit - st_fit_size(vol, len) + unit(vol);
+	b->end_pad = (uint8_t)(data_size(vol, len) - (is_elka(vol) ? data_size(vol, len) : len));
+	b->data_end += data_size(vol, len);
+	b->nentries++;
+	b->valid++;
+	b->valid_bytes += storage;
+	vol->total_bytes += storage;
+}
+
+/* Counts a valid record of COST bytes of a block as deleted. */
+static void count_deleted(sieffs_volume_t *vol, sieffs_block_t *b, uint32_t cost) {
+	b->valid--;
+	b->valid_bytes -= cost;
+	b->dead_bytes += cost;
+	vol->total_bytes -= cost;
+}
+
+/*
+ * Whether the records can all be written, in this order, without a reclaim: each is placed as
+ * st_write_record() will place it and counted in the blocks' sums, which are put back at the end.
+ * SIEFFS_ERR_NOSPC gives in *room what the records up to the refused one take of a block, for a
+ * reclaim to make, or 0 when no reclaim can help.
+ */
+static int rehearse(sieffs_volume_t *vol, const rec_need_t *need, uint32_t n, uint32_t *room) {
+	struct { uint32_t block, cost; } at[ST_RESERVE_MAX];
+	struct { uint32_t block; sieffs_block_t was; } undo[2 * ST_RESERVE_MAX];
+	uint32_t total = vol->total_bytes, undos = 0, fresh = 0;
+	int r = SIEFFS_OK;
+	*room = 0;
+	vol->place_block = 0;
+	for (uint32_t i = 0; !r && i < n; i++) {
+		uint32_t old = i, bi, fit, before = 0, old_block = 0;
+		rec_loc_t loc;
+		while (old && need[old - 1].id != need[i].id)
+			old--;
+		if (old) {
+			old_block = at[old - 1].block;
+			before = at[old - 1].cost;
+		} else if (index_get(vol, need[i].id, &loc)) {
+			if ((r = st_locate(vol, need[i].id, &loc)))
+				break;
+			old_block = loc.block;
+			before = st_cost(vol, loc.size);
+		} else if (vol->nrecords + fresh++ >= vol->nslots / 4 * 3) {
+			*room = 0;
+			r = SIEFFS_ERR_NOSPC;
+			break;
+		}
+		at[i].cost = st_cost(vol, need[i].size);
+		if (over_limit(vol, need[i].id, at[i].cost, before)) {
+			*room = 0;
+			r = SIEFFS_ERR_NOSPC;
+			break;
+		}
+		*room += room_needed(vol, need[i].size);
+		r = next_slot(vol, need[i].size, 0, &bi, &fit);
+		if (r)
+			break;
+		at[i].block = undo[undos].block = bi;
+		undo[undos++].was = vol->blocks[bi];
+		count_record(vol, &vol->blocks[bi], fit, need[i].size);
+		if (before) {
+			undo[undos].block = old_block;
+			undo[undos++].was = vol->blocks[old_block];
+			count_deleted(vol, &vol->blocks[old_block], before);
+		}
+	}
+	while (undos--)
+		vol->blocks[undo[undos].block] = undo[undos].was;
+	vol->total_bytes = total;
+	vol->place_block = 0;
+	return r;
+}
+
+/*
+ * Makes sure that the records can be written one after the other, each in place of the one of its
+ * id, with no other write between them, reclaiming blocks now if that makes the room. After
+ * SIEFFS_OK none of the writes is refused for want of room or reclaims a block. Any error leaves
+ * what the volume holds as it was.
+ */
+int st_reserve(sieffs_volume_t *vol, const rec_need_t *need, uint32_t n) {
+	if (n > ST_RESERVE_MAX)
+		return SIEFFS_ERR_INVAL;
+	for (int pass = 0;; pass++) {
+		uint32_t room;
+		int r = rehearse(vol, need, n, &room);
+		if (r != SIEFFS_ERR_NOSPC || !room || pass == 3 || !reclaim_helps(vol, room))
+			return r;
+		r = st_gc(vol);
+		if (r)
+			return r;
+	}
+}
+
+/* The next entry of a block from *OFF down that is not deleted, or is not complete with TORN. END
+ * follows the end of the data above it. 1 when found, 0 at the FIT's end, or an error. */
+static int find_entry(const sieffs_volume_t *vol, uint32_t bi, int torn, uint32_t *off, uint32_t *end, entry_t *e) {
+	for (; *off >= unit(vol) && *off >= *end; *off -= st_fit_size(vol, e->size)) {
+		uint8_t raw[16];
+		int r = st_read(vol, block_off(vol, bi) + *off, raw, sizeof(raw));
+		if (r)
+			return r;
+		*e = (entry_t){state_round(get32(raw)), get32(raw + 4), get32(raw + 8), get32(raw + 12)};
+		if (e->flags == F_FREE)
+			return 0;
+		if (e->flags == (torn ? F_WRITING : F_VALID) || (torn && e->flags == F_MID))
+			return 1;
+		if (!e->size && e->flags == F_DELETED)
+			continue;
+		if (!entry_in_block(vol, e, *off))
+			return SIEFFS_ERR_INVAL;
+		uint32_t stop = e->data + data_size(vol, e->size);
+		if (stop <= *off && stop > *end)
+			*end = stop;
+	}
+	return 0;
+}
+
+/*
+ * Completes the copy a cut of power stopped in a reclaim, where it is, as the firmware's mount does
+ * (B4): the entry left at FC or F0 is of the first record still in the block being reclaimed. The
+ * mount's scan would delete it (W2), and lose the room it took: on a full volume the reclaim could
+ * then never finish. A program only repeats bits or clears those still to be
+ * cleared. Anything that is not such a copy, or a program the flash refuses, is left to the scan.
+ */
+void st_finish_move(sieffs_volume_t *vol) {
+	uint32_t first = is_elka(vol) ? 0 : 16, bi = 0, fit = 0, data = 0, from = fit_top(vol), end = first;
+	entry_t torn = {0}, rec;
+	rec_loc_t loc;
+	uint8_t ent[16];
+	int found = 0;
+	if (vol->resume == 0xFFFF)
+		return;
+	for (uint32_t i = 0; i < vol->flash->nblocks; i++) {
+		uint32_t off = fit_top(vol), stop = first;
+		entry_t e;
+		if (i == vol->resume || !(vol->blocks[i].flags & SIEFFS_BF_FORMATTED))
+			continue;
+		int r = find_entry(vol, i, 1, &off, &stop, &e);
+		if (r < 0 || (r && found++))
+			return;
+		if (r) {
+			bi = i;
+			fit = off;
+			data = stop;
+			torn = e;
+		}
+	}
+	if (!found || find_entry(vol, vol->resume, 0, &from, &end, &rec) != 1)
+		return;
+	/* With a copy elsewhere the record was moved, and the entry is not its. */
+	if (!index_get(vol, rec.id, &loc) || loc.block != vol->resume || loc.fit != from || rec.size > REC_MAX)
+		return;
+	loc = (rec_loc_t){vol->resume, from, rec.size, rec.data, rec.id};
+	rec.data = data;
+	if ((torn.id & rec.id) != rec.id || (torn.size & rec.size) != rec.size || (torn.data & data) != data ||
+	    (torn.flags == F_MID && (torn.id != rec.id || torn.size != rec.size || torn.data != data)) ||
+	    !entry_in_block(vol, &rec, fit) || st_read_record(vol, &loc, 0, vol->scratch, rec.size))
+		return;
+	uint32_t at = block_off(vol, bi) + fit;
+	put32(ent, torn.flags);
+	put32(ent + 4, rec.id);
+	put32(ent + 8, rec.size);
+	put32(ent + 12, data);
+	if (st_program(vol, at, ent, sizeof(ent)) || state_program(vol, at, F_MID) ||
+	    program_data(vol, bi, fit, data, rec.size, vol->scratch) || state_program(vol, at, F_VALID))
+		return;
+	(void)state_program(vol, block_off(vol, vol->resume) + from, F_DELETED);
+}
+
 int st_write_record(sieffs_volume_t *vol, uint32_t id, const void *data, uint32_t len) {
 	rec_loc_t loc, old;
 	int have_old, r;
@@ -1464,8 +1670,6 @@ int st_write_record(sieffs_volume_t *vol, uint32_t id, const void *data, uint32_
 	 * would hold more records than the next mount can index. */
 	if (!have_old && vol->nrecords >= vol->nslots / 4 * 3)
 		return SIEFFS_ERR_NOSPC;
-	/* A block's worth of room stays in hand for the reclaims (B2); a record replaced by a larger
-	 * one takes the difference. */
 	if (!vol->in_gc) {
 		uint32_t before = 0;
 		if (have_old) {
@@ -1473,32 +1677,14 @@ int st_write_record(sieffs_volume_t *vol, uint32_t id, const void *data, uint32_
 				return SIEFFS_ERR_IO;
 			before = st_cost(vol, old.size);
 		}
-		uint32_t limit = id & 1 ? st_data_limit(vol) : vol->capacity_usable;
-		if (storage > before && vol->total_bytes + (storage - before) > limit)
+		if (over_limit(vol, id, storage, before))
 			return SIEFFS_ERR_NOSPC;
 	}
-	/* The first entry of a block is the top one; the next goes right under what is there, and
-	 * the record's data slots under it. The slot under those is where the firmware's scan of the
-	 * block will end (W2): one a fault left written would stop the firmware, and the driver's
-	 * mount, once the record is above it. Such a block takes nothing more until it is reclaimed. */
-	for (uint32_t tries = 0;; tries++) {
-		uint32_t below, word;
-		r = tries > vol->flash->nblocks ? SIEFFS_ERR_NOSPC : place(vol, len, &bi);
-		if (r)
-			return r;
-		b = &vol->blocks[bi];
-		base = block_off(vol, bi);
-		fit = b->nentries ? b->fit_next - unit(vol) : fit_top(vol);
-		below = fit - st_fit_size(vol, len);
-		if (below < b->data_end + data_size(vol, len))
-			break;
-		/* A read the flash refuses here refuses the write: it is written nowhere else. */
-		if (rd32(vol, base + below, &word))
-			return SIEFFS_ERR_IO;
-		if (word == F_FREE)
-			break;
-		b->fit_next = b->data_end;
-	}
+	r = next_slot(vol, len, 1, &bi, &fit);
+	if (r)
+		return r;
+	b = &vol->blocks[bi];
+	base = block_off(vol, bi);
 	/* Only a reclaim can move the old record while placing this one. A
 	 * reclaim's own writes skipped the capacity check and its locate above. */
 	if (vol->in_gc || vol->changes != before_place) {
@@ -1563,14 +1749,7 @@ int st_write_record(sieffs_volume_t *vol, uint32_t id, const void *data, uint32_
 		if (get32(raw) != F_VALID && state_program(vol, base + fit, F_VALID))
 			vol->readonly = 1;
 	}
-	/* What the block holds ends at this record's lowest slot. */
-	b->fit_next = fit - st_fit_size(vol, len) + unit(vol);
-	b->end_pad = (uint8_t)(data_size(vol, len) - (is_elka(vol) ? data_size(vol, len) : len));
-	b->data_end += data_size(vol, len);
-	b->nentries++;
-	b->valid++;
-	b->valid_bytes += storage;
-	vol->total_bytes += storage;
+	count_record(vol, b, fit, len);
 	loc.block = bi;
 	loc.fit = fit;
 	/* 6: the old record's entry. */
@@ -1593,16 +1772,10 @@ int st_write_record(sieffs_volume_t *vol, uint32_t id, const void *data, uint32_
 				(void)index_put(vol, id, &loc);
 				return r;
 			}
-			b->valid--;
-			b->valid_bytes -= storage;
-			b->dead_bytes += storage;
-			vol->total_bytes -= storage;
+			count_deleted(vol, b, storage);
 			return r;
 		}
-		ob->valid--;
-		ob->valid_bytes -= cost;
-		ob->dead_bytes += cost;
-		vol->total_bytes -= cost;
+		count_deleted(vol, ob, cost);
 	}
 	r = index_put(vol, id, &loc);
 	if (!r) {
@@ -1626,10 +1799,7 @@ int st_delete_record(sieffs_volume_t *vol, const rec_loc_t *loc) {
 	if (r && !reads_deleted(vol, block_off(vol, loc->block) + loc->fit))
 		return r;
 	index_remove(vol, loc->id);
-	b->valid--;
-	b->valid_bytes -= cost;
-	b->dead_bytes += cost;
-	vol->total_bytes -= cost;
+	count_deleted(vol, b, cost);
 	return SIEFFS_OK;
 }
 

@@ -157,7 +157,10 @@ static int journal_end(sieffs_volume_t *vol, unsigned offset) {
 		uint8_t b[160];
 		for (unsigned i = 0; i < sizeof(b); i++)
 			b[i] = 0xFF;
-		if (st_write_record(vol, 1, b, sizeof(b)))
+		vol->deleting = 1;
+		int r = st_write_record(vol, 1, b, sizeof(b));
+		vol->deleting = 0;
+		if (r)
 			return 0;
 	} else if (st_locate(vol, 1, &loc) || st_patch_record(vol, &loc, offset, (const uint8_t[]){0, 0}, 2))
 		return 0;
@@ -289,8 +292,10 @@ int sieffs_mount(sieffs_volume_t *vol, const sieffs_flash_t *flash, const sieffs
 			vol->cfg.readonly = 1; /* also guard explicit format */
 	}
 	if (!r && vol->repairs && !vol->cfg.readonly && vol->layout != SIEFFS_LAYOUT_SGOLD) {
-		uint32_t errors = vol->read_errors;
+		uint32_t errors = vol->read_errors, repairs = vol->repairs;
+		st_finish_move(vol);
 		r = st_scan(vol, 1);
+		vol->repairs = repairs;
 		if (r == SIEFFS_ERR_IO && vol->read_errors == errors) {
 			refused = 1;
 			r = st_scan(vol, 0);
@@ -381,20 +386,30 @@ int sieffs_mount(sieffs_volume_t *vol, const sieffs_flash_t *flash, const sieffs
 	/* A valid op 4 with one unlinked header can be viewed without
 	 * mutation. Complete any interrupted FIT updates only after a
 	 * second scan and validation of that projected tree. */
-	if (pending && rename && !damaged && !refused && !vol->read_errors && vol->resume == 0xFFFF) {
-		uint32_t records = vol->nrecords, formatted = vol->nformatted;
+	if (pending && rename && !damaged && !refused && !vol->read_errors) {
+		uint32_t records = vol->nrecords, formatted = vol->nformatted, resume = vol->resume;
 		vol->verify_reads = 1;
 		vol->readonly = 0;
 		r = st_scan(vol, 0);
-		int valid = !r && vol->resume == 0xFFFF && vol->nrecords == records &&
+		int valid = !r && vol->resume == resume && vol->nrecords == records &&
 		            vol->nformatted == formatted && replay_rename(vol, rename, offset, 0);
 		/* Like obj_check, count work found even if a flash write fails. */
 		if (valid)
 			vol->mended++;
 		if (valid && !cfg->readonly) {
 			vol->replay.child = 0;
-			if (vol->repairs)
+			if (vol->repairs) {
+				uint32_t repairs = vol->repairs;
+				st_finish_move(vol);
 				r = st_scan(vol, 1);
+				vol->repairs = repairs;
+			}
+			/* A reclaim that stopped is finished first, which can make the replay's room. */
+			if (!r && !vol->read_errors && vol->resume == resume && resume != 0xFFFF &&
+			    vol->nrecords == records && vol->nformatted == formatted) {
+				r = st_repair_blocks(vol);
+				formatted = vol->nformatted;
+			}
 			if (!r && !vol->read_errors && !vol->readonly && vol->resume == 0xFFFF &&
 			    vol->nrecords == records && vol->nformatted == formatted &&
 			    replay_rename(vol, rename, offset, 1)) {
@@ -825,14 +840,22 @@ int sieffs_rename(sieffs_volume_t *vol, const char *from, const char *to) {
 	if (!obj_replay_name(&hdr.name) || !obj_replay_name(&pt.name))
 		return SIEFFS_ERR_INVAL;
 	int same = hdr.parent == pt.dir;
+	/* Every record is placed before the first is written: a write refused for want of room
+	 * after the journal began would leave the volume read only. */
+	rec_need_t need[ST_RESERVE_MAX];
+	uint32_t n = 0, dest = data_id;
+	if (!same && spot.free_data == ID_NONE && spot.reuse_data == ID_NONE && !spot.whole)
+		return SIEFFS_ERR_IO;
+	if (!same && (r = dir_reserve_need(vol, pt.dir, &spot, need, &n, &dest)))
+		return r;
+	need[n++] = (rec_need_t){1, 160};
+	need[n++] = (rec_need_t){data_id, DIR_RECORD};
+	need[n++] = (rec_need_t){hdr.id, HDR_SIZE + 2u * pt.name.len};
+	need[n++] = (rec_need_t){dest, DIR_RECORD};
+	if ((r = st_reserve(vol, need, n)))
+		return r;
 	if (!same && (r = dir_reserve(vol, pt.dir, &spot)))
 		return r;
-	/* A longer name may need more space. Refuse it before removing
-	 * anything so even a full volume remains available for deletion. */
-	uint32_t before = st_cost(vol, HDR_SIZE + 2u * hdr.name.len);
-	uint32_t after = st_cost(vol, HDR_SIZE + 2u * pt.name.len);
-	if (after > before && vol->total_bytes + (after - before) > vol->capacity_usable)
-		return SIEFFS_ERR_NOSPC;
 	if ((r = journal_begin(vol, hdr.id)))
 		return r;
 	target = hdr;

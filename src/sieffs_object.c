@@ -527,6 +527,30 @@ static int dir_reuse(sieffs_volume_t *vol, uint32_t data_id, uint32_t *slot) {
 	return st_write_record(vol, data_id, b, DIR_RECORD);
 }
 
+/* The records dir_reserve() writes, for st_reserve(). DATA is the record the entry then goes to. */
+int dir_reserve_need(sieffs_volume_t *vol, uint32_t parent, const dir_spot_t *spot, rec_need_t *need,
+                     uint32_t *n, uint32_t *data) {
+	rec_loc_t loc;
+	int r;
+	*data = spot->free_data;
+	if (*data != ID_NONE)
+		return SIEFFS_OK;
+	*data = spot->reuse_data;
+	if (*data != ID_NONE) {
+		need[(*n)++] = (rec_need_t){*data, DIR_RECORD};
+		return SIEFFS_OK;
+	}
+	*data = NEED_NEW_DATA;
+	need[(*n)++] = (rec_need_t){NEED_NEW_DATA, DIR_RECORD};
+	need[(*n)++] = (rec_need_t){NEED_NEW_PART, PART_SIZE};
+	if (spot->last != parent)
+		return SIEFFS_OK;   /* the last part is patched where it is */
+	if ((r = st_locate(vol, parent, &loc)))
+		return r;
+	need[(*n)++] = (rec_need_t){parent, loc.size};
+	return SIEFFS_OK;
+}
+
 /* Prepare the destination before the journal owns a cross-directory
  * move. Replay must be able to publish the header in an existing record. */
 int dir_reserve(sieffs_volume_t *vol, uint32_t parent, dir_spot_t *spot) {
@@ -2180,7 +2204,11 @@ int obj_replay_rename(sieffs_volume_t *vol, uint32_t id, int write) {
 	vol->replay.child = 0;
 	if (r)
 		return 0;
-	if (st_write_record(vol, dest, it.rec, DIR_RECORD))
+	/* On a full volume the entry takes the room every write leaves for a deletion. */
+	vol->deleting = 1;
+	r = st_write_record(vol, dest, it.rec, DIR_RECORD);
+	vol->deleting = 0;
+	if (r)
 		return 0;
 	rec_loc_t loc;
 	return !st_locate(vol, dest, &loc) && loc.size == DIR_RECORD &&
