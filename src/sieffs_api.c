@@ -322,7 +322,7 @@ int sieffs_mount(sieffs_volume_t *vol, const sieffs_flash_t *flash, const sieffs
 					return mount_failed(vol, SIEFFS_ERR_INVAL);
 			return SIEFFS_OK;
 		}
-		if (r || vol->repairs || !vol->nformatted)
+		if (r || !vol->nformatted)
 			return mount_failed(vol, r ? r : SIEFFS_ERR_INVAL);
 		uint32_t chunk;
 		if ((r = sg_config(vol, &chunk)))
@@ -335,10 +335,11 @@ int sieffs_mount(sieffs_volume_t *vol, const sieffs_flash_t *flash, const sieffs
 			return mount_failed(vol, r);
 		if (!cfg->readonly) {
 			vol->verify_reads = 1;
-			int clean = vol->resume == 0xffff && vol->nformatted == flash->nblocks &&
-			            sg_check(vol) && !vol->read_errors;
+			r = vol->read_errors ? 0 : sg_recover(vol);
 			vol->verify_reads = 0;
-			vol->cfg.readonly = vol->readonly = !clean;
+			if (r < 0)
+				return mount_failed(vol, r);
+			vol->cfg.readonly = vol->readonly = !r || vol->read_errors;
 		}
 		if (vol->readonly)
 			sg_project(vol);

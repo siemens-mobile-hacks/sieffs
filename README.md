@@ -11,7 +11,8 @@ for the optional Symbian profile and ABI requirements.
 
 - [SGOLD](doc/sgold.md) supports S66 and related models. Reads are the default.
   Enable experimental writes explicitly on disposable copies or private volumes.
-  The write and repair behavior below applies to ELKA (EL71) and SGOLD2 (S75).
+  A writable mount repairs what a cut of power left there too. The details
+  below are those of ELKA (EL71) and SGOLD2 (S75).
 - One C library, no operating system dependencies: `src/`, the API in `include/sieffs.h`.
   C17, MIT.
 - With the default limits the driver uses the stock layout and write order
@@ -28,7 +29,7 @@ for the optional Symbian profile and ABI requirements.
   to repair interrupted renames, half-cleared entries and unreachable records
   when the evidence is consistent (`doc/differences.md`). ELKA and SGOLD2 use
   stock journal operation 4 for file and directory moves and recover validated
-  moves before ordinary writes resume. SGOLD uses its own operation 0x0b. An unresolved stock operation
+  moves before ordinary writes resume, as SGOLD does its own operation 0x0b. An unresolved stock operation
   makes the volume read-only to preserve the state needed for stock replay.
   Check `vol.readonly` even when mount succeeds. A clean mount or a mount with
   `cfg.readonly` writes nothing.
@@ -37,6 +38,7 @@ for the optional Symbian profile and ABI requirements.
 
     make                  lib/libsieffs.a
     make test-all         all host, private-image and stock emulator suites
+    make -j test-power    a cut of power at every flash operation, and nearly full volumes
     make test-host        all regular host suites, including limits and black-box tests
     make test-phones      simulated NOR using 26 firmware profiles and all 78 drives
     make test-images      real filesystem checks on private copies of those 78 drives

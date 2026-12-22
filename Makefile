@@ -2,6 +2,7 @@
 #   make test      build and run the tests
 #   make test-phones  host and BB checks on each volume (tests/phones.md)
 #   make test-host    complete host suite without private backups
+#   make -j test-power  power cuts and nearly full volumes on the three layouts, in shards
 #   make lib/libsieffs.a
 CC ?= cc
 CFLAGS ?= -std=c17 -O2 -g -Wall -Wextra -Werror -Wno-unused-parameter -Iinclude -Isrc
@@ -34,7 +35,7 @@ build/%.o: src/%.c include/sieffs.h src/sieffs_internal.h build/compile.flags
 build/test_bb build/sieffsimg build/bench build/sgold-pack: build/compile.flags
 
 .PHONY: test test-host test-phones bbtest
-test-host: test test-limits bbtest
+test-host: test test-limits test-power bbtest
 
 build/phone_profiles.h: tests/stock/profiles.json tests/phone_profiles.py
 	@mkdir -p build
@@ -126,6 +127,28 @@ test-journal:
 	@mkdir -p build
 	$(COMPILE) -fsanitize=address,undefined -fno-omit-frame-pointer -Itests $(SRC) tests/nor_sim.c tests/test_journal.c -o build/test_journal
 	ASAN_OPTIONS=detect_leaks=0 build/test_journal
+
+# Each shard is a target of its own, so that make -j runs them side by side.
+# POWER_SEEDS=n: random volumes per shard. One alone: build/test_power full LAYOUT SEED 1.
+POWER_SEEDS ?= 5
+POWER_CUTS := $(foreach p,0-2048 1-2048 2-1024 2-2048,$(foreach s,0 1 2 3,power-cuts-$p-$s))
+POWER_FULL := $(foreach l,0 1 2,$(foreach s,0 1 2,power-full-$l-$s))
+.PHONY: test-power power-damage $(POWER_CUTS) $(POWER_FULL)
+test-power: power-damage $(POWER_CUTS) $(POWER_FULL)
+
+build/test_power: $(SRC) include/sieffs.h src/sieffs_internal.h tests/nor_sim.c tests/nor_sim.h tests/test_power.c build/compile.flags
+	@mkdir -p build
+	$(COMPILE) -fsanitize=address,undefined -fno-omit-frame-pointer -Itests $(SRC) tests/nor_sim.c tests/test_power.c -o $@
+
+power-damage: build/test_power
+	ASAN_OPTIONS=detect_leaks=0 build/test_power damage
+
+$(POWER_CUTS): build/test_power
+	@ASAN_OPTIONS=detect_leaks=0 build/test_power cuts $(subst -, ,$(patsubst power-cuts-%,%,$@)) 4
+
+$(POWER_FULL): build/test_power
+	@set -- $(subst -, ,$(patsubst power-full-%,%,$@)); \
+	ASAN_OPTIONS=detect_leaks=0 build/test_power full $$1 $$(($$2 * $(POWER_SEEDS) + 1)) $(POWER_SEEDS)
 
 .PHONY: test-limits
 test-limits:

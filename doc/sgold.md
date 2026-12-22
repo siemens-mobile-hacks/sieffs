@@ -11,11 +11,13 @@ Supply one volume per mount, with blocks in the order of its firmware's
 address/length table. The read callback translates logical offsets to
 physical blocks. Program and erase callbacks may be NULL. By default the mount is
 read-only. It needs
-a readable configuration record, root header, root directory data and no
-pending record repairs. An ordinary mount refuses format, writes and metadata changes.
+a readable configuration record, root header and root directory data. An
+ordinary mount refuses format, writes and metadata changes.
 Open files with `SIEFFS_O_RDONLY`. Regular stat, directory traversal, file
 reads and seek use the existing public API. The reported capacity and free
-space estimate the stock volume's contents, not permission to write.
+space estimate the stock volume's contents, not permission to write. A
+volume a cut of power left in the middle of an edit can be read too, as the
+stock firmware reads it, and nothing is written.
 
 For the host tool run `make img`. For example, given a disposable S66 image
 with FFS_B at offset 260000 hex, four 128 KiB blocks and 1024-byte pieces:
@@ -45,17 +47,48 @@ zero-initialize the configuration, set `cfg.sgold_write = 1`, leave
 phone storage read-only. The write option is for copies and private volumes.
 Rebuild clients with the same public header as the library.
 
-A mount never issues writes or repairs. Check `vol.readonly` on return.
-For an existing volume, every block must be accounted for and no reclaim
-or record repair can be outstanding. A four-byte slot in the 80-byte journal
-is treated as completed only with a cleared state byte. The remaining
-suffix must be erased. The driver walks the root tree, checking ownership,
-links, piece lengths, stored name hashes, duplicate names and missing or
-unreachable records. A suspect journal or tree prevents edits and format.
-A record scan requiring repair fails the mount. These checks detect
-structural problems. They cannot detect all changes to file contents.
+Check `vol.readonly` on return. The driver walks the root tree, checking
+ownership, links, piece lengths, stored name hashes, duplicate names and
+missing or unreachable records. A four-byte slot in the 80-byte journal is
+treated as completed only with a cleared state byte, and what follows the
+last slot used must be erased. These checks detect structural problems.
+They cannot detect all changes to file contents.
 
-A move reserves room in the destination before unlinking the source.
+### After a cut of power
+
+A volume with nothing to repair is mounted without a write. When a writable
+mount finds what one interrupted operation leaves, it repairs it:
+
+| Found | Repair |
+| --- | --- |
+| an entry of the FIT whose write was cut, or two valid records of one id | as on the other layouts (W2, W4), and as the stock firmware does |
+| one block whose header is erased or cleared, from a cut erase or format | formatted |
+| a block being reclaimed | the reclaim is finished |
+| records nothing leads to, of one new or deleted file or empty directory | deleted |
+| whole parts nothing leads to, the first naming the last whole piece of a file as the one before it | linked to it again |
+| a link in a header or a part not all of whose bits were programmed | written whole, if exactly one part leads back to it |
+| an active move without its entry | the entry of the current header is installed, and the slot closed |
+| a move prepared but not active, or a slot only partly programmed | the slot is closed |
+
+Everything is decided first, on two scans that must agree, with reads made
+twice. Only then does the mount write. It checks the tree again at the end.
+Each repair leaves a volume the next mount can repair, so a cut during the
+mount costs nothing. `vol.mended` counts the repairs, and `vol.repairs` those
+of the FIT.
+
+Anything else leaves the volume read-only, or fails the mount, with nothing
+written, and prevents format: two headers nothing leads to, a directory with
+files nothing leads to, an entry without its header, a wrong name hash, a
+missing piece in the middle of a file, two blocks without a header or a block
+of another volume, or a journal operation of the stock's other than a move.
+If the flash refuses a repair, the volume is read-only until the next mount.
+The callbacks must therefore take writes during `sieffs_mount` already.
+
+### Edits
+
+A move reserves the room of every record it writes, and its slot in the
+destination, before anything changes. Without that room it fails with
+`SIEFFS_ERR_NOSPC` and the volume stays as it was.
 The writer prepares `FF 0B idLo idHi` in record 1, commits it by changing
 the state to `55`, clears the old slot, replaces the header and installs
 the new entry. On success it clears the state to zero or replaces the
@@ -64,10 +97,17 @@ the current header to recover the missing entry. Leaving the original
 slot in place can instead give a stale hash or a duplicate in another
 directory.
 
-SieFFS leaves the recovery write to stock firmware. An active `55 0B`
-operation may expose the missing entry in memory on a read-only mount
-when the parent has a free slot and the resulting tree passes validation.
-A partially prepared slot blocks writes even if its state is still `FF`.
+Stock firmware completes such a move at its boot, and so does a writable
+mount here. On a read-only mount an active `55 0B` operation exposes the
+missing entry in memory when the parent has a free slot and the resulting
+tree passes validation.
+
+A file has no size in its header, so a truncation cannot commit it there.
+The chain is ended first, then the last piece kept is cut, or deleted when
+nothing of it is kept, and the tail is deleted last. A mount that finds the
+tail whole after a full piece links it again, which gives the old file.
+Otherwise the file is the new one. Between the first two steps a read-only
+mount and the stock firmware read the pieces up to the cut.
 
 On a blank image an opted-in caller can use `sieffs_format` with 1024-
 or 2048-byte pieces. The usual create, write, seek, truncate, flush, close,
@@ -77,14 +117,14 @@ all characters are representable, otherwise 1F-prefixed UTF-8. The encoded
 name must fit 128 bytes before the NUL. Directory changes
 replace the 128-byte record. Unlike ELKA, file size comes from the linked
 pieces, so completed piece writes may be visible before close. Keep a
-separate original and discard the edited copy on any failed operation.
+separate original.
 
 The simulator tests both piece sizes, multi-record directories, file
-growth and truncation, reclamation, interrupted moves and refusal of
-unsafe edits. The tests verify that an interrupted move does not trigger
-automatic repairs and that a successful remount sees the file under exactly
-one name, including the last journal slot and a full destination directory. A damaged copy can instead mount read-only or fail to mount.
-This does not establish stock power-loss recovery or safe writes on a phone.
+growth and truncation, reclamation, and refusal of damaged volumes.
+`make test-power` cuts the power after every flash operation of file
+replacements, creations, appends, truncations, deletions, directory changes
+and moves, and again in the mount that repairs them. It requires a writable
+volume holding the state before or after each call.
 
 ## Interoperability with stock firmware
 
@@ -151,8 +191,7 @@ fixed to 1980-01-01. File permissions and timestamps are not imported.
 The builder produces a final logical snapshot for testing readers. It does
 not drive a device, patch a phone backup, issue NOR writes on mounted SGOLD
 volumes, replay a journal or emulate power cuts. Do not flash the result.
-The stock writer's interruption behavior and acceptance of rebuilt volumes
-on phones remain unverified. A separate in-memory test of an FFS_B snapshot
+The acceptance of rebuilt volumes on phones remains unverified. A separate in-memory test of an FFS_B snapshot
 matched 45 files through the independent node-sie-ffs reader.
 
 On S66, Ghidra shows the order in A1545E94–A1545F80. Record 0 (16 bytes)

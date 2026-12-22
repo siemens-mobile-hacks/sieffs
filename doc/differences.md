@@ -188,6 +188,20 @@ the stock firmware and node-sie-ffs read a volume the driver wrote.
   close with no gap left for the record its deletion writes, and nothing to reclaim either:
   the file stayed and could not be deleted (`tests`, "delete_room"). A volume an earlier
   driver left so stays so until something else frees a gap.
+- **A rename finds the room of all its records before it writes one.** It writes up to five:
+  the journal, the old entry's record, the header, and one or two of the new directory. Each is
+  placed on a copy of the blocks' fill first (`st_reserve`), reclaiming before the first write
+  if that helps. Without room for all the rename is refused (`SIEFFS_ERR_NOSPC`), with nothing
+  changed. Before, a rename refused after its journal record left the volume read-only, and at
+  the next mount the replay lacked the same room. The replay may now take the room kept for a
+  deletion, so volumes left like that recover. An SGOLD truncation reserves the same way.
+- **A rename writes what the file's writer holds first.** The rename replaces the header, and
+  a header at its old size with new pieces behind it left the volume read-only after a cut.
+  When that write fails, its error is the rename's and the file keeps its name.
+- **A reclaim cut in a copy goes on with that copy** (B4), as the firmware's does. The mount's
+  scan deleted the cut entry (W2), and the space it had taken of the block could be what the
+  reclaim lacked on a full volume: it then never finished. The copy is completed only if the
+  entry and the data can still become those of the first record left in the block.
 - **Time.** The driver stamps what it writes with the time the caller last gave
   (`sieffs_set_clock`); it has no clock. The FAT time word is the firmware's.
 - **Stock operation journal** (J1). The driver checks the first nonzero state in
@@ -225,6 +239,9 @@ the stock firmware and node-sie-ffs read a volume the driver wrote.
   marks a visited record. During the read-only walk, the first 4 KiB of scratch holds
   one pending bit per even record ID so deep directories need no recursive calls or
   repeated sweeps of the whole index.
+- **SGOLD has repairs of its own**, for its 16-bit records and its journal operation 0x0b
+  ([list](sgold.md#after-a-cut-of-power)). They accept less than `obj_check` does: what one
+  interrupted operation cannot explain leaves the volume read-only.
 - **Interrupted moves on ELKA and SGOLD2.** For a cross-directory move
   the driver first reserves a destination slot. It publishes the active
   op 4 in a replacement journal record, clears the source entry, rewrites

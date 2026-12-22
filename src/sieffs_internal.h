@@ -133,10 +133,11 @@ static inline uint32_t root_id(const sieffs_volume_t *v) {
 }
 int sg_open(sieffs_volume_t *, const char *, int, sieffs_file_t *);
 int sg_read(sieffs_file_t *, uint8_t *, uint32_t);
-int sg_check(sieffs_volume_t *);
+int sg_recover(sieffs_volume_t *);
 int sg_format(sieffs_volume_t *);
 int sg_hdr_read(const sieffs_volume_t *, uint32_t, sieffs_hdr_t *);
 int sg_hdr_write(sieffs_volume_t *, const sieffs_hdr_t *);
+uint32_t sg_hdr_size(const sieffs_volume_t *, const sieffs_hdr_t *);
 int sg_part_read(const sieffs_volume_t *, uint32_t, uint32_t *, uint32_t *);
 int sg_part_write(sieffs_volume_t *, uint32_t, uint32_t, uint32_t, uint16_t);
 int sg_encode(const sieffs_name_t *, uint8_t *);

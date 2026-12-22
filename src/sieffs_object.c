@@ -830,6 +830,24 @@ static int last_part(sieffs_volume_t *vol, uint32_t next, uint32_t size, part_t 
 	return SIEFFS_OK;
 }
 
+/* Deletes the parts from DROP on and their data. What a failure leaves nothing leads to any more:
+ * it is the next mount's to delete. */
+static int drop_parts(sieffs_volume_t *vol, uint32_t drop) {
+	part_t p;
+	int r = SIEFFS_OK;
+	for (uint32_t k = 0; k < 0x10000 && drop <= ID_MAX && !r; k++) {
+		int pr = part_read(vol, drop, &p);
+		/* A part that is not there ends the chain; one that does not read hides the rest. */
+		if (pr)
+			return pr == SIEFFS_ERR_IO ? pr : SIEFFS_OK;
+		r = delete_if_present(vol, p.id + 1);
+		if (!r)
+			r = delete_if_present(vol, p.id);
+		drop = p.next;
+	}
+	return r;
+}
+
 /*
  * Ends a file's chain at SIZE, its header written with that size and the chain as it will be: the
  * last kept part, LAST (last_part()), ends the chain; the parts after it and their data go, from
@@ -838,7 +856,6 @@ static int last_part(sieffs_volume_t *vol, uint32_t next, uint32_t size, part_t 
 static int chain_end(sieffs_volume_t *vol, uint32_t hdr_id, uint32_t old_next, uint32_t size, const part_t *last) {
 	uint32_t pieces = (size + vol->chunk_size - 1) >> vol->chunk_shift, drop = old_next, last_data = hdr_id + 1;
 	rec_loc_t loc;
-	part_t p;
 	int r = SIEFFS_OK;
 	if (pieces >= 2) {
 		drop = last->next;
@@ -848,29 +865,12 @@ static int chain_end(sieffs_volume_t *vol, uint32_t hdr_id, uint32_t old_next, u
 			put32(b, last->id);
 			put32(b + 4, last->prev);
 			put32(b + 8, ID_NONE);
-			r = vol->layout == SIEFFS_LAYOUT_SGOLD ? sg_part_write(vol, last->id, last->prev, 0, 0) :
-			    st_write_record(vol, last->id, b, PART_SIZE);
+			r = st_write_record(vol, last->id, b, PART_SIZE);
 			if (r)
 				return r;
 		}
 	}
-	/* What nothing leads to any more is the next mount's to delete when this stops. */
-	for (uint32_t k = 0; k < 0x10000 && drop <= ID_MAX && !r; k++) {
-		int pr = part_read(vol, drop, &p);
-		if (pr) {
-			/* A part that is not there ends the chain; one that does not read hides the rest. */
-			r = pr == SIEFFS_ERR_IO ? pr : SIEFFS_OK;
-			break;
-		}
-		r = st_locate(vol, p.id + 1, &loc);
-		if (!r)
-			r = st_delete_record(vol, &loc);
-		else if (r == SIEFFS_ERR_NOENT)
-			r = SIEFFS_OK;
-		if (!r && !(r = st_locate(vol, p.id, &loc)))
-			r = st_delete_record(vol, &loc);
-		drop = p.next;
-	}
+	r = drop_parts(vol, drop);
 	if (r)
 		return r;
 	r = st_locate(vol, last_data, &loc);
@@ -893,6 +893,59 @@ static int chain_end(sieffs_volume_t *vol, uint32_t hdr_id, uint32_t old_next, u
 }
 
 /*
+ * SGOLD has no size in the header: the pieces are the size, so no header can commit a shorter file
+ * before its chain is cut. The chain is ended first, and the last piece kept is cut next. Until
+ * then the parts after it are all there and the mount links them again (sg_recover()). A piece
+ * cut short or gone, or with a whole piece the first part deleted, is the shorter file's. The
+ * stock firmware reads the file at every step: with a truncated piece in the middle of a chain it
+ * would not. Everything is placed before anything changes.
+ */
+static int sg_shrink(sieffs_file_t *file, sieffs_hdr_t *hdr, uint32_t size, const part_t *last) {
+	sieffs_volume_t *vol = file->vol;
+	uint32_t pieces = (size + vol->chunk_size - 1) >> vol->chunk_shift, n = 0;
+	uint32_t holder = pieces < 2 ? hdr->id : last->id, tail = pieces < 2 ? hdr->next : last->next;
+	uint32_t keep = pieces ? size - (pieces - 1) * vol->chunk_size : 0;
+	rec_need_t need[3];
+	rec_loc_t data, loc;
+	int r = st_locate(vol, holder + 1, &data), cut = !r && data.size > keep;
+	if (r && r != SIEFFS_ERR_NOENT)
+		return r;
+	hdr->time = vol->time;
+	if (pieces < 2)
+		hdr->next = ID_NONE;
+	need[n++] = (rec_need_t){hdr->id, sg_hdr_size(vol, hdr)};
+	if (pieces >= 2 && tail != ID_NONE) {
+		if ((r = st_locate(vol, holder, &loc)))
+			return r;
+		need[n++] = (rec_need_t){holder, loc.size};
+	}
+	if (cut && keep)
+		need[n++] = (rec_need_t){holder + 1, keep};
+	if ((r = st_reserve(vol, need, n)) || (r = obj_hdr_write(vol, hdr)) ||
+	    (pieces >= 2 && tail != ID_NONE && (r = sg_part_write(vol, holder, last->prev, 0, 0))))
+		return r;
+	if (cut) {
+		/* A reclaim for the reservation can have moved the piece. */
+		r = st_locate(vol, holder + 1, &data);
+		if (!r && keep)
+			r = st_read_record(vol, &data, 0, vol->scratch, keep);
+		if (!r)
+			r = keep ? st_write_record(vol, holder + 1, vol->scratch, keep) : st_delete_record(vol, &data);
+		if (r) {
+			/* The ended chain is the next mount's to link again. */
+			if (tail != ID_NONE)
+				vol->readonly = 1;
+			return r;
+		}
+	}
+	file->trunc = 0;
+	file->next = hdr->next;
+	file->size = size;
+	file->dirty = 0;
+	return tail == ID_NONE ? SIEFFS_OK : drop_parts(vol, tail);
+}
+
+/*
  * Cuts a file down on the flash, to a shorter size: the header first, with the chain as it will
  * be, then the end of that chain, then the records nothing leads to any more. A cut of power
  * leaves the short file, or a short file with records to reclaim, which the next mount ends as
@@ -911,6 +964,8 @@ static int shrink(sieffs_file_t *file, sieffs_hdr_t *hdr, uint32_t size) {
 	r = last_part(vol, old_next, size, &last);
 	if (r)
 		return r;
+	if (vol->layout == SIEFFS_LAYOUT_SGOLD)
+		return sg_shrink(file, hdr, size, &last);
 	hdr->size = size;
 	hdr->time = vol->time;
 	hdr->next = size > vol->chunk_size ? old_next : ID_NONE;

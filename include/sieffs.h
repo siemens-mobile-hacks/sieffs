@@ -225,6 +225,9 @@ typedef struct sieffs_volume {
 	} names[4];
 	/* Virtual entry during validated journal replay and read-only inspection. */
 	struct sieffs_name_hint replay;
+	/* SGOLD: the record whose link a cut tore or kept from being written, 0 for none, and the
+	 * part it leads to, until the mount writes it. */
+	uint16_t torn_holder, torn_part;
 	uint32_t name_next;
 	uint8_t *scratch;
 	/* The handles open for writing: a file has one at most. */
@@ -366,9 +369,10 @@ void sieffs_set_clock(sieffs_volume_t *vol, uint32_t fat_time);
  * missing pieces, other outstanding repairs or open stock writers.
  * An unresolved or malformed stock journal keeps the volume read only,
  * including format. No FIT or object repairs precede the journal check.
- * SGOLD never repairs on mount. It is read only unless cfg->sgold_write
- * is set, cfg->readonly is clear and the caller supplies both write callbacks.
- * See doc/sgold.md for the additional checks before permitting edits.
+ * SGOLD is read only unless cfg->sgold_write is set, cfg->readonly is clear and
+ * the caller supplies both write callbacks. With writes requested the mount repairs
+ * what one interrupted operation explains and leaves anything else read only, so the
+ * callbacks must take writes during the mount already. See doc/sgold.md.
  */
 int sieffs_mount(sieffs_volume_t *vol, const sieffs_flash_t *flash, const sieffs_config_t *cfg);
 /* Writes what the writers hold and closes every handle. SIEFFS_ERR_ROFS when a volume that went
@@ -415,7 +419,9 @@ int sieffs_unlink(sieffs_volume_t *vol, const char *path);
 int sieffs_mkdir(sieffs_volume_t *vol, const char *path);
 int sieffs_rmdir(sieffs_volume_t *vol, const char *path);
 /* Moves or renames within the volume, as the firmware does (D1): a name that is taken is refused,
- * SIEFFS_ERR_EXIST (ISDIR or NOTDIR when one of the two is a directory and the other not). */
+ * SIEFFS_ERR_EXIST (ISDIR or NOTDIR when one of the two is a directory and the other not).
+ * What the file's writer holds is written first. The room of every record of the rename is found
+ * before the first is written: SIEFFS_ERR_NOSPC leaves the volume as it was. */
 int sieffs_rename(sieffs_volume_t *vol, const char *from, const char *to);
 int sieffs_stat(sieffs_volume_t *vol, const char *path, sieffs_stat_t *st);
 int sieffs_set_time(sieffs_volume_t *vol, const char *path, uint32_t fat_time);

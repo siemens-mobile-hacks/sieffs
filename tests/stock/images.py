@@ -61,7 +61,7 @@ def exercise(src, data, digest, platform, volume, tmp):
                     f"{cmd[1]} still present or unreadable: {r.stderr[:160]!r}")
             return
         if refused:
-            require(r.returncode == 1 and b"mount -> -2" in r.stderr, "expected damaged mount refusal")
+            require(r.returncode == 1 and b"mkdir -> -9" in r.stderr, "expected a read-only damaged volume")
             return
         require(r.returncode == 0, f"{cmd[0]} failed ({r.returncode}): {r.stderr[:160]!r}")
         if edit and layout == "SGOLD":
@@ -71,7 +71,7 @@ def exercise(src, data, digest, platform, volume, tmp):
     if digest == CX75_INCOMPLETE and name == "FFS":
         # This image contains only 71 usable Data blocks. Never silently format it.
         before = sha256(logical.read_bytes()).digest()
-        run("info", original=True, refused=True)
+        require(b"formatted 1 readonly 1" in run("info", original=True), "damaged volume not read only")
         run("mkdir", "/check", edit=True, refused=True)
         require(not other.exists() and sha256(logical.read_bytes()).digest() == before, "refusal wrote data")
         return "expected refusal of incomplete Data"

@@ -42,7 +42,7 @@ then rename populated folders and check that child file IDs remain stable.
 The original tree and input SHA-256 must still match.
 
 CX75 v13 Data has 71 usable blocks and fails the mount integrity check.
-The test expects refusal without edits for this exact input. The three
+The test expects a read-only volume, and no edits, for this exact input. The three
 [embedded NUL names](../../doc/differences.md) are tracked by digest and
 path. Every other rejected volume and file read failure fails the suite.
 
@@ -112,8 +112,7 @@ to QEMU. Ready screens and file comparisons stay enabled.
   left; and after the driver's mount and one more file, when the phone must read what the driver
   reads. SGOLD uses a test-only cut injector that emits a new file.
   The public CLI still refuses to combine SGOLD output and cut injection.
-  When SGOLD refuses an interrupted edit, the test checks that the refusal
-  preserved the image and compares the recovered stock view after boot.
+  The driver must read and repair every cut on SGOLD as on the other layouts.
   For deletes and moves it also requires a complete old or new file tree.
   The move to `/c` checks the root listing and reads the destination as a
   file. A listed file that fails OBEX GET always fails the comparison.

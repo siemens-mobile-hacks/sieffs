@@ -1,6 +1,7 @@
 /* SPDX-License-Identifier: MIT */
 /* Disposable, word-programmed NOR. Exercise the public API, then interrupt
- * each operation of a rename and verify that mount never writes. */
+ * each operation of a rename: a read-only mount shows the move as done or
+ * not done without a write, and a writable one completes it. */
 #include <assert.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -76,16 +77,16 @@ static void cuts(const char *dest, unsigned off) {
 			assert(v.readonly && sieffs_format(&v) == SIEFFS_ERR_ROFS);
 			assert(ops == sim.ops);
 		}
-		r = sieffs_mount(&v, &sim.flash, &cfg);
-		assert(ops == sim.ops && !sim.failed);
-		if (r)
-			continue;
+		cfg.readonly = 1;
+		assert(!sieffs_mount(&v, &sim.flash, &cfg) && v.readonly);
+		cfg.readonly = 0;
 		assert(!st_locate(&v, 1, &loc) && !st_read_record(&v, &loc, 0, journal, 80));
-		int old = !sieffs_stat(&v, "keep", &st);
+		int old = !sieffs_stat(&v, "keep", &st), pending = 0;
 		assert(old != !sieffs_stat(&v, dest, &st));
 		check(old ? "keep" : dest, "contents", 8);
 		if (journal[off + 1] == 0x0b && journal[off]) {
-			assert(v.readonly && (journal[off + 2] | journal[off + 3] << 8) == (int)h.id);
+			assert((journal[off + 2] | journal[off + 3] << 8) == (int)h.id);
+			pending = 1;
 			if (journal[off] == 0xff) {
 				assert(old && !v.replay.child);
 				prepared++;
@@ -95,15 +96,15 @@ static void cuts(const char *dest, unsigned off) {
 				projected += v.replay.child == h.id;
 			}
 		}
-		if (v.readonly) {
-			assert(sieffs_format(&v) == SIEFFS_ERR_ROFS);
-			assert(sieffs_mkdir(&v, "z") == SIEFFS_ERR_ROFS && ops == sim.ops);
-			cfg.readonly = 1;
-			assert(!sieffs_mount(&v, &sim.flash, &cfg) && v.readonly);
-			cfg.readonly = 0;
-			check(old ? "keep" : dest, "contents", 8);
-		}
-		assert(ops == sim.ops);
+		assert(sieffs_format(&v) == SIEFFS_ERR_ROFS);
+		assert(sieffs_mkdir(&v, "z") == SIEFFS_ERR_ROFS && ops == sim.ops && !sim.failed);
+		assert(!sieffs_mount(&v, &sim.flash, &cfg) && !v.readonly && !sim.failed);
+		assert(!pending || (v.mended && sim.ops > ops));
+		assert(!st_locate(&v, 1, &loc) && !st_read_record(&v, &loc, 0, journal, 80));
+		assert(!journal[off] || journal[off + 1] == 0xff);
+		assert(old == !sieffs_stat(&v, "keep", &st) && old != !sieffs_stat(&v, dest, &st));
+		check(old ? "keep" : dest, "contents", 8);
+		reopen();
 	}
 	assert(prepared && active && projected);
 	memcpy(sim.data, saved, sim.size);
@@ -143,26 +144,32 @@ static void pending_slot(unsigned bs) {
 	uint8_t *entry = sim.data + loc.block * bs + loc.data + slot * 4;
 	assert(!st_locate(&v, 1, &loc));
 	uint8_t *op = sim.data + loc.block * bs + loc.data;
-	uint8_t saved[4];
-	memcpy(saved, entry, 4);
+	uint8_t *saved = malloc(sim.size), *left = malloc(sim.size);
+	assert(saved && left);
+	memcpy(saved, sim.data, sim.size);
 	memcpy(op, (uint8_t[]){0x55, 0x0b, (uint8_t)h.id, (uint8_t)(h.id >> 8)}, 4);
-	long ops = sim.ops;
-	for (unsigned i = 0; i < 2; ++i) {
-		cfg.readonly = i;
-		for (unsigned k = 0; k < 2; ++k) {
-			memset(entry, k ? 0xff : 0, 4);
-			assert(!sieffs_mount(&v, &sim.flash, &cfg) && v.readonly && v.replay.child == h.id);
-			check("keep", "contents", 8);
-			entry[2] ^= 1;
-			assert(!sieffs_mount(&v, &sim.flash, &cfg) && v.readonly && !v.replay.child);
+	for (unsigned k = 0; k < 2; ++k) {
+		memset(entry, k ? 0xff : 0, 4);
+		memcpy(left, sim.data, sim.size);
+		for (unsigned i = 0; i < 2; ++i) {
 			sieffs_stat_t st;
+			long ops = sim.ops;
+			entry[2] ^= 1;
+			cfg.readonly = i;
+			assert(!sieffs_mount(&v, &sim.flash, &cfg) && v.readonly && !v.replay.child);
 			assert(sieffs_stat(&v, "keep", &st) == SIEFFS_ERR_NOENT);
 			assert(sieffs_format(&v) == SIEFFS_ERR_ROFS && sim.ops == ops);
+			entry[2] ^= 1;
+			assert(!sieffs_mount(&v, &sim.flash, &cfg) && v.readonly == i);
+			assert(i ? v.replay.child == h.id && sim.ops == ops : v.mended && !op[0]);
+			check("keep", "contents", 8);
+			cfg.readonly = 0;
+			memcpy(sim.data, left, sim.size);
 		}
 	}
-	cfg.readonly = 0;
-	memcpy(entry, saved, 4);
-	memset(op, 0xff, 4);
+	memcpy(sim.data, saved, sim.size);
+	free(saved);
+	free(left);
 	reopen();
 }
 
@@ -210,9 +217,15 @@ static void run(unsigned chunk, unsigned bs, unsigned nb) {
 	journal[2] = 12;
 	journal[3] = 0;
 	reopen();
-	journal[7] = 0;
+	journal[5] = 0;
 	refuse();
-	journal[7] = 0xff;
+	journal[5] = 0xff;
+	/* A prepared move whose program stopped after the high byte of its id. */
+	journal[7] = 0;
+	assert(!sieffs_mount(&v, &sim.flash, &cfg) && !v.readonly && v.mended);
+	assert(!st_locate(&v, 1, &loc));
+	journal = sim.data + loc.block * bs + loc.data;
+	reopen();
 	cfg.readonly = 1;
 	refuse();
 	cfg.readonly = 0;
@@ -273,7 +286,7 @@ static void run(unsigned chunk, unsigned bs, unsigned nb) {
 		snprintf(path, sizeof(path), "x/item%u", i);
 		put(path, "", 0);
 		if (nb == NB && i == 30)
-			cuts("x/moved", 12);
+			cuts("x/moved", 16);
 	}
 	reopen();
 	assert(sieffs_rmdir(&v, "x") == SIEFFS_ERR_NOTEMPTY);

@@ -20,5 +20,5 @@ For split volumes use the verified block list for that exact image as
 [described here](sgold.md). An edit requires exactly one hexadecimal
 offset per block. Blocks must be disjoint and entirely within the image.
 Compare the original and edited file trees before using an output in the
-emulator. Do not flash the output to a phone. A successful host round trip
-does not establish how the stock firmware handles interrupted operations.
+emulator. Do not flash the output to a phone. If the input was left in the
+middle of an edit, the output also holds [the mount's repairs](sgold.md).

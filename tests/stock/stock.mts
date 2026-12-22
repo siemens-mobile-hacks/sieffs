@@ -352,8 +352,9 @@ const DRIVER_OPS: Record<string, (v: Volume) => string[]> = {
     gc:      () => ["gc"],
 };
 
-// SGOLD deliberately refuses a torn journal instead of replaying it. On
-// refusal, require stock to recover and compare the post-boot contents.
+// The driver refuses an SGOLD volume whose journal holds an operation of the
+// stock's other than a move. On refusal, require stock to recover and compare
+// the post-boot contents. A cut of the driver's own work is never refused.
 function cutView(v: Volume, image: string, dirs: string[]): View | undefined {
     if (v.offsets) {
         const result = tool(v, image, ["info"], { SIEFFSIMG_RO: "1" });
@@ -403,8 +404,8 @@ async function driverCuts(v: Volume): Promise<void> {
             }
         }
         const probe = fresh(v, `driver-${op}-probe`, seed);
-        // A refused torn mount gives us no driver view. Check both possible
-        // complete outcomes independently so two broken views can't agree.
+        // Check both possible complete outcomes independently so two broken
+        // views can't agree.
         const allowed: View[] = [];
         if (["rm", "mv", "mvdir", "folder"].includes(op)) {
             const old: View = new Map([...files].map(([name, data]) => [name, digest(data)]));
@@ -440,12 +441,7 @@ async function driverCuts(v: Volume): Promise<void> {
             cases.push(phoneCase(v, phoneFirst, `${v.phone.device} ${op} cut after ${j}, the phone first`, asCut, true, dirs, allowed));
             // The driver first: its mount repairs, and it writes a file
             const after = tool(v, cut, ["put", "/t/after", local("after", bytes("after", 100))]);
-            if (v.offsets && after.status === 1 && /(?:mount -> -(?:2|9)|open -> -9)\b/.test(after.err)) {
-                check(fs.readFileSync(cut).equals(fs.readFileSync(phoneFirst)), op + " refusal changed image");
-                console.log(op + " cut " + j + ": SGOLD refused further writes");
-                continue;
-            }
-            check(asCut !== undefined, op + " accepted an edit on an unreadable directory");
+            check(asCut !== undefined, `${v.phone.device} ${op} cut after ${j}: read only, the driver cannot read the cut volume`);
             must(after, "put /t/after");
             const written = new Map(dirs.flatMap(d => [...driverView(v, cut, d)]));
             check(written.get("/t/after") === `100 ${fnv(bytes("after", 100)).toString(16).padStart(8, "0")}`, `${op} cut after ${j}: the driver wrote /t/after`);
