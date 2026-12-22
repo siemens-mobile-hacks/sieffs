@@ -732,6 +732,18 @@ int sieffs_rmdir(sieffs_volume_t *vol, const char *path) {
 	return remove_object(vol, data_id, slot, &hdr);
 }
 
+/* A file's writer can have linked pieces the header does not count yet. A move replays only over
+ * a file that is whole, so what the writer has goes to the flash first, and HDR is read again. */
+static int flush_writer(sieffs_volume_t *vol, sieffs_hdr_t *hdr) {
+	for (uint32_t i = 0; i < SIEFFS_WRITERS; i++) {
+		if (!vol->writers[i] || vol->writers[i]->id != hdr->id)
+			continue;
+		int r = obj_flush(vol->writers[i]);
+		return r ? r : obj_hdr_read(vol, hdr->id, hdr);
+	}
+	return SIEFFS_OK;
+}
+
 int sieffs_rename(sieffs_volume_t *vol, const char *from, const char *to) {
 	path_t pt;
 	sieffs_hdr_t hdr;
@@ -775,6 +787,8 @@ int sieffs_rename(sieffs_volume_t *vol, const char *from, const char *to) {
 	if (r == SIEFFS_OK && target.id == hdr.id) {
 		if (nm_identical(&hdr.name, &pt.name))
 			return SIEFFS_OK;
+		if ((r = flush_writer(vol, &hdr)))
+			return r;
 		target = hdr;
 		target.name = pt.name;
 		if (vol->layout == SIEFFS_LAYOUT_SGOLD)
@@ -790,6 +804,8 @@ int sieffs_rename(sieffs_volume_t *vol, const char *from, const char *to) {
 	} else if (pending_name(vol, pt.dir, &pt.name)) {
 		return SIEFFS_ERR_EXIST;
 	}
+	if ((r = flush_writer(vol, &hdr)))
+		return r;
 	if (vol->layout == SIEFFS_LAYOUT_SGOLD) {
 		target = hdr;
 		target.parent = pt.dir;
