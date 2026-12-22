@@ -148,6 +148,12 @@ the stock firmware and node-sie-ffs read a volume the driver wrote.
   byte. A difference or a split replacement takes the usual truncation path. A power cut
   can leave the old file, an empty file or committed new data. Each writer buffers one
   piece. Bytes waiting for a later write stay at their final offsets in that buffer.
+- **Lost data is an error.** Reading a piece whose record is gone, or shorter than the file's
+  size says, gives `SIEFFS_ERR_IO`. The firmware refuses such a file. The driver used to
+  read zeros, which made a damaged file look whole in a copy. Reading goes on after a seek past
+  the piece, and writing the whole piece again mends the file.
+- **Control characters in names.** The driver gives nothing a name with one, but a phone's own
+  files can have them (a CX70 has a `7F`): these are listed, opened, renamed and deleted.
 - **Names with a NUL unit.** A name is stored without a terminator (F6), so it can hold a NUL
   unit. Three reference images store `/System/Dex/inbox.lst` with ten UTF-16 units,
   including a NUL at index nine. Active header IDs are 12904 on EL71 v45, 1816
@@ -186,8 +192,10 @@ the stock firmware and node-sie-ffs read a volume the driver wrote.
   room of the refused record and of a directory record (2,688 bytes on ELKA for a piece of
   2048, 2,368 on SGOLD2). Before, an upload refused on a full volume could be listed by its
   close with no gap left for the record its deletion writes, and nothing to reclaim either:
-  the file stayed and could not be deleted (`tests`, "delete_room"). A volume an earlier
-  driver left so stays so until something else frees a gap.
+  the file stayed and could not be deleted (`tests`, "delete_room"). A reclaim can still use
+  the gap up with the records it moves, and a volume the firmware filled never had one. The
+  deletion then clears its entry in place, the hash before the id, as the firmware does, and a
+  cut between the two is the next mount's to end (`tests/test_found.c`).
 - **A rename finds the room of all its records before it writes one.** It writes up to five:
   the journal, the old entry's record, the header, and one or two of the new directory. Each is
   placed on a copy of the blocks' fill first (`st_reserve`), reclaiming before the first write
@@ -215,7 +223,11 @@ the stock firmware and node-sie-ffs read a volume the driver wrote.
   new file another writer had not linked yet, take no part in the link
   and don't block it: the journal ends and `obj_check` mends them. At slot
   19 the driver
-  replaces the journal with an erased record. Other pending operations,
+  replaces the journal with an erased record. Op 11, a write of a file, is undone like at the
+  firmware's boot while record 2 does not say `33CC`: the new pieces nothing leads to yet are
+  deleted, record 4 no longer lists them, the file gets the size of the pieces it has, record 2
+  goes and the slot is closed. A power cut in the WAP inbox's writes leaves this: 5 of 39 S75 and
+  SL75 backups had it. With `33CC` it is left to the firmware. Other pending operations,
   conflicting names, missing space for a link, record 2 and inconsistent
   data leave the volume read-only. A writer in record 4 blocks replay if
   it owns the target or if its file chain disagrees with its stored size.

@@ -106,10 +106,12 @@ static int holds_objects(const sieffs_volume_t *vol) {
 	return 0;
 }
 
+enum { JOURNAL_IDLE, JOURNAL_PENDING, JOURNAL_WRITE };
+
 /* Stock J1 scans to the first nonzero state. Only an erased next slot is
  * idle. A torn begin, malformed record, or unknown operation belongs to
  * stock. A volume formatted only as far as the block headers has no journal. */
-static int journal_pending(sieffs_volume_t *vol, uint32_t *rename, unsigned *offset) {
+static int journal_pending(sieffs_volume_t *vol, uint32_t *target, unsigned *offset) {
 	rec_loc_t loc;
 	uint8_t buf[160];
 	int r = st_locate(vol, 1, &loc);
@@ -124,10 +126,12 @@ static int journal_pending(sieffs_volume_t *vol, uint32_t *rename, unsigned *off
 		for (unsigned j = i + 8; j < sizeof(buf); j++)
 			if (buf[j] != 0xFF)
 				return 1;
-		if (word == 0x00043333u && rename) {
-			*rename = get32(buf + i + 4);
+		if ((word == 0x00043333u || word == 0x000B3333u) && target) {
+			*target = get32(buf + i + 4);
 			*offset = i;
 		}
+		if (word == 0x000B3333u)
+			return JOURNAL_WRITE;
 		return word != ID_NONE || get32(buf + i + 4) != ID_NONE;
 	}
 	return 1; /* stock rewrites the journal instead of clearing slot 19 */
@@ -167,11 +171,14 @@ static int journal_end(sieffs_volume_t *vol, unsigned offset) {
 	return !journal_pending(vol, NULL, NULL);
 }
 
-static int replay_rename(sieffs_volume_t *vol, uint32_t id, unsigned offset, int write) {
+static int replay(sieffs_volume_t *vol, uint32_t id, unsigned offset, int write) {
 	uint32_t check_id = 0;
 	unsigned check_offset = 0;
-	if (!journal_ready(vol, id) || !journal_pending(vol, &check_id, &check_offset) ||
-	    check_id != id || check_offset != offset || !obj_replay_rename(vol, id, write))
+	int op = journal_pending(vol, &check_id, &check_offset);
+	if (check_id != id || check_offset != offset)
+		return 0;
+	if (op == JOURNAL_WRITE ? !obj_undo_write(vol, id, write)
+	                        : !journal_ready(vol, id) || !obj_replay_rename(vol, id, write))
 		return 0;
 	return !write || journal_end(vol, offset);
 }
@@ -234,7 +241,7 @@ int sieffs_mount(sieffs_volume_t *vol, const sieffs_flash_t *flash, const sieffs
 	sieffs_hdr_t root;
 	uint8_t b[8];
 	rec_loc_t loc;
-	uint32_t gen, rename = 0;
+	uint32_t gen, target = 0;
 	unsigned offset = 0;
 	int r, damaged = 0, scan_damaged, refused = 0, pending = 0;
 
@@ -286,7 +293,7 @@ int sieffs_mount(sieffs_volume_t *vol, const sieffs_flash_t *flash, const sieffs
 	 * unlisted file, so ordinary writes could reuse its name or id. */
 	if ((!r || r == SIEFFS_ERR_ROFS) && vol->nformatted && vol->layout != SIEFFS_LAYOUT_SGOLD) {
 		vol->verify_reads = 1;
-		pending = journal_pending(vol, &rename, &offset);
+		pending = journal_pending(vol, &target, &offset);
 		vol->verify_reads = 0;
 		if (pending)
 			vol->cfg.readonly = 1; /* also guard explicit format */
@@ -385,15 +392,16 @@ int sieffs_mount(sieffs_volume_t *vol, const sieffs_flash_t *flash, const sieffs
 	if (vol->read_errors)
 		vol->readonly = 1;
 	/* A valid op 4 with one unlinked header can be viewed without
-	 * mutation. Complete any interrupted FIT updates only after a
-	 * second scan and validation of that projected tree. */
-	if (pending && rename && !damaged && !refused && !vol->read_errors) {
+	 * mutation. An op 11 not committed yet is undone. Complete any
+	 * interrupted FIT updates only after a second scan and validation
+	 * of that projected tree. */
+	if (pending && target && !damaged && !refused && !vol->read_errors) {
 		uint32_t records = vol->nrecords, formatted = vol->nformatted, resume = vol->resume;
 		vol->verify_reads = 1;
 		vol->readonly = 0;
 		r = st_scan(vol, 0);
 		int valid = !r && vol->resume == resume && vol->nrecords == records &&
-		            vol->nformatted == formatted && replay_rename(vol, rename, offset, 0);
+		            vol->nformatted == formatted && replay(vol, target, offset, 0);
 		/* Like obj_check, count work found even if a flash write fails. */
 		if (valid)
 			vol->mended++;
@@ -413,14 +421,14 @@ int sieffs_mount(sieffs_volume_t *vol, const sieffs_flash_t *flash, const sieffs
 			}
 			if (!r && !vol->read_errors && !vol->readonly && vol->resume == 0xFFFF &&
 			    vol->nrecords == records && vol->nformatted == formatted &&
-			    replay_rename(vol, rename, offset, 1)) {
+			    replay(vol, target, offset, 1)) {
 				pending = 0;
 				vol->cfg.readonly = 0;
 			} else {
 				valid = 0;
 			}
 		}
-		vol->readonly = pending;
+		vol->readonly = pending != 0;
 		vol->verify_reads = 0;
 		if (!valid && (st_scan(vol, 0) || !vol->nformatted))
 			return mount_failed(vol, SIEFFS_ERR_IO);
@@ -612,6 +620,8 @@ int sieffs_open(sieffs_volume_t *vol, const char *path, int flags, uint8_t *piec
 			return r;
 		if (!(flags & SIEFFS_O_CREAT))
 			return SIEFFS_ERR_NOENT;
+		if (!obj_valid_name(&p.name))
+			return SIEFFS_ERR_INVAL;
 		if (vol->layout == SIEFFS_LAYOUT_SGOLD && sg_encode(&p.name, NULL) < 0)
 			return SIEFFS_ERR_NAMETOOLONG;
 		if (writing) {
@@ -799,6 +809,8 @@ int sieffs_rename(sieffs_volume_t *vol, const char *from, const char *to) {
 	 * under another case of its name takes that case: its header alone is written anew, as its
 	 * entry's hash folds case (F7). */
 	sieffs_hdr_t target;
+	if (!obj_valid_name(&pt.name))
+		return SIEFFS_ERR_INVAL;
 	r = lookup(vol, &pt, &target, NULL, NULL, &spot);
 	if (r == SIEFFS_OK && target.id == hdr.id) {
 		if (nm_identical(&hdr.name, &pt.name))

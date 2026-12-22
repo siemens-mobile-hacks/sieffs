@@ -14,17 +14,23 @@ static int forbidden(uint16_t c) {
 	}
 }
 
-/* Whether a name is one the firmware takes: not empty, not too long (F5), no control character
- * and none of the characters the firmware refuses (D2). */
-int obj_valid_name(const sieffs_name_t *name) {
+/* Whether a name can be one on the flash: not empty, not too long (F5) and none of the characters
+ * the firmware refuses (D2). A phone's own files can have control characters in theirs. */
+int obj_readable_name(const sieffs_name_t *name) {
 	if (!name->len || name->len > SIEFFS_NAME_MAX)
 		return 0;
-	for (uint32_t i = 0; i < name->len; i++) {
-		uint16_t c = name->units[i];
-		if (c < 0x20 || c == 0x7F || forbidden(c))
+	for (uint32_t i = 0; i < name->len; i++)
+		if (forbidden(name->units[i]))
 			return 0;
-	}
 	return 1;
+}
+
+/* Whether the driver gives something the name: a readable one with no control character. */
+int obj_valid_name(const sieffs_name_t *name) {
+	for (uint32_t i = 0; i < name->len; i++)
+		if (name->units[i] < 0x20 || name->units[i] == 0x7F)
+			return 0;
+	return obj_readable_name(name);
 }
 
 /* UTF-8 to UTF-16: a unit per code point below 0x10000, a surrogate pair above. */

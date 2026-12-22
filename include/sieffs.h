@@ -228,6 +228,11 @@ typedef struct sieffs_volume {
 	/* SGOLD: the record whose link a cut tore or kept from being written, 0 for none, and the
 	 * part it leads to, until the mount writes it. */
 	uint16_t torn_holder, torn_part;
+	/* SGOLD: the directory record with an entry a cut left half cleared, 0 for none, and its slot. */
+	uint16_t torn_data;
+	uint8_t torn_slot;
+	/* The file whose interrupted write the mount undoes: its header can be ahead of its chain. */
+	uint16_t rewriting;
 	uint32_t name_next;
 	uint8_t *scratch;
 	/* The handles open for writing: a file has one at most. */

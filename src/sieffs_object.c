@@ -658,7 +658,7 @@ int resolve(sieffs_volume_t *vol, const char *path, path_t *p) {
 		r = nm_from_utf8_n(s, (uint32_t)(e - s), &p->name);
 		if (r)
 			return r;
-		if (!obj_valid_name(&p->name))
+		if (!obj_readable_name(&p->name))
 			return SIEFFS_ERR_INVAL;
 		while (*e == '/')
 			e++;
@@ -716,6 +716,8 @@ int create(sieffs_volume_t *vol, const path_t *p, uint16_t attr, sieffs_hdr_t *h
 		return r;
 	if (r || pending_name(vol, p->dir, &p->name))
 		return SIEFFS_ERR_EXIST;
+	if (!obj_valid_name(&p->name))
+		return SIEFFS_ERR_INVAL;
 	if (vol->layout == SIEFFS_LAYOUT_SGOLD && sg_encode(&p->name, NULL) < 0)
 		return SIEFFS_ERR_NAMETOOLONG;
 	hdr->id = obj_new_id(vol);
@@ -749,12 +751,16 @@ int create(sieffs_volume_t *vol, const path_t *p, uint16_t attr, sieffs_hdr_t *h
 
 /* Removes a file or an empty directory whose entry is at data_id and slot (lookup()): its entry
  * first, so that nothing leads to its records, then the records. The new record of entries takes
- * the room every other write leaves for it (delete_need()). */
+ * the room every other write leaves for it (delete_need()). A reclaim or the firmware can have
+ * used that up: the entry is then cleared where it is, as the firmware does. */
 int remove_object(sieffs_volume_t *vol, uint32_t data_id, uint32_t slot, const sieffs_hdr_t *hdr) {
 	vol->deleting = 1;
 	int r = vol->layout == SIEFFS_LAYOUT_SGOLD ? entry_write(vol, data_id, slot, 0, NULL)
 	                                             : dir_replace(vol, data_id, slot, hdr->id, 0, NULL);
 	vol->deleting = 0;
+	if (r == SIEFFS_ERR_NOSPC)
+		r = vol->layout == SIEFFS_LAYOUT_SGOLD ? sg_clear_entry(vol, data_id, slot)
+		                                       : remove_entry(vol, data_id, slot);
 	if (r)
 		return r;
 	return obj_records_delete(vol, hdr);
@@ -1098,6 +1104,9 @@ static int put_piece(sieffs_file_t *file, uint32_t piece, uint32_t plen, uint32_
 		if (keep > loc.size)
 			keep = loc.size;
 	} else {
+		/* What the piece held is lost: only a write of all of it can stand for that. */
+		if (keep && (begin || end < plen))
+			return SIEFFS_ERR_IO;
 		keep = 0;
 	}
 	/* A partial update needs the surrounding bytes. Never retain bytes past
@@ -1144,8 +1153,9 @@ static int put_piece(sieffs_file_t *file, uint32_t piece, uint32_t plen, uint32_
 	}
 	if (have) {
 		r = st_write_record(vol, data_id, file->piece, plen);
-	} else if (!piece) {
-		r = st_write_record(vol, file->id + 1, file->piece, plen);
+	} else if (!piece || part != ID_NONE) {
+		/* A part can be there without its data: SGOLD's empty last piece, or a lost record. */
+		r = st_write_record(vol, piece ? part + 1 : file->id + 1, file->piece, plen);
 	} else {
 		/* A new piece: its data, then its part, then the link from the record before. */
 		part = obj_new_id(vol);
@@ -1380,8 +1390,11 @@ int sieffs_read(sieffs_file_t *file, void *buf, uint32_t len) {
 		}
 		if (n > left)
 			n = left;
+		/* The size covers bytes no record holds: lost, and never to be taken for zeros. */
+		if ((data_id == ID_NONE || loc.size < in + n) &&
+		    !(file->writing && file->pend_len && piece == file->pend_piece))
+			return SIEFFS_ERR_IO;
 		if (data_id == ID_NONE) {
-			/* A piece that is not there reads as zeros. */
 			for (uint32_t i = 0; i < n; i++)
 				out[i] = 0;
 		} else {
@@ -1391,7 +1404,6 @@ int sieffs_read(sieffs_file_t *file, void *buf, uint32_t len) {
 				if (r)
 					return r;
 			}
-			/* A record shorter than its piece ends in zeros. */
 			for (uint32_t i = got; i < n; i++)
 				out[i] = 0;
 		}
@@ -1515,6 +1527,7 @@ int sieffs_write(sieffs_file_t *file, const void *buf, uint32_t len) {
 		uint32_t part = ID_NONE, data_id = ID_NONE, have = 0, plen = piece_len(vol, newsize, piece);
 		part_t p;
 		rec_loc_t probe;
+		int linked = 0;
 		if (piece == last && piece >= 2) {
 			walk_piece = piece - 1;
 			walk_part = link;
@@ -1526,6 +1539,7 @@ int sieffs_write(sieffs_file_t *file, const void *buf, uint32_t len) {
 				return SIEFFS_ERR_IO;
 			part = link_next;
 			data_id = part + 1;
+			linked = 1;
 		} else if (piece < first) {
 			return SIEFFS_ERR_IO;
 		}
@@ -1586,9 +1600,7 @@ int sieffs_write(sieffs_file_t *file, const void *buf, uint32_t len) {
 		} else {
 			/* A part just created ends the chain; an old one leads on. */
 			link = part;
-			link_next = ID_NONE;
-			if (piece < first || have)
-				link_next = p.next;
+			link_next = linked ? p.next : ID_NONE;
 		}
 	}
 	file->size = newsize;
@@ -1915,7 +1927,7 @@ static int mark_chain(sieffs_volume_t *vol, const sieffs_hdr_t *hdr, int *unsure
 	}
 	if (is_dir(hdr))
 		return 0;
-	if (parts + 1 < pieces)
+	if (parts + 1 < pieces && hdr->id != vol->rewriting)
 		goto short_chain;
 	if (patch || parts + 1 > (pieces ? pieces : 1))
 		return 1;
@@ -2210,6 +2222,88 @@ int obj_replay_name(const sieffs_name_t *name) {
 			return 0;
 	}
 	return 1;
+}
+
+/* A file's pieces are whole but for the last, whatever its size says. */
+static int whole_pieces(const sieffs_volume_t *vol, const sieffs_hdr_t *file) {
+	uint32_t id = file->id, next = file->next;
+	for (uint32_t k = 0; k < 0x10000; k++) {
+		rec_loc_t loc;
+		part_t p;
+		int r = st_locate(vol, id + 1, &loc);
+		if (next == ID_NONE)
+			return !r || (r == SIEFFS_ERR_NOENT && !k);
+		if (r || loc.size != vol->chunk_size || next > ID_MAX || part_read(vol, next, &p) || p.prev != id)
+			return 0;
+		id = next;
+		next = p.next;
+	}
+	return 0;
+}
+
+/*
+ * J1 op 11: the firmware writes a file's new pieces next to the old ones, under a new part or a
+ * copy of the header, and links them in when record 2 says 33CC. Before that the old file is
+ * whole, and the new pieces are deleted, as the firmware's boot does. The file's size may be the
+ * new one already, and takes that of its pieces. Every step can be made again after a cut.
+ */
+int obj_undo_write(sieffs_volume_t *vol, uint32_t id, int write) {
+	sieffs_hdr_t file, copy;
+	rec_loc_t loc;
+	part_t p;
+	uint8_t b[100];
+	uint32_t node = ID_NONE, next = ID_NONE;
+	int unsure = 0, header = 0, there, ok;
+	int context = st_index_get(vol, 2, &loc);
+	if (id < FIRST_ID || id > ID_MAX || (id & 1) || obj_hdr_read(vol, id, &file) || is_dir(&file))
+		return 0;
+	if (context) {
+		if (st_locate(vol, 2, &loc) || loc.size != 24 || st_read_record(vol, &loc, 0, b, 24) ||
+		    get16(b + 22) == 0x33CC)
+			return 0;
+		node = get32(b + 12);
+		if (node < FIRST_ID || node > ID_MAX || (node & 1) || node == id)
+			return 0;
+	}
+	vol->rewriting = (uint16_t)id;
+	/* Entries to mend elsewhere in the tree wait for obj_check(). */
+	(void)mark_reached(vol, &unsure, &copy, NULL);
+	ok = !unsure && st_marked(vol, id) && whole_pieces(vol, &file);
+	vol->rewriting = 0;
+	there = context && st_index_get(vol, node, &loc);
+	if (there) {
+		header = !obj_hdr_read(vol, node, &copy);
+		if (header)
+			ok = ok && !is_dir(&copy) && copy.parent == file.parent && nm_identical(&copy.name, &file.name);
+		else
+			ok = ok && !part_read(vol, node, &p);
+		ok = ok && !st_marked(vol, node);
+		if (ok)
+			next = header ? copy.next : p.next;
+	}
+	for (uint32_t k = 0; ok && next <= ID_MAX && !part_read(vol, next, &p); k++) {
+		ok = k < 0x10000 && !st_marked(vol, next);
+		next = p.next;
+	}
+	st_unmark_all(vol);
+	if (!ok || vol->read_errors || vol->readonly)
+		return 0;
+	if (!write)
+		return 1;
+	vol->deleting = 1;
+	int r = !there ? SIEFFS_OK : header ? obj_records_delete(vol, &copy) : drop_parts(vol, node);
+	/* The list of open files names the copy: gone, it would keep a rename from being journaled. */
+	if (!r && context && !st_locate(vol, 4, &loc) && loc.size == sizeof(b) &&
+	    !(r = st_read_record(vol, &loc, 0, b, sizeof(b))))
+		for (uint32_t i = 0; !r && i < sizeof(b); i += 4)
+			if (get32(b + i) == node)
+				r = st_patch_record(vol, &loc, i, (const uint8_t[4]){0}, 4);
+	if (!r && (r = sync_size(vol, id, 1)) > 0)
+		r = SIEFFS_OK;
+	if (!r && context && !(r = st_locate(vol, 2, &loc)))
+		r = st_delete_record(vol, &loc);
+	vol->deleting = 0;
+	return !r && !vol->read_errors;
 }
 
 /* Restore at most one entry in an existing directory record. A cut after

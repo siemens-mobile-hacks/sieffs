@@ -1636,7 +1636,13 @@ void st_finish_move(sieffs_volume_t *vol) {
 	rec.data = data;
 	if ((torn.id & rec.id) != rec.id || (torn.size & rec.size) != rec.size || (torn.data & data) != data ||
 	    (torn.flags == F_MID && (torn.id != rec.id || torn.size != rec.size || torn.data != data)) ||
-	    !entry_in_block(vol, &rec, fit) || st_read_record(vol, &loc, 0, vol->scratch, rec.size))
+	    !entry_in_block(vol, &rec, fit))
+		return;
+	/* The firmware packs records byte after byte. The flash takes words: at an odd address the last
+	 * byte of the record before is programmed again, as it is. */
+	uint32_t odd = data & 1;
+	if (rec.size + odd > REC_MAX || st_read_record(vol, &loc, 0, vol->scratch + odd, rec.size) ||
+	    (odd && st_read(vol, block_off(vol, bi) + data - 1, vol->scratch, 1)))
 		return;
 	uint32_t at = block_off(vol, bi) + fit;
 	put32(ent, torn.flags);
@@ -1644,7 +1650,7 @@ void st_finish_move(sieffs_volume_t *vol) {
 	put32(ent + 8, rec.size);
 	put32(ent + 12, data);
 	if (st_program(vol, at, ent, sizeof(ent)) || state_program(vol, at, F_MID) ||
-	    program_data(vol, bi, fit, data, rec.size, vol->scratch) || state_program(vol, at, F_VALID))
+	    program_data(vol, bi, fit, data - odd, rec.size + odd, vol->scratch) || state_program(vol, at, F_VALID))
 		return;
 	(void)state_program(vol, block_off(vol, vol->resume) + from, F_DELETED);
 }

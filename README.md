@@ -45,6 +45,7 @@ for the optional Symbian profile and ABI requirements.
     make test-stock       stock emulator checks for all four ready-screen fixtures
     make test-limits      UTF-16, long paths, relocation and cross-build refusal
     make test-journal     stock operation recovery checks on simulated NOR
+    make test-found       states found in backups of phones, with power cuts
     make test             the host tests (tests/, with the NOR simulator tests/nor_sim.c), ASan/UBSan
     make bench            readable tables of CPU time, flash traffic and erases for each layout
     make bench-csv        raw benchmark results, with CPU ns per run and total flash counters

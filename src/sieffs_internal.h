@@ -146,6 +146,7 @@ int sg_equal(const uint16_t *, uint32_t, const sieffs_name_t *);
 int sg_find(const sieffs_volume_t *, uint32_t, uint32_t, const sieffs_name_t *, uint32_t *, uint32_t *,
             sieffs_hdr_t *, dir_spot_t *);
 int sg_entry(sieffs_volume_t *, uint32_t, uint32_t, uint32_t, const sieffs_name_t *);
+int sg_clear_entry(sieffs_volume_t *, uint32_t, uint32_t);
 void sg_project(sieffs_volume_t *);
 int sg_rename(sieffs_volume_t *, const sieffs_hdr_t *, uint32_t, uint32_t, const dir_spot_t *);
 int sg_extend(sieffs_volume_t *, uint32_t, uint32_t, uint32_t);
@@ -200,6 +201,7 @@ static inline const uint32_t *mount_slots(const sieffs_volume_t *vol) {
 void st_unmark_all(sieffs_volume_t *vol);
 int obj_writer_intact(sieffs_volume_t *vol, uint32_t id);
 int obj_replay_name(const sieffs_name_t *name);
+int obj_undo_write(sieffs_volume_t *vol, uint32_t id, int write);
 int obj_replay_rename(sieffs_volume_t *vol, uint32_t id, int write);
 void dir_project(const sieffs_volume_t *vol, uint32_t data_id, uint8_t *data);
 int dir_reserve(sieffs_volume_t *vol, uint32_t parent, dir_spot_t *spot);
@@ -217,6 +219,7 @@ uint16_t nm_fold(uint16_t c);
 uint16_t nm_hash(const uint16_t *units, uint32_t len);
 int nm_equal(const uint16_t *a, uint32_t alen, const uint16_t *b, uint32_t blen);
 int nm_identical(const sieffs_name_t *a, const sieffs_name_t *b);
+int obj_readable_name(const sieffs_name_t *name);
 int obj_valid_name(const sieffs_name_t *name);
 
 /* sieffs_object.c */

@@ -305,7 +305,7 @@ or directory, a **part** (the 12-byte record that chains a file's or a directory
   dumps hold record 1 with entries of ops 3, 5, 6, 7, 10 and 11 ended, and ids in record 4.)*
   See `stock-journal.md` for each operation and its replay. The driver does
   not journal its own operations. It can end an existing ELKA op 4 in record 1
-  after verifying the recovered file entry. Other pending operations
+  after verifying the recovered file entry, and undo an op 11 not committed yet. Other pending operations
   stay read-only for stock recovery (`differences.md`).
 
 ## Formatting

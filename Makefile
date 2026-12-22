@@ -41,7 +41,7 @@ build/phone_profiles.h: tests/stock/profiles.json tests/phone_profiles.py
 	@mkdir -p build
 	python3 tests/phone_profiles.py $< $@
 
-test: test-journal test-sgold test-sgold-pack test-phones build/test_sieffs
+test: test-journal test-found test-sgold test-sgold-pack test-phones build/test_sieffs
 	ASAN_OPTIONS=detect_leaks=0 build/test_sieffs
 
 test-phones: build/test_sieffs build/test_bb build/test_sgold_write
@@ -127,6 +127,12 @@ test-journal:
 	@mkdir -p build
 	$(COMPILE) -fsanitize=address,undefined -fno-omit-frame-pointer -Itests $(SRC) tests/nor_sim.c tests/test_journal.c -o build/test_journal
 	ASAN_OPTIONS=detect_leaks=0 build/test_journal
+
+.PHONY: test-found
+test-found:
+	@mkdir -p build
+	$(COMPILE) -fsanitize=address,undefined -fno-omit-frame-pointer -Itests $(SRC) tests/nor_sim.c tests/test_found.c -o build/test_found
+	ASAN_OPTIONS=detect_leaks=0 build/test_found
 
 # Each shard is a target of its own, so that make -j runs them side by side.
 # POWER_SEEDS=n: random volumes per shard. One alone: build/test_power full LAYOUT SEED 1.

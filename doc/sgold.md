@@ -69,6 +69,8 @@ mount finds what one interrupted operation leaves, it repairs it:
 | two or more whole files or empty directories no directory lists | kept as they are, and the volume is writable |
 | a link in a header or a part not all of whose bits were programmed | written whole, if exactly one part leads back to it |
 | an active move without its entry | the entry of the current header is installed, and the slot closed |
+| a write of the stock's (`55 05`) before its last step | the new pieces are deleted, then record 2, and the slot is closed |
+| an entry whose hash is 0 and whose id is not, from a deletion without room for a new directory record | cleared, and the file's records deleted |
 | a move prepared but not active, or a slot only partly programmed | its id is cleared (`FF 0B 00 00`), which no move has, then the slot is closed |
 
 Everything is decided first, on two scans that must agree, with reads made
@@ -81,9 +83,22 @@ Anything else leaves the volume read-only, or fails the mount, with nothing
 written, and prevents format: a directory that lost its tail, a directory with
 files nothing leads to, an entry without its header, a wrong name hash, a
 missing piece in the middle of a file, two blocks without a header or a block
-of another volume, or a journal operation of the stock's other than a move.
+of another volume, or a journal operation of the stock's other than a move
+or such a write.
 If the flash refuses a repair, the volume is read-only until the next mount.
 The callbacks must therefore take writes during `sieffs_mount` already.
+
+The stock's write has the layout of SGOLD2's op 11 in 16-bit fields
+([journal](stock-journal.md)). Slot `55 05 idLo idHi` names the file. Record 2,
+12 bytes, has the first new part or the header's copy at +6, the flags at +10
+and `FF` at +11 until all is written. A CX65's backup shows it with flags 20:
+the file whole with 6 bytes, and a copy of its header with 23 pieces that no
+directory lists. Stock deletes the copy at its boot.
+
+A file of a whole number of pieces can end in a part without a data record.
+Stock reads it as the whole pieces, and so does the driver. What is appended
+goes into that part. A file that is not whole is listed with the size up to the
+damage, and opening it fails.
 
 ### Edits
 

@@ -59,7 +59,7 @@ static int decode_name(sieffs_name_t *name, const uint8_t *bytes, uint32_t len) 
 		}
 		name->len = (uint16_t)len;
 	}
-	return obj_valid_name(name) ? SIEFFS_OK : SIEFFS_ERR_INVAL;
+	return obj_readable_name(name) ? SIEFFS_OK : SIEFFS_ERR_INVAL;
 }
 
 /* The next of a header or a part, with the link a cut of power tore as it was to be. */
@@ -122,8 +122,8 @@ static int measure(const sieffs_volume_t *v, sieffs_hdr_t *h, uint32_t data) {
 		if (data != prev + 1)
 			return SIEFFS_ERR_INVAL;
 		int r = st_locate(v, data, &loc);
-		/* Empty files can have just their header and no live data record. */
-		if (r == SIEFFS_ERR_NOENT && n == 0 && next == SG_END)
+		/* The last piece can be empty, without a record: an empty file's, or after whole ones. */
+		if (r == SIEFFS_ERR_NOENT && next == SG_END)
 			return SIEFFS_OK;
 		if (r)
 			return r;
@@ -185,6 +185,11 @@ int sg_dir(sieffs_volume_t *v, const sieffs_hdr_t *h, uint32_t data, sieffs_dir_
 	return r;
 }
 
+/* No name has the hash 0. Clearing an entry in place clears its hash first, so a cut leaves this. */
+static int half_cleared(uint32_t id, uint32_t hash) {
+	return id && id != SG_END && !hash;
+}
+
 static int child(sieffs_dir_t *dir, sieffs_hdr_t *h, uint32_t *data) {
 	for (;;) {
 		if (dir->entry == SG_DIRECTORY) {
@@ -197,9 +202,9 @@ static int child(sieffs_dir_t *dir, sieffs_hdr_t *h, uint32_t *data) {
 			if (r || (r = dir_piece(dir, id, d, next)))
 				return r;
 		}
-		uint32_t id = word(dir->entries + dir->entry);
+		uint32_t id = word(dir->entries + dir->entry), hash = word(dir->entries + dir->entry + 2);
 		dir->entry += 4;
-		if (id == 0 || id == SG_END)
+		if (id == 0 || id == SG_END || half_cleared(id, hash))
 			continue;
 		int r = header(dir->vol, id, h, data);
 		if (r)
@@ -241,7 +246,10 @@ int sg_readdir(sieffs_dir_t *dir, sieffs_dirent_t *entry) {
 	int r = child(dir, &h, &data);
 	if (r <= 0)
 		return r;
-	if ((r = measure(dir->vol, &h, data)))
+	/* A file that is not whole is listed with what there is before the damage: the ones after it
+	 * would be hidden. */
+	r = measure(dir->vol, &h, data);
+	if (r && r != SIEFFS_ERR_NOENT && r != SIEFFS_ERR_INVAL)
 		return r;
 	nm_to_utf8(h.name.units, h.name.len, entry->name, sizeof(entry->name));
 	entry->size = h.size;
@@ -277,7 +285,7 @@ int sg_lookup(sieffs_volume_t *v, const char *path, sieffs_hdr_t *h, uint32_t *d
 			path++;
 		if ((r = nm_from_utf8_n(start, (uint32_t)(path - start), &name)))
 			return r;
-		if (!obj_valid_name(&name))
+		if (!obj_readable_name(&name))
 			return SIEFFS_ERR_INVAL;
 		if ((r = sg_dir(v, h, *data, &dir)))
 			return r;
@@ -570,6 +578,8 @@ int sg_find(const sieffs_volume_t *v, uint32_t parent, uint32_t next, const sief
 				}
 				continue;
 			}
+			if (half_cleared(cid, word(b + 4 * k + 2)))
+				continue;
 			if (!name) {
 				if (!spot)
 					return 0;
@@ -629,6 +639,18 @@ int sg_entry(sieffs_volume_t *v, uint32_t data, uint32_t slot, uint32_t id, cons
 	return st_write_record(v, data, b, sizeof(b));
 }
 
+/* Clears an entry where it is, for a deletion with no room for a new record. A cut that leaves the
+ * hash cleared and the id not is mended by the mount (tree()). */
+int sg_clear_entry(sieffs_volume_t *v, uint32_t data, uint32_t slot) {
+	static const uint8_t zero[2] = {0};
+	rec_loc_t loc;
+	int r = st_locate(v, data, &loc);
+	if (r || loc.size != SG_DIRECTORY || slot >= DIR_ENTRIES)
+		return r ? r : SIEFFS_ERR_INVAL;
+	r = st_patch_record(v, &loc, 4 * slot + 2, zero, 2);
+	return r ? r : st_patch_record(v, &loc, 4 * slot, zero, 2);
+}
+
 static int extend(sieffs_volume_t *v, uint32_t parent, uint32_t last, uint32_t child_id, uint32_t *data) {
 	uint8_t b[SG_DIRECTORY];
 	uint16_t hash;
@@ -683,8 +705,8 @@ int sg_format(sieffs_volume_t *v) {
 /* The first entry of the journal not completed. A move is prepared as FF 0B idLo idHi and then
  * published by its state 55: until then nothing has changed, however much of the entry is there.
  * A cut can stop the programs of the state half way, to 55 and from there to 0. What follows the
- * entry must be erased. Any other operation is stock's. */
-typedef enum { JOURNAL_BAD, JOURNAL_IDLE, JOURNAL_PREPARED, JOURNAL_ACTIVE } journal_t;
+ * entry must be erased. Of stock's operations a write (05) is known (write_undone()). */
+typedef enum { JOURNAL_BAD, JOURNAL_IDLE, JOURNAL_PREPARED, JOURNAL_ACTIVE, JOURNAL_WRITE } journal_t;
 
 static journal_t journal(const sieffs_volume_t *v, uint32_t *offset, uint32_t *id) {
 	uint8_t b[80];
@@ -709,6 +731,8 @@ static journal_t journal(const sieffs_volume_t *v, uint32_t *offset, uint32_t *i
 	}
 	if (b[i + 1] == 0x0b && !*id)
 		return JOURNAL_PREPARED;   /* journal_drop() stopped half way */
+	if (b[i] == 0x55 && b[i + 1] == 0x05 && *id >= 8 && *id <= 0xfffc && !(*id & 1))
+		return JOURNAL_WRITE;
 	if (((b[i] & 0x55) != 0x55 && (b[i] & ~0x55u)) || b[i + 1] != 0x0b ||
 	    *id < 8 || *id > 0xfffc || (*id & 1))
 		return JOURNAL_BAD;
@@ -820,6 +844,7 @@ typedef struct plan {
 static int tree(sieffs_volume_t *v) {
 	uint8_t *pending = v->scratch;
 	uint32_t first = 0;
+	v->torn_data = 0;
 	memset(pending, 0, 4096);
 	pending[0] = 1u << (SG_ROOT / 2);
 	if (!st_mark(v, 0) || !st_mark(v, 1) || !st_mark(v, SG_ROOT))
@@ -840,7 +865,7 @@ static int tree(sieffs_volume_t *v) {
 		for (;;) {
 			rec_loc_t loc;
 			int r = st_locate(v, id + 1, &loc);
-			if (r == SIEFFS_ERR_NOENT && !is_dir(&h) && id == h.id)
+			if (r == SIEFFS_ERR_NOENT && !is_dir(&h) && next == ID_NONE)
 				loc.size = 0;
 			else if (r || !st_mark(v, id + 1))
 				return 0;
@@ -853,6 +878,13 @@ static int tree(sieffs_volume_t *v) {
 					uint32_t cid = word(b + k * 4), hash = word(b + k * 4 + 2);
 					if ((!cid || cid == SG_END) && cid == hash)
 						continue;
+					if (half_cleared(cid, hash)) {
+						if (v->torn_data)
+							return 0;
+						v->torn_data = (uint16_t)(id + 1);
+						v->torn_slot = (uint8_t)k;
+						continue;
+					}
 					uint16_t actual;
 					sieffs_hdr_t child;
 					uint32_t d, slot;
@@ -928,7 +960,8 @@ static int keep_lost(sieffs_volume_t *v) {
 			return 0;
 		while (next != ID_NONE) {
 			uint32_t id = next;
-			if (sg_part_read(v, id, &prev, &next) || !st_mark(v, id) || !st_mark(v, id + 1))
+			if (sg_part_read(v, id, &prev, &next) || !st_mark(v, id) ||
+			    (!st_mark(v, id + 1) && next != ID_NONE))
 				return 0;
 		}
 	}
@@ -1070,6 +1103,24 @@ static int find_moved(sieffs_volume_t *v, uint32_t id) {
 	return 1;
 }
 
+/* Stock's write of a file, SGOLD2's op 11 in 16 bits (obj_undo_write()): record 2 names the first
+ * new part or the header's copy at +6, and its last byte is FF until all is written. Before that
+ * nothing leads to the new pieces, and the file is whole without them. */
+static int write_undone(sieffs_volume_t *v, uint32_t id) {
+	uint8_t b[12];
+	rec_loc_t loc;
+	if (!st_marked(v, id))
+		return 0;
+	if (!st_index_get(v, 2, &loc))
+		return 1;   /* the operation had begun to end */
+	if (st_locate(v, 2, &loc) || loc.size != sizeof(b) || st_read_record(v, &loc, 0, b, sizeof(b)))
+		return 0;
+	uint32_t node = word(b + 6);
+	if (b[11] != 0xff || node < 8 || node > 0xfffc || (node & 1) || st_marked(v, node))
+		return 0;
+	return st_mark(v, 2);
+}
+
 /* What there is to mend, 0 for a clean volume, or -1 when it is not what one interrupted operation
  * leaves. Writes nothing. Leaves what is reached marked, and in v->replay and v->torn_holder what
  * the volume is read with until it is mended. */
@@ -1087,6 +1138,8 @@ static int survey(sieffs_volume_t *v, plan_t *p) {
 		if (p->journal != JOURNAL_IDLE || v->read_errors || !torn_link(v) || !walk(v))
 			return -1;
 	}
+	if (p->journal == JOURNAL_WRITE && !write_undone(v, id))
+		return -1;
 	p->unreached = unreached(v);
 	if (p->unreached > 0 && p->journal == JOURNAL_IDLE && !v->torn_holder && detached_tail(v)) {
 		st_unmark_all(v);
@@ -1102,7 +1155,7 @@ static int survey(sieffs_volume_t *v, plan_t *p) {
 	}
 	if (p->unreached < 0 || v->read_errors)
 		return -1;
-	return p->unreached + (p->journal != JOURNAL_IDLE) + (v->torn_holder != 0);
+	return p->unreached + (p->journal != JOURNAL_IDLE) + (v->torn_holder != 0) + (v->torn_data != 0);
 }
 
 /* Deletes the records a survey left unmarked. */
@@ -1140,6 +1193,8 @@ static int mend(sieffs_volume_t *v) {
 		return r ? r : SIEFFS_ERR_IO;
 	if (survey(v, &p) < 0)
 		return SIEFFS_ERR_IO;
+	if (v->torn_data && (r = sg_clear_entry(v, v->torn_data, v->torn_slot)))
+		return r;
 	if ((r = drop_unreached(v)) || (r = st_repair_blocks(v)))
 		return r;
 	if (v->torn_holder) {
@@ -1157,7 +1212,10 @@ static int mend(sieffs_volume_t *v) {
 		    (r = sg_entry(v, entry.data, entry.slot, entry.child, &file.name)))
 			return r;
 	}
-	if (p.journal == JOURNAL_ACTIVE)
+	if (p.journal == JOURNAL_WRITE && st_index_get(v, 2, &loc) &&
+	    ((r = st_locate(v, 2, &loc)) || (r = st_delete_record(v, &loc))))
+		return r;
+	if (p.journal == JOURNAL_ACTIVE || p.journal == JOURNAL_WRITE)
 		r = journal_end(v, p.offset);
 	else if (p.journal == JOURNAL_PREPARED)
 		r = journal_drop(v, p.offset);
