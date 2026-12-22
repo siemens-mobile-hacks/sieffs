@@ -560,7 +560,7 @@ static void damage(int i) {
 	switch (i) {
 		case 0: slot_of("a")[2] ^= 1; break;                            /* a wrong hash */
 		case 1: delete(file_id("a", NULL)); break;                      /* an entry without its header */
-		case 2: memset(slot_of("a"), 0, 4); memset(slot_of("b"), 0, 4); break; /* two lost files */
+		case 2: memset(slot_of("a"), 0, 4); memset(slot_of("long"), 0, 4); delete(next); break; /* two lost files, one not whole */
 		case 3: record(id)[14] = 2; record(id)[15] = 0; break;          /* a link no part answers */
 		case 4: delete(next); break;                                    /* a part that is gone */
 		case 5: delete(next + 1); break;                                /* its data */
