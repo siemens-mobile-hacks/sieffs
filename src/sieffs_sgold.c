@@ -707,6 +707,8 @@ static journal_t journal(const sieffs_volume_t *v, uint32_t *offset, uint32_t *i
 			return JOURNAL_IDLE;
 		return (b[i + 1] & 0x0b) == 0x0b ? JOURNAL_PREPARED : JOURNAL_BAD;
 	}
+	if (b[i + 1] == 0x0b && !*id)
+		return JOURNAL_PREPARED;   /* journal_drop() stopped half way */
 	if (((b[i] & 0x55) != 0x55 && (b[i] & ~0x55u)) || b[i + 1] != 0x0b ||
 	    *id < 8 || *id > 0xfffc || (*id & 1))
 		return JOURNAL_BAD;
@@ -726,6 +728,21 @@ static int journal_end(sieffs_volume_t *v, uint32_t offset) {
 	}
 	memset(erased, 0xff, sizeof(erased));
 	return st_write_record(v, 1, erased, sizeof(erased));
+}
+
+/* Closes an entry that was never published. The bits of its id may be programmed in part, and with
+ * a state stopped on the way to 0 it could read as another move: the id becomes 0 first, which no
+ * move has. */
+static int journal_drop(sieffs_volume_t *v, uint32_t offset) {
+	static const uint8_t none[] = {0xff, 0x0b, 0, 0};
+	uint8_t state;
+	rec_loc_t loc;
+	int r = st_locate(v, 1, &loc);
+	if (!r)
+		r = st_read_record(v, &loc, offset, &state, 1);
+	if (!r && state == 0xff)
+		r = st_patch_record(v, &loc, offset, none, sizeof(none));
+	return r ? r : journal_end(v, offset);
 }
 
 /* Stock SGOLD operation 0x0b restores a missing link using the current
@@ -1078,7 +1095,11 @@ static int mend(sieffs_volume_t *v) {
 		    (r = sg_entry(v, entry.data, entry.slot, entry.child, &file.name)))
 			return r;
 	}
-	if (p.journal != JOURNAL_IDLE && (r = journal_end(v, p.offset)))
+	if (p.journal == JOURNAL_ACTIVE)
+		r = journal_end(v, p.offset);
+	else if (p.journal == JOURNAL_PREPARED)
+		r = journal_drop(v, p.offset);
+	if (r)
 		return r;
 	return survey(v, &p) || v->read_errors ? SIEFFS_ERR_IO : SIEFFS_OK;
 }

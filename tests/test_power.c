@@ -655,11 +655,56 @@ static void damages(void) {
 	printf("SGOLD: %d damaged volumes refused, %d interrupted ones mended\n", DAMAGES, MENDS);
 }
 
+/* A move prepared in part, whose closing by the mount stops in turn between the bits of a program. */
+static void closings(void) {
+	static const uint8_t half[4] = {0xff, 0x5f, 0xdf, 0x57}, none[4] = {0xff, 0x0b, 0, 0};
+	long n = 0;
+	cfg.layout = SIEFFS_LAYOUT_SGOLD;
+	cfg.chunk_size = 1024;
+	sim_init(&sim, 32768, 6, 0);
+	CHECK(!mount(0) && !sieffs_format(&v) && !put("a", 1, 50) && !sieffs_unmount(&v));
+	image_t start = save();
+	for (int entry = 0; entry < 20; entry += 9)
+		for (int step = 0; step < 4; step++)
+			for (int bits = 0; bits < 256; bits++) {
+				snprintf(context, sizeof(context), "closing entry %d step %d bits %02x", entry, step, bits);
+				load(&start);
+				CHECK(!mount(0));
+				uint8_t *j = record(1);
+				memset(j, 0, 4 * (size_t)entry);
+				j += 4 * entry;
+				memcpy(j, half, 4);
+				if (step < 3) {
+					/* on the way to FF 0B 00 00 */
+					j[1 + step] = (uint8_t)((half[1 + step] & bits) | none[1 + step]);
+				} else {
+					memcpy(j, none, 4);
+					j[0] = (uint8_t)bits;
+				}
+				CHECK(!mount(0) && !v.readonly && !sim.failed);
+				CHECK(!mount(0) && !v.readonly && !v.mended);
+				CHECK(!sieffs_rename(&v, "a", "b") && !mount(0) && !v.readonly && !v.mended);
+				n++;
+			}
+	/* The mount takes those steps in that order. */
+	load(&start);
+	CHECK(!mount(0));
+	memcpy(record(1), half, 4);
+	sim_cut(&sim, sim.ops + 1);
+	CHECK(!mount(0) && v.readonly);
+	sim_cut(&sim, -1);
+	CHECK(!mount(1) && !memcmp(record(1), none, 4));
+	drop(&start);
+	sim_free(&sim);
+	printf("SGOLD: %ld stopped closings of a journal entry mended\n", n);
+}
+
 int main(int argc, char **argv) {
 	for (unsigned i = 0; i < sizeof(data); i++)
 		data[i] = (uint8_t)(i * 7 + i / 251);
 	if (argc == 2 && !strcmp(argv[1], "damage")) {
 		damages();
+		closings();
 		return 0;
 	}
 	if (argc < 5 || atoi(argv[2]) < 0 || atoi(argv[2]) > 2)
