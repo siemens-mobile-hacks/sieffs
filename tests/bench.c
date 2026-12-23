@@ -69,7 +69,7 @@ static void run(sieffs_layout_t layout, const char *label, const char *descripti
 	 * erase block, rounded up to a power of two at 75% occupancy. */
 	unsigned nb = phone ? (layout ? 317 : 157) : 8;
 	unsigned slots = phone ? (layout ? 65536 : 32768) : 16384;
-	sieffs_flash_t flash = { NULL, read_ram, program_ram, erase_ram, 0, layout ? 131072 : 262144, nb };
+	sieffs_flash_t flash = { NULL, read_ram, program_ram, erase_ram, 0, layout ? 131072 : 262144, nb, NULL };
 	sieffs_config_t cfg = { .layout = layout, .name = "FFS_0", .chunk_size = 2048, .blocks = blocks,
 		.scratch = scratch, .scratch_size = sizeof(scratch), .index = { .keys = keys, .vals = vals, .n = slots } };
 	size_t bytes = (size_t)nb * flash.block_size;
@@ -175,7 +175,7 @@ static void replay(FILE *dump, sieffs_layout_t layout, sample_t *rows, int count
 	static sieffs_block_t map[222];
 	static uint32_t image_keys[131072], image_vals[131072];
 	sieffs_flash_t flash = { NULL, read_ram, program_ram, erase_ram, 0,
-		layout ? 131072 : 262144, layout ? 222 : 71 };
+		layout ? 131072 : 262144, layout ? 222 : 71, NULL };
 	sieffs_config_t cfg = { .layout = layout, .name = "FFS_0", .chunk_size = 2048, .blocks = map,
 		.scratch = scratch, .scratch_size = sizeof(scratch), .scan_first = layout ? 32 : 0,
 		.id_limit = layout ? 0xfffa : 0xc400,
