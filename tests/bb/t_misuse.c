@@ -322,7 +322,7 @@ static void g_config(void *arg) {
 		}
 		env_mark_t mk = env_mark(&m->e);
 		rc = sieffs_mount(&v, &m->e.ff.flash, &cfg);
-		/* A volume with record 0 takes its piece size from it (W3): chunk_size is not read there. */
+		/* A volume with record 0 takes its piece size from it (F11): chunk_size isn't read. */
 		if (bad[i].field == 2 && rc == 0)
 			bb_note("%s: %s mounts a volume that has record 0", m->ctx, bad[i].what);
 		else

@@ -1,8 +1,8 @@
 /* SPDX-License-Identifier: MIT */
 /*
- * An image checker written from doc/stock-ffs.md alone (doc/testing.md): reads the records off
- * the flash, rebuilds the tree, and checks the invariants a volume the driver left after its own
- * mount must keep.
+ * An image checker written from doc/stock-ffs.md and, for SGOLD2, node-sie-ffs's reading
+ * (doc/testing.md): reads the records off the flash, rebuilds the tree, and checks the invariants a
+ * volume the driver left after its own mount must keep.
  */
 #ifndef BB_FSCK_H
 #define BB_FSCK_H

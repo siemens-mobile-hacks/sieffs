@@ -1394,7 +1394,7 @@ int st_writable(const sieffs_volume_t *vol) {
 }
 
 /* Programs the data of a record of a block: its whole 1 KiB units, then its inline bytes from
- * its first to the end of the slot under its entry, FF where nothing is written (W1, step 3). */
+ * its first to the end of the slot under its entry, FF where nothing is written (W1, step 4). */
 static int program_data(sieffs_volume_t *vol, uint32_t bi, uint32_t fit, uint32_t data_off, uint32_t size, const uint8_t *data) {
 	uint32_t base = block_off(vol, bi), head = head_size(vol, size), n = size - head;
 	uint8_t *image = vol->scratch + SCRATCH_IMAGE;
@@ -1887,7 +1887,7 @@ int st_patch_record(sieffs_volume_t *vol, const rec_loc_t *loc, uint32_t off, co
 
 	if (!is_elka(vol))
 		return program_words(vol, base + loc->data + off, data, len);
-	/* The EL71's data area takes one program a region until it is erased (F4): what lies there
+	/* The EL71's data area takes one program a region until it is erased (F5): what lies there
 	 * is not patched. */
 	if (off < head)
 		return SIEFFS_ERR_INVAL;

@@ -19,7 +19,7 @@ extern "C" {
 #endif
 
 /* The header's attributes, FAT's: the firmware sets bit 4 for a directory and bit 15 on the
- * root (F5). */
+ * root (F12). */
 #define SIEFFS_ATTR_READONLY 0x0001
 #define SIEFFS_ATTR_HIDDEN   0x0002
 #define SIEFFS_ATTR_SYSTEM   0x0004
@@ -30,7 +30,7 @@ extern "C" {
  * They affect caller-owned structures. Names over 126 UTF-16 units are
  * for private volumes only and can prevent Siemens firmware from booting. */
 #ifndef SIEFFS_NAME_MAX
-#define SIEFFS_NAME_MAX 126   /* UTF-16 units per component (stock limit, F5) */
+#define SIEFFS_NAME_MAX 126   /* UTF-16 units per component (stock limit, F6) */
 #endif
 #ifndef SIEFFS_PATH_MAX
 #define SIEFFS_PATH_MAX 512   /* UTF-8 bytes including the terminating NUL */
@@ -69,8 +69,9 @@ typedef enum {
 	SIEFFS_LAYOUT_SGOLD = 2, /* S66: 16-bit object IDs, read-only unless sgold_write */
 } sieffs_layout_t;
 
-/* The flash of one volume: nblocks erase blocks of block_size bytes from offset base.
- * A read-only SGOLD mount permits NULL program and erase callbacks. */
+/* The flash of one volume: nblocks erase blocks of block_size bytes. base is for the port's own
+ * use: the driver never reads it, and off counts from the volume's start. A read-only SGOLD mount
+ * permits NULL program and erase callbacks. */
 typedef struct sieffs_flash {
 	void *ctx;
 	/* Reads len bytes at off. Returns 0 or SIEFFS_ERR_IO. */
@@ -79,7 +80,7 @@ typedef struct sieffs_flash {
 	 * Programs len bytes at off. The bytes given may differ from what is there only in bits that
 	 * are set there (NOR rule); the driver never relies on more. The port programs as the chip
 	 * takes it: on the EL71, 16 bytes in the first half of every 32 of the index area, and whole
-	 * 1 KiB regions in the data area (F4).
+	 * 1 KiB regions in the data area (F5).
 	 */
 	int (*program)(struct sieffs_flash *f, uint32_t off, const void *buf, uint32_t len);
 	/* Erases block number i. Returns 0 or SIEFFS_ERR_IO. */
@@ -119,7 +120,7 @@ typedef struct sieffs_config {
 	const char *name;
 	/*
 	 * The size of the pieces a file's data is cut in, a power of two from 256 to 4096. A
-	 * formatted volume's is its record 0's (W3), which may be smaller: piece buffers of
+	 * formatted volume's is its record 0's (F11), which may be smaller: piece buffers of
 	 * sieffs_piece_size(chunk_size) hold either, and a volume of larger pieces does not mount
 	 * (SIEFFS_ERR_OVERFLOW). sieffs_format() of a volume never formatted writes this one. The
 	 * firmware's drives: 2048 for FFS_0 and FFS_1, 4096 for FFS_2.
@@ -142,7 +143,7 @@ typedef struct sieffs_config {
 	 * the volume is read only. */
 	uint8_t readonly;
 	/*
-	 * The ids the firmware's index holds for the volume (F11): a record of a higher id stops the
+	 * The ids the firmware's index holds for the volume (F14): a record of a higher id stops the
 	 * phone at every boot, so new ones are given out below it. The firmware's drive table says
 	 * it: EL71 0xC400, 0x3000, 0x2000 and S75 0xFFFA, 0xC00, 0x1800 for FFS_0, FFS_1, FFS_2.
 	 * 0 for the driver's own limit, 0xFFFF ids, on a volume no firmware reads.
@@ -190,7 +191,7 @@ typedef struct sieffs_volume {
 	uint32_t reader_epoch; /* advances before a 16-bit reader tag can repeat */
 	uint16_t reader_tag;
 	uint32_t chunk_size;
-	uint32_t last_id;    /* the last id pair given out (F9) */
+	uint32_t last_id;    /* the last id pair given out (F10) */
 	uint32_t time;       /* the FAT time new files and changes are stamped with */
 	uint32_t total_bytes;    /* what the valid records take up, FIT entries included */
 	uint32_t capacity;       /* what all the formatted blocks could take */
@@ -369,9 +370,10 @@ void sieffs_set_clock(sieffs_volume_t *vol, uint32_t fat_time);
  * single interrupted operation cannot always be distinguished.
  * An ELKA or SGOLD2 header exceeding this build's SIEFFS_NAME_MAX
  * rejects the mount with SIEFFS_ERR_NAMETOOLONG before object repair.
- * With writes requested, an ELKA op 4 file rename can be completed from
- * its current header on a verified volume without conflicting names,
- * missing pieces, other outstanding repairs or open stock writers.
+ * With writes requested, an ELKA or SGOLD2 op 4 rename of a file or a
+ * directory can be completed from its current header on a verified volume
+ * without conflicting names, missing pieces, other outstanding repairs or
+ * open stock writers, and an op 11 file write without 33CC is undone.
  * An unresolved or malformed stock journal keeps the volume read only,
  * including format. No FIT or object repairs precede the journal check.
  * SGOLD is read only unless cfg->sgold_write is set, cfg->readonly is clear and

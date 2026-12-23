@@ -1,7 +1,7 @@
 /* SPDX-License-Identifier: MIT */
 /*
  * Files and directories: headers, chains of parts, directory entries, and the API on them
- * (doc/stock-ffs.md, F5 to F9, D1, D2).
+ * (doc/stock-ffs.md, F6 to F10, D1, D2).
  */
 #include <string.h>
 #include "sieffs_internal.h"
@@ -48,7 +48,7 @@ int obj_hdr_read(const sieffs_volume_t *vol, uint32_t id, sieffs_hdr_t *hdr) {
 	hdr->time = get32(b + 20);
 	hdr->attr = get16(b + 24);
 	hdr->name.len = get16(b + 26);
-	/* A header is 28 bytes and its name, without a terminator (F5). */
+	/* A header is 28 bytes and its name, without a terminator (F6). */
 	if (hdr->id != id || get32(b + 4) != ID_NONE || hdr->name.len > SIEFFS_NAME_MAX ||
 	    HDR_SIZE + 2u * hdr->name.len != loc.size)
 		return SIEFFS_ERR_INVAL;
@@ -84,7 +84,7 @@ static int reserved(const sieffs_volume_t *vol, uint32_t id) {
 	return 0;
 }
 
-/* A new pair of ids: even, both free, the first from the last one given out (F9). The index has
+/* A new pair of ids: even, both free, the first from the last one given out (F10). The index has
  * room for both, or none is given. */
 uint32_t obj_new_id(sieffs_volume_t *vol) {
 	rec_loc_t loc;
@@ -157,7 +157,7 @@ uint32_t obj_piece_record(const sieffs_volume_t *vol, const sieffs_hdr_t *hdr, u
 	return st_locate(vol, data, &loc) == SIEFFS_OK ? data : ID_NONE;
 }
 
-/* Patches the next of a header or a part, at the same offset in both (F5, F6), to a part's id. */
+/* Patches the next of a header or a part, at the same offset in both (F6, F7), to a part's id. */
 static int patch_link(sieffs_volume_t *vol, const rec_loc_t *loc, uint32_t part) {
 	if (vol->layout == SIEFFS_LAYOUT_SGOLD) {
 		uint8_t link[2];
@@ -191,7 +191,7 @@ static int delete_if_present(sieffs_volume_t *vol, uint32_t id) {
 	return r ? r : st_delete_record(vol, &loc);
 }
 
-/* Deletes every record of a chain: the header, then the data and parts (F6). */
+/* Deletes every record of a chain: the header, then the data and parts (F7). */
 int obj_records_delete(sieffs_volume_t *vol, const sieffs_hdr_t *hdr) {
 	uint32_t next = hdr->next;
 	part_t p;
@@ -278,7 +278,7 @@ int dir_next(dir_it_t *it, uint32_t *data_id, uint32_t *slot) {
 	return 1;
 }
 
-/* A directory entry: the header's id, and the name's hash with 0xFFFF above it (F7). */
+/* A directory entry: the header's id, and the name's hash with 0xFFFF above it (F8). */
 int entry_taken(const dir_it_t *it, uint32_t slot) {
 	uint32_t id = get32(it->rec + slot * ENTRY_SIZE);
 	return id <= ID_MAX && id >= FIRST_ID;
@@ -458,7 +458,7 @@ int dir_empty(const sieffs_volume_t *vol, const sieffs_hdr_t *dir) {
 	return vol->read_errors != errors ? SIEFFS_ERR_IO : 1;
 }
 
-/* Adds a record of entries to a directory's chain for its first new entry (F7), hung from LAST,
+/* Adds a record of entries to a directory's chain for its first new entry (F8), hung from LAST,
  * the chain's last record. */
 static int dir_grow(sieffs_volume_t *vol, sieffs_hdr_t *dir, uint32_t last, uint32_t child, const sieffs_name_t *name) {
 	uint32_t part = obj_new_id(vol);

@@ -137,7 +137,7 @@ static void walk(vol_t *v, uint32_t bi, int gc, uint32_t gc_block, int *dup_seen
 				fatal(r, 0x86, "a valid entry of size %u at 0x%x", size, off);
 				return;
 			}
-			/* Its id is looked up in the volume's index, which holds the drive's ids (F11). */
+			/* Its id is looked up in the volume's index, which holds the drive's ids (F14). */
 			if (v->id_limit && id >= v->id_limit) {
 				fatal(r, 0x5, "a valid record of id 0x%x past the drive's ids, block %u", id, bi);
 				return;

@@ -360,7 +360,7 @@ int sieffs_mount(sieffs_volume_t *vol, const sieffs_flash_t *flash, const sieffs
 		return SIEFFS_OK;
 	}
 	vol->chunk_size = cfg->chunk_size;
-	/* The size of the pieces files are cut in is the configuration record's (W3). The caller's
+	/* The size of the pieces files are cut in is the configuration record's (F11). The caller's
 	 * piece buffers are sized for cfg->chunk_size: a volume of larger pieces would overrun them. */
 	if (st_locate(vol, CONFIG_ID, &loc) == SIEFFS_OK && st_read_record(vol, &loc, 0, b, 8) == SIEFFS_OK) {
 		uint32_t chunk = get32(b + 4);
@@ -375,7 +375,7 @@ int sieffs_mount(sieffs_volume_t *vol, const sieffs_flash_t *flash, const sieffs
 	} else {
 		damaged = 1;
 	}
-	/* The root is the directory the firmware's root is (F5). Formatted blocks with no root and no
+	/* The root is the directory the firmware's root is (F12). Formatted blocks with no root and no
 	 * record of a file, all read, are a format a cut of power stopped: not a volume, empty and
 	 * read only until sieffs_format(). A root that did not read, or files without one, or a scan
 	 * that stopped before the end of a block, may be a volume full of files: it mounts read only
@@ -807,7 +807,7 @@ int sieffs_rename(sieffs_volume_t *vol, const char *from, const char *to) {
 	/* A name that is taken is refused, as the firmware refuses it (D1): replacing it would remove
 	 * the other file first, and a cut of power then would lose it. The same file or directory
 	 * under another case of its name takes that case: its header alone is written anew, as its
-	 * entry's hash folds case (F7). */
+	 * entry's hash folds case (F8, F9). */
 	sieffs_hdr_t target;
 	if (!obj_valid_name(&pt.name))
 		return SIEFFS_ERR_INVAL;

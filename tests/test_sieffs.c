@@ -1817,7 +1817,7 @@ static int t_index(void) {
 }
 
 /*
- * The ids the firmware's index holds (F11): with a limit, files are made until the ids run out,
+ * The ids the firmware's index holds (F14): with a limit, files are made until the ids run out,
  * some deleted and others made, so that the ids given out wrap; no record has an id the
  * firmware's index would stop on. Without the limit the same steps go past it, which the model
  * must see.

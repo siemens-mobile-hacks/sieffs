@@ -2,7 +2,7 @@
 /*
  * Generated from node-sie-ffs src/filesystem/hash.ts (tools/gen-tables.py), which took them from
  * the firmware: the table FFS_HashFilename reads at a0820b1e, and the case folding the firmware
- * folds names with before it hashes and compares them (F8). Do not edit.
+ * folds names with before it hashes and compares them (F9). Do not edit.
  */
 #include "sieffs_internal.h"
 

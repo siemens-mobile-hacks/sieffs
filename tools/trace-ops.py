@@ -3,7 +3,7 @@
 """Condenses an emulator FLASH trace (pmb887x-emu, `--trace 'FLASH*'`) into flash operations.
 
     trace-ops.py TRACE LO HI [N]        the first N operations at addresses in [LO, HI)
-    trace-ops.py TRACE LO HI rules      replays the EL71's program regions (doc/stock-ffs.md, F4)
+    trace-ops.py TRACE LO HI rules      replays the EL71's program regions (doc/stock-ffs.md, F5)
                                         over [LO, HI) and counts the programs a chip would refuse
 
 LO and HI are hexadecimal byte addresses as the trace prints them. Consecutive word writes of one

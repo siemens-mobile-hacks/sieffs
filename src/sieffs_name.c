@@ -1,7 +1,7 @@
 /* SPDX-License-Identifier: MIT */
 /*
  * Names: UTF-16 as the firmware keeps them, found by their hash and compared after the case
- * folding the firmware applies (doc/stock-ffs.md, F8, D2). The driver's API takes UTF-8.
+ * folding the firmware applies (doc/stock-ffs.md, F9, D2). The driver's API takes UTF-8.
  */
 #include "sieffs_internal.h"
 
@@ -14,7 +14,7 @@ static int forbidden(uint16_t c) {
 	}
 }
 
-/* Whether a name can be one on the flash: not empty, not too long (F5) and none of the characters
+/* Whether a name can be one on the flash: not empty, not too long (F6) and none of the characters
  * the firmware refuses (D2). A phone's own files can have control characters in theirs. */
 int obj_readable_name(const sieffs_name_t *name) {
 	if (!name->len || name->len > SIEFFS_NAME_MAX)
@@ -151,7 +151,7 @@ uint16_t nm_fold(uint16_t c) {
 	return (uint16_t)(c + run[3]);
 }
 
-/* The firmware's hash of a name: of its units, case folded (F8). */
+/* The firmware's hash of a name: of its units, case folded (F9). */
 uint16_t nm_hash(const uint16_t *units, uint32_t len) {
 	uint32_t sum = 0, previous = 0;
 	for (uint32_t i = 0; i < len; i++) {

@@ -80,13 +80,13 @@ typedef struct rec_loc {
 	uint32_t id;     /* set by st_locate() */
 } rec_loc_t;
 
-/* A name as the firmware keeps it: UTF-16, without a terminator (F5). */
+/* A name as the firmware keeps it: UTF-16, without a terminator (F6). */
 typedef struct sieffs_name {
 	uint16_t len;
 	uint16_t units[SIEFFS_NAME_MAX];
 } sieffs_name_t;
 
-/* The header of a file or a directory (F5). */
+/* The header of a file or a directory (F6). */
 typedef struct sieffs_hdr {
 	uint32_t id;
 	uint32_t next;    /* the first part's id, ID_NONE when the chain is one record */
