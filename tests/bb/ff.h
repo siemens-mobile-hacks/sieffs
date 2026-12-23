@@ -1,6 +1,6 @@
 /* SPDX-License-Identifier: MIT */
 /*
- * A fault-injecting flash (test-plan §1.1): wraps a nor_sim_t, which still enforces the NOR and
+ * A fault-injecting flash (doc/testing.md): wraps a nor_sim_t, which still enforces the NOR and
  * the EL71's region rules, and can fail, tear or cut any one operation, count operations per
  * kind and per block, log the last ones, and snapshot the image.
  */

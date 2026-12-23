@@ -1,6 +1,6 @@
 /* SPDX-License-Identifier: MIT */
 /*
- * The random operation driver (test-plan §1.4): an op list drawn from a seed, run against the
+ * The random operation driver (doc/testing.md): an op list drawn from a seed, run against the
  * driver and the model side by side, with power-cut sweeps (T2) and flash faults (T3) on the
  * way; a failing list is shrunk (ddmin) and printed.
  */
@@ -42,7 +42,7 @@ typedef struct rstats {
 	long ops, skipped, nospc, sweeps, cuts, faults, remounts, fault_errors, wronly_reads, nospc_leaks, nospc_stay;
 } rstats_t;
 
-/* A configuration drawn from a seed (§1.4's config space). */
+/* A configuration drawn from a seed. */
 rcfg_t rops_config(uint64_t seed, int layout, int mode, int profile);
 /* An op list drawn from a seed. */
 op_t *rops_generate(const rcfg_t *c, int n);

@@ -1,9 +1,11 @@
 # Name and path limits
 
+How to build the driver for names longer than the stock firmware's, and what that costs.
+
 **Never return a volume containing extended names to Siemens firmware.**
 The normal limit is 126 UTF-16 units per component. EL71 v45 can stop in
 [stock journal replay](stock-journal.md#6-fatal-and-stuck-paths) on a
-record larger than 0x11C bytes at A0565080. A 256-unit name produces a
+record larger than 0x11C bytes (the check at A0565080). A 256-unit name produces a
 540-byte (0x21C) object header. Use a separate private volume for the
 Symbian profile. Rebuilding the driver with stock limits does not convert
 existing data.
@@ -44,21 +46,18 @@ cc app.o lib/libsieffs.a -o app
 | SIEFFS_PATH_MAX | 512 | 3–1024 | UTF-8 bytes including separators and final NUL |
 
 An astral character takes two UTF-16 units. The 1024-byte profile accepts
-up to 1023 UTF-8 bytes before the NUL. Paths still have at most 64
-components. Choose a path limit large enough for the encoded components.
+up to 1023 UTF-8 bytes before the NUL. In both profiles a path goes through at
+most 64 directories. Choose a path limit large enough for the encoded components.
 Paths are supplied by the caller and have no length field on flash.
 
 ## Storage and interoperability
 
-ELKA and SGOLD2 use the same [object header](stock-ffs.md) in both
-profiles. The little-endian 16-bit count at byte 26 precedes the UTF-16
-units at byte 28. There is no new volume marker. During the initial scan,
-a smaller build encountering a live object header above its configured
-name limit returns `SIEFFS_ERR_NAMETOOLONG` before repair, including on
-a read-only request. The failed mount cannot format the volume. Use a
-compatible driver to recover it. This check only protects mounts by
-updated SieFFS builds. A path too long for the caller's build is rejected
-at lookup.
+ELKA and SGOLD2 use the same [object header](stock-ffs.md) in both profiles. The little-endian
+16-bit count at byte 26 precedes the UTF-16 units at byte 28. There is no new volume marker. During
+the initial scan, a build that finds a live object header above its configured name limit returns
+`SIEFFS_ERR_NAMETOOLONG` before repair, including on a read-only request. The failed mount cannot
+format the volume. Use a compatible driver to recover it. A path too long for the caller's build is
+rejected at lookup.
 
 On ELKA a 242-unit header fits inline in 512 bytes. At 243 units the
 header moves to a single-program region. Adding the first part to an
@@ -68,33 +67,34 @@ and one copy of a directory record for unlink. Raising the name limit
 from 126 to 256 increases it from 2016 to 2912 bytes on ELKA and from
 976 to 1496 bytes on SGOLD2.
 
-The older SGOLD reader remains read-only. Its separate host packer keeps
-the legacy 128-byte encoded-name limit, including a UTF-8 marker where
-needed. A smaller caller limit may reject a component during enumeration
-or lookup.
+SGOLD keeps its own limit in every build: a name is at most 128 encoded bytes,
+the UTF-8 marker included. A smaller SIEFFS_NAME_MAX may reject a component
+during enumeration or lookup.
 
-## Memory and tests
+## Memory
 
-Representative ARM926EJ-S, ARM state, GCC -Os sizes in bytes follow.
-Run `make bench-arm` and `make SIEFFS_NAME_MAX=256 SIEFFS_PATH_MAX=1024 bench-arm`
-for the local toolchain. Stack frames exclude callees and interrupts.
-Check the complete call chain on the target before sizing task stacks.
+Sizes in bytes for ARM926EJ-S in ARM state, GCC 14.2.1 at -Os. Run `make bench-arm`
+and `make SIEFFS_NAME_MAX=256 SIEFFS_PATH_MAX=1024 bench-arm` for the local
+toolchain. Stack frames exclude callees and interrupts.
 
 | Allocation | Default | Extended |
 | --- | ---: | ---: |
-| Volume | 7060 | 7060 |
+| Volume | 7080 | 7080 |
 | Scratch per volume | 8192 | 8192 |
 | Open file | 392 | 652 |
 | Directory iterator | 300 | 300 |
 | File status | 520 | 1040 |
 | Directory entry | 516 | 1036 |
 | Internal header in memory | 276 | 536 |
-| Rename stack frame | 888 | 1672 |
-| Mount stack frame | 696 | 952 |
+| Rename stack frame | 1144 | 1920 |
+| Rename replay stack frame | 1192 | 1984 |
+| Object check stack frame | 1024 | 1544 |
+| Mount stack frame | 680 | 936 |
 
-For example, the nested mount, object check and reachability walk
-frames together take 2360 bytes by default and 3392 in the extended
-profile before helper functions, flash callbacks and interrupts.
+Frames add up along a call chain: a mount runs the object check, which walks
+the tree. Check the complete chain on the target before sizing task stacks.
+
+## Tests
 
 `make test-limits` builds three independent sanitizer-enabled programs.
 It checks component and path boundaries, file growth after reopening,

@@ -189,7 +189,7 @@ static int path_ok(const fctx_t *t, const char *p, const view_t *before, const v
 
 /* A rename refused after it wrote the header and before the new entry: the file listed under
  * its new name in its old directory, the state a cut there leaves and the next mount mends
- * (differences.md, "A rename the power failed in"). */
+ * (differences.md, "The mount mends what a cut left in an operation"). */
 static int renamed_in_place(int s, const view_t *before, const view_t *now, const vnode_t *x) {
 	return scen[s].fn == s_rename && !strcmp(x->path, "/z") && !view_find(now, "/a") && same_node(x, view_find(before, "/a"));
 }

@@ -1,9 +1,13 @@
 # The EL71 v45 FFS operation journal (records 1, 2, 4): specification
 
+How the stock firmware journals the file operations that write more than one record, and what it
+does at boot with one a power cut stopped. What the driver does with the journal is in
+[differences.md](differences.md#the-stock-operation-journal).
+
 Source: the EL71 v45 firmware, read-only decompilation and disassembly.
 Function addresses are given for every fact. "Deduced" marks a conclusion drawn from
 several functions rather than read in one place. Record ids are the FFS record ids of
-`stock-ffs.md`; all integers little-endian.
+[stock-ffs.md](stock-ffs.md); all integers little-endian.
 
 ## 0. Primitives (what each write helper does on the flash)
 
@@ -135,11 +139,8 @@ Record 0 whole, 20 bytes (FUN_a04eac18 config) [0x4d] → record 3 whole, 8 byte
 (FUN_a056bb44), u32 1 [0x55] → **record 1: 160 × FF** (FUN_a0565a3c(1,0xa0)) [0x4e] →
 **record 4: 100 × FF** (FUN_a0565a3c(4,100)) [0x58] → root header (FUN_a0566ac4 builds it,
 name `\`, length 1; FUN_a05655a0) [0x47] → its directory record id+1: 256 × FF [0x48].
-So the "twenty pairs 0x00050000/ids 150..188, last 0x00053333" of `stock-ffs.md` M1 is **not
-what the format writes**: read as entries it is states 0/op 5 for entries 0..18 and state
-0x3333/op 5/id 188 at entry 19, i.e. a snapshot taken while the 20th create (since the last
-wrap) was in progress. Likewise record 4 "110, 128, zeros, 0x144" is runtime content (ids
-appended at open, zeroed at close), not the format's.
+A dump with entries in record 1 (states 0 with ops and ids, one at 0x3333) or ids in record 4 is a
+running volume's: ids are appended to record 4 at open and zeroed at close.
 The first boot after a format finds entry 0 at FFFF → J = 0, op 1 replay, end → entry 0
 state 0 (op/id stay FFFF/FFFFFFFF), J = 1.
 
@@ -183,8 +184,7 @@ with id 0 → -0xb8 (that node); else next node; chain end → slot 0, -0xbd.
   0xb if unreadable); every slot whose u16 at +4 is 0 becomes id FFFFFFFF and u16 +4 FFFF
   (+6 untouched, so the entry is all FF); the chosen slot = the lowest such slot, **0 if
   none**; node+1 is rewritten whole (FUN_a056581c, 256 bytes, tag 0x48) even when unchanged;
-  then the header is re-read and the caller continues. (`stock-ffs.md` D3 says such entries
-  become `FFFFFFFF 0000FFFF`; the code writes FFFF into +4..+5 so they are all FF.)
+  then the header is re-read and the caller continues.
 - -0xbd → **directory growth**, linkinode (FUN_a0628638(node,3) + FUN_a0628660) = op 2 below,
   then slot 0 of the new part's record.
 
@@ -268,8 +268,8 @@ room. They do not establish the outcomes for a torn header, a full parent,
 cross-directory moves or other firmware versions.
 
 **Moving a populated directory.** On copies of EL71 v41 and S75 v40 in
-pmb887x-emu, we staged op 4 in slot 0 for a move from `/x/old` to `/y/new`.
-Each directory had room. Stock firmware exposed exactly one copy of the
+pmb887x-emu, op 4 was staged in slot 0 for a move from `/x/old` to `/y/new`,
+with room in each directory. Stock firmware exposed exactly one copy of the
 5,207-byte child file `abc` through OBEX in all eight boots. After shutdown
 its ID and contents still matched the original in each image.
 
@@ -280,10 +280,10 @@ its ID and contents still matched the original in each image.
 | Write new directory header | `/y/new/abc` |
 | Link destination, leave op 4 active | `/y/new/abc` |
 
-On SieFFS 249de53, moving a second file to the name still claimed by the
-header succeeded during this gap. After stock replay, enumeration returned
-two entries with that name, 27 and 12 bytes. Lookup read only the 12-byte file.
-The original was still present. See `tests/test_journal.c` for the mount checks.
+**A second file under the name the header claims.** While the entry is missing, the name in the
+surviving header must count as taken. With another file moved to that name before the replay, the
+stock firmware listed two entries of the name (27 and 12 bytes), and a lookup read only the second.
+`tests/test_journal.c` checks that the driver's mount refuses this.
 
 ### Op 5 — create (FUN_a05660ec open with O_CREAT, FUN_a0565eac)
 Pre: free-slot handling in the parent.
@@ -403,7 +403,7 @@ a0569bf4 4, a056c6c8 11, a0628660 2).
 FUN_a05660ec on open for write without truncate: FUN_a0567cb8(0, 0, …, rec4_id = file) — no
 journal entry (id 0 invalid), only the record-4 append (tag 0x52).
 
-## 5. The FFFF state (item 4)
+## 5. The FFFF state
 - The begin's first write programs only op and id (state FFFF programs nothing). A cut
   before the 0x3333 program leaves state FFFF; a cut during it leaves a partial state (some
   bits of 3333 cleared). Both are replayed as op 1 at that J; FFFF with 0<J<19 also re-programs

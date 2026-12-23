@@ -1,6 +1,6 @@
 # Host build: the library, a simulator of the phones' NOR flash, and the tests.
 #   make test      build and run the tests
-#   make test-phones  host and BB checks on each volume (tests/phones.md)
+#   make test-phones  host and BB checks on each volume (doc/testing.md)
 #   make test-host    complete host suite without private backups
 #   make -j test-power  power cuts and nearly full volumes on the three layouts, in shards
 #   make lib/libsieffs.a

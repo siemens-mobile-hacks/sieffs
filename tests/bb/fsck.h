@@ -1,6 +1,6 @@
 /* SPDX-License-Identifier: MIT */
 /*
- * An image checker written from doc/stock-ffs.md alone (test-plan §1.3): reads the records off
+ * An image checker written from doc/stock-ffs.md alone (doc/testing.md): reads the records off
  * the flash, rebuilds the tree, and checks the invariants a volume the driver left after its own
  * mount must keep.
  */
@@ -19,7 +19,7 @@ typedef struct fsck_opts {
 	 * rounded states, half-cleared entries, orphans). */
 	int raw;
 	/* After a cut and the driver's mount: a file's header may be behind its data
-	 * (differences.md, "No operation journal"), so its last record may run past its size. */
+	 * (differences.md, "Pieces commit on their own"), so its last record may run past its size. */
 	int cut;
 	/* Records nothing leads to are counted, not errors (after a refused close: T9 asserts it). */
 	int orphans_ok;

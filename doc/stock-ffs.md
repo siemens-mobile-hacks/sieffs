@@ -1,15 +1,17 @@
 # The stock firmware's file system: the facts the driver is written from
 
-Facts about the Siemens FFS of the EL71 (SGOLD2 ELKA; firmware v45 in the Ghidra program
-`EL71`, v41 in pmb887x-emu) and of the S75 (SGOLD2), with where each came from. The driver's
-code refers to these by their number. Everything here was read from decompilation, from flash
-dumps and from the emulator's flash trace; nothing was transcribed.
+Facts about the Siemens FFS of the EL71 (SGOLD2 ELKA) and of the S75 (SGOLD2), with where each came
+from. Code, tests and other projects cite them by their labels (F4, W2, J1), so labels are never
+reused or renumbered. Everything here was read from decompilation, from flash dumps and from the
+emulator's flash trace. SGOLD's object format is in [sgold.md](sgold.md), the operations of the
+journal in [stock-journal.md](stock-journal.md).
 
-Addresses are in the fullflash as Ghidra loads it (`0xA0000000` is the start of the flash).
+Addresses are of the EL71 v45 firmware unless another is named, in the fullflash as Ghidra loads it
+(`0xA0000000` is the start of the flash).
 
 ## Sources
 
-- **Ghidra**, `/workspace/ghidra-load/ghidra-projects/es89/EL71.rep`, functions:
+- **Ghidra**, the EL71 v45 firmware, functions:
   - the request state machine: `FFS_ProcessRequestStateMachine` (`a0573ffc`),
     `FFS_ScanAndMountPartition` (`a0573218`), `FFS_FormatBlockHeader` (`a0573094`),
     `FFS_FindBlockWithSpace` (`a05783fc`), `FFS_SelectGcBlock` (`a0578478`),
@@ -24,8 +26,8 @@ Addresses are in the fullflash as Ghidra loads it (`0xA0000000` is the start of 
   - the flag words are a table at `a0820c3c`: `FFFFFFFC`, `FFFFFFF0`, `FFFFFFC0`, `FFFFFF00`.
 - **The emulator**: the stock v41 firmware booted in pmb887x-emu over a flash trace
   (`--trace 'FLASH*' --trace-time`), the trace condensed into operations by
-  `tools/trace-ops.py` (this repository). Its `rules` mode replays the EL71's program regions
-  over the operations: the stock firmware's are without exception.
+  `tools/trace-ops.py`. Its `rules` mode replays the EL71's program regions over the operations:
+  the stock firmware breaks none.
 - **Flash dumps**: the EL71's and the S75's, read with `tools/sieffsimg` and compared entry for
   entry with what node-sie-ffs reads.
 
@@ -117,16 +119,16 @@ or directory, a **part** (the 12-byte record that chains a file's or a directory
   format. A volume whose record 0 differs is taken by the firmware for not initialised.)*
 - **F12. The root** is the header of id 10, attributes `0x8010`, name `\`; its directory record
   has id 11. *(Stock images.)*
-- **F13. The capacity and the free space** the firmware tells over OBEX. Of the blocks but one,
-  each less 32 bytes, a reserve is taken: 4 % of it, or a piece for every block and two more,
-  whichever is more but no more than a block; and a file of the largest record (`0x1FFFC`): its
-  pieces, each with a part of 12 bytes, and two more, and `0x134` bytes. What is left less the
-  parts, 44 bytes (a part and two index entries) per piece and one more, is the capacity. The
-  free space is the room the blocks but one leave for records (a block less the 64 bytes of its
-  two last index entries on the EL71, less its 32-byte header on the S75), less what the valid
-  records take up with their index entries, the reserve and the parts. *(The stock EL71 on its
-  dump, in pmb887x-emu: 17,573,880 and 6,435,064; the stock S75: 27,085,295 and 8,747,819. Both
-  of 2048 byte pieces; the reckoning is node-sie-ffs's, which gives the same.)*
+- **F13. The capacity and the free space** the firmware tells over OBEX. Of the blocks but one, each
+  less 32 bytes, a reserve is taken: 4 % of it but no more than a block, or a piece for every block
+  and two more when that is more; and a file of the largest record (`0x1FFFC`): its pieces, each
+  with a part of 12 bytes, and two more, and `0x134` bytes. What is left less the parts, 44 bytes (a
+  part and two index entries) per piece and one more, is the capacity. The free space is the room
+  the blocks but one leave for records (a block less the 64 bytes of its two last index entries on
+  the EL71, less its 32-byte header on the S75), less what the valid records take up with their
+  index entries, the reserve and the parts. *(The stock EL71 on its dump, in pmb887x-emu: 17,573,880
+  and 6,435,064; the stock S75: 27,085,295 and 8,747,819. Both of 2048 byte pieces; the reckoning is
+  node-sie-ffs's, which gives the same.)*
 - **F14. A volume's ids end where its drive's index does.** `FFS_RegisterDrive` sizes each
   drive's id index from the drive table (`FUN_a058c1cc`; ACount × ASize, both 1 × ASize here):
   `0xC400`, `0x3000` and `0x2000` ids for `FFS_0`, `FFS_1` and `FFS_2` on the EL71 v41 and v45,
@@ -172,27 +174,12 @@ or directory, a **part** (the 12-byte record that chains a file's or a directory
     reclaim's interrupted move, B4);
   - of two valid records of one id the second found is deleted (W4).
   *(Decompilation of `FFS_ScanAndMountPartition`, `a0573218`, and of FUN_a0573020, `a0573020`.)*
-- **W5. What stops the boot.** `eefull_error` restarts the phone unless bit 15 of its second
-  argument is set, and the mount passes it clear for these: an entry at `FC` or `F0` with any
-  entry under it in its block (`0xb1`), a second id found twice in one mount (`0xb2`), an id
-  found twice while a block is being reclaimed (`0xb3`), an entry at `FC` or `F0` in the block
-  being reclaimed (`0xb4`), two blocks being reclaimed (`0xb0`), an entry in no known state
-  (`0x86`, `0x87` in the block being reclaimed), and an interrupted move whose two records differ
-  in size (`0xa4`). A block header in no known state is `0x208` with bit 15 set: it is formatted.
-  The phone restarts into the same mount, so each of these is a phone that does not boot.
-  *(Decompilation of `eefull_error`, `a05712c0`, and of its calls in `a0573218`. In the emulator,
-  the stock EL71 v41 on its dump with a write cut after its entry's F0 and one more file written
-  under it: `ExitCode: 0x00B1 FILE: fmexecc ExitString: FFS_0` within 6 s, at every boot; the
-  same image with the entry deleted first boots and lists the file. The model of the mount in
-  the driver's tests finds nothing to repair on any of the six stock volumes of the EL71's and
-  S75's dumps.)*
 - **W3. The header is not rewritten for every write.** A file of 3,000,000 bytes pushed over
   OBEX, 1,465 records of data, has its header record written 89 times, about once per 16 pieces,
   and its record beside the header (id + 2) as often; a file of 153,616 bytes twice; a file of
   300 bytes replaced once per replacement (202 for 200). A piece is one record whatever the
   size of the writes that fill it: five operations for one of 2048 bytes in the data area, six
   for one of 12 bytes under its entry. *(The stock EL71's trace in pmb887x-emu.)*
-
 - **W4. Two valid records of one id, at mount: the first found is kept, the other is deleted
   on the flash.** `FFS_ScanAndMountPartition` walks the blocks in the order of the volume's
   block table, the block being reclaimed (header `FFFFFFC0`) last, and each block's FIT from its
@@ -208,26 +195,38 @@ or directory, a **part** (the 12-byte record that chains a file's or a directory
   caller: it is called only after the lookup has failed.) *(Decompilation of `a0573218`:
   the lookup at `a05736e8`, the branch for an id already there at `a05737a4`; the emulator's
   cut images: the firmware read the old record on all four.)*
-- **W6. The mount's last check: a block must be able to take another's live records.** When no
-  block is being reclaimed, `FFS_ScanAndMountPartition` ends with
-  `FFS_RecalculateBlockStatistics` (`a05789c8`), and stops with `eefull_error(0x97)` when it
-  returns 1 (FFS partitions: `FLASH_PARTS[].field1_0x4` is 0). For each block the mount has summed
-  (`memman_account_eit_entry`): the next free FIT slot, under the lowest entry; the end of the
-  data area, the highest record's offset plus its data size (on the S75 its exact size: records
-  are packed byte after byte); and what the valid records take
-  (`memman_get_entry_storage_size`: FIT slots and data units on the EL71, size + 16 on the
-  S75). A block's free room is the next slot's offset less the data's end. The check takes the
-  block with the most free room (the first in table order of equal ones), and the block it would
-  reclaim next: of the blocks with dead space (used room, the block less its header and the slot
-  M2 keeps, differs from what its valid records take), the one whose valid records take least,
-  else the least full of the others; the block with the most room is left out unless it holds
-  nothing valid. It returns 1 when the first's free room is less than what the second's valid
-  records take. The write path makes the same check after accounting a record to the block it
-  chose (`FFS_ProcessRequestStateMachine`), and a delete after its accounting (`0x92`).
-  *(Decompilation. In the emulator, the stock EL71 on its `FFS_0` filled by the driver before the
-  check was kept, then files rewritten and deleted: `ExitCode: 0x0097 FILE: fmexecc ExitString:
-  FFS_0` at every boot. The model finds the six stock volumes within it, a whole block free on
-  the EL71's.)*
+- **W5. What stops the boot.** `eefull_error` restarts the phone unless bit 15 of its second
+  argument is set, and the mount passes it clear for these: an entry at `FC` or `F0` with any entry
+  under it in its block (`0xb1`), a second id found twice in one mount (`0xb2`), an id found twice
+  while a block is being reclaimed (`0xb3`), an entry at `FC` or `F0` in the block being reclaimed
+  (`0xb4`), two blocks being reclaimed (`0xb0`), an entry in no known state (`0x86`, `0x87` in the
+  block being reclaimed), and an interrupted move whose two records differ in size (`0xa4`). A block
+  header in no known state is `0x208` with bit 15 set: it is formatted. The phone restarts into the
+  same mount, so each of these is a phone that does not boot. *(Decompilation of `eefull_error`,
+  `a05712c0`, and of its calls in `a0573218`. In the emulator, the stock EL71 v41 on its dump with a
+  write cut after its entry's F0 and one more file written under it: `ExitCode: 0x00B1 FILE: fmexecc
+  ExitString: FFS_0` within 6 s, at every boot; the same image with the entry deleted first boots
+  and lists the file. The model of the mount in the driver's tests (`tests/fw_model.c`) finds
+  nothing to repair on any of the six stock volumes of the EL71's and S75's dumps.)*
+- **W6. The mount's last check: a block must be able to take another's live records.** When no block
+  is being reclaimed, `FFS_ScanAndMountPartition` ends with `FFS_RecalculateBlockStatistics`
+  (`a05789c8`), and stops with `eefull_error(0x97)` when it returns 1 (FFS partitions:
+  `FLASH_PARTS[].field1_0x4` is 0). For each block the mount has summed
+  (`memman_account_eit_entry`): the next free FIT slot, under the lowest entry; the end of the data
+  area, the highest record's offset plus its data size (on the S75 its exact size: records are
+  packed byte after byte); and what the valid records take (`memman_get_entry_storage_size`: FIT
+  slots and data units on the EL71, size + 16 on the S75). A block's free room is the next slot's
+  offset less the data's end. The check takes the block with the most free room (the first in table
+  order of equal ones), and the block it would reclaim next: of the blocks with dead space (used
+  room, the block less its header and the slot M2 keeps, differs from what its valid records take),
+  the one whose valid records take least, else the least full of the others; the block with the most
+  room is left out unless it holds nothing valid. It returns 1 when the first's free room is less
+  than what the second's valid records take. The write path makes the same check after accounting a
+  record to the block it chose (`FFS_ProcessRequestStateMachine`), and a delete after its accounting
+  (`0x92`). *(Decompilation. In the emulator, the stock EL71 on its `FFS_0` filled without keeping
+  to the check, then files rewritten and deleted: `ExitCode: 0x0097 FILE: fmexecc ExitString: FFS_0`
+  at every boot. The model finds the six stock volumes within it, a whole block free on the
+  EL71's.)*
 
 ## Choosing and reclaiming blocks
 
@@ -246,7 +245,6 @@ or directory, a **part** (the 12-byte record that chains a file's or a directory
   to the others, erases the block, writes its header with the erase counter incremented, and
   frees the spare it used. *(node-sie-ffs `records.ts`, whose blocks the stock firmware reads in
   the emulator; `FFS_ScanAndMountPartition` and FUN_a05727fc; a stock image's headers.)*
-
 - **B4. A reclaim a cut of power stopped** is finished after the mount. The mount walks the block
   whose header is `FFFFFFC0` last: its valid records are in the index only where no copy was found
   before (the copies are deleted), and when an entry elsewhere was left at `FC` or `F0`, the
@@ -258,31 +256,27 @@ or directory, a **part** (the 12-byte record that chains a file's or a directory
 
 - **D1. Rename**, journalled as op 4 (J1): clears the entry in the source directory, writes the
   header as a new record with the new parent and name, then writes the entry in the destination.
-  When neither entry exists during a same-directory rename, EL71 v45 restores
-  the name in the surviving header on the next boot (J1). This requires an intact
-  header and room in the parent. A rename onto a name that is taken is refused. *(`FFS_HandleRenameRequest` `a0569d5c`,
+  When neither entry exists during a same-directory rename, EL71 v45 restores the name in the
+  surviving header on the next boot (J1). This requires an intact header and room in the parent. A
+  rename onto a name that is taken is refused. *(`FFS_HandleRenameRequest` `a0569d5c`,
   `FFS_ContinueRename` `a0569bf4`: state `0x52` clears the source entry and writes the header,
   `0x46` writes the destination entry. node-sie-ffs `move()` has another order, and is wrong.)*
 - **D2.** A path is at most 127 UTF-16 units long, `\` and `/` separate names, `X:` chooses a
   drive by its letter, `*` and `?` are refused. Names are found by their hash and then
   compared. *(node-sie-ffs `ffs.ts`; FUN_a056b424, FUN_a056b214.)*
-
-- **D3. A directory entry is cleared as `FFS_ClearDirectoryEntry` (`a056b070`) clears it**: the
-  hash word's low half (the hash; the high half is `FFFF`) written 0, then the id: the entry is
-  `00000000 FFFF0000`. The firmware's free-slot search (`FFS_FindFreeDirectoryEntrySlot`) takes
-  the first entry of id `FFFFFFFF` along the directory's chain; else, finding one of id 0, it
-  rewrites that directory record with every entry whose hash half is 0 made erased (its id
-  `FFFFFFFF`, its hash half `FFFF`: all 8 bytes `FF`) and takes the lowest of them, or slot 0
-  when there is none. An entry of id 0 under a live hash
-  is not freed, and a new entry then goes over slot 0, which may be taken: an in-place write that
-  would set bits, which stops the phone. The driver clears in the same two programs: before,
-  it wrote the 8 bytes in one program, the id first, and a cut could leave the second kind.
-  *(Decompilation: `a056b070`, `a056ba4c`, `a06284d4`.)* Both clears are programs into the
-  directory record where it is: `FUN_a0565974` with 2 bytes at `slot × 8 + 4`, then
-  `FUN_a05659d8` at `slot × 8`, each a request to the flash task (`FUN_a04f2e18`) that it
-  waits for; no record is written, so clearing the entry needs no free room. *(Ghidra
-  /EL71: the calls at `a056b0e8` and `a056b100`; callers of `a056b070` at `a0568f34`,
-  `a05698f4`, `a0569cb4`, `a056c7cc`.)*
+- **D3. A directory entry is cleared as `FFS_ClearDirectoryEntry` (`a056b070`) clears it**: the hash
+  word's low half (the hash; the high half is `FFFF`) written 0, then the id: the entry is `00000000
+  FFFF0000`. The firmware's free-slot search (`FFS_FindFreeDirectoryEntrySlot`) takes the first
+  entry of id `FFFFFFFF` along the directory's chain; else, finding one of id 0, it rewrites that
+  directory record with every entry whose hash half is 0 made erased (its id `FFFFFFFF`, its hash
+  half `FFFF`: all 8 bytes `FF`) and takes the lowest of them, or slot 0 when there is none. An
+  entry of id 0 under a live hash is not freed, and a new entry then goes over slot 0, which may be
+  taken: an in-place write that would set bits, which stops the phone. *(Decompilation: `a056b070`,
+  `a056ba4c`, `a06284d4`.)* Both clears are programs into the directory record where it is:
+  `FUN_a0565974` with 2 bytes at `slot × 8 + 4`, then `FUN_a05659d8` at `slot × 8`, each a request
+  to the flash task (`FUN_a04f2e18`) that it waits for; no record is written, so clearing the entry
+  needs no free room. *(Ghidra /EL71: the calls at `a056b0e8` and `a056b100`; callers of `a056b070`
+  at `a0568f34`, `a05698f4`, `a0569cb4`, `a056c7cc`.)*
 
 ## The operation journal
 
@@ -303,37 +297,31 @@ or directory, a **part** (the 12-byte record that chains a file's or a directory
   begin over an entry still at `3333` stops the phone. *(Decompilation: `a0567cb8` begin,
   `a0567d64` end, `a0567848` the boot's scan, `a05693a4` the replay, `a05683fc` the sizes. Stock
   dumps hold record 1 with entries of ops 3, 5, 6, 7, 10 and 11 ended, and ids in record 4.)*
-  See `stock-journal.md` for each operation and its replay. The driver does
-  not journal its own operations. It can end an existing ELKA op 4 in record 1
-  after verifying the recovered file entry, and undo an op 11 not committed yet. Other pending operations
-  stay read-only for stock recovery (`differences.md`).
+  See [stock-journal.md](stock-journal.md) for each operation and its replay, and
+  [differences.md](differences.md#the-stock-operation-journal) for what the driver does with it.
 
 ## Formatting
 
-- **M1.** The firmware formats a volume block by block (on an erased region it erases blocks
-  0 to 27 first), then writes the records 0, 3, 1 and 4, then the root's header (id 10) and its
-  directory record (id 11), in that order: the trace of a format. Record 3 is 8 bytes, a time and
-  a 1; records 1 and 4 are written as new records with no data, 160 and 100 bytes of `FF`
-  (J1). An earlier reading took a dump of record 1 during a create (twenty entries of op 5, the
-  last in progress) for the format's: a volume formatted so made the firmware's first boot replay
-  a create of id 188, deleting header 188 when no entry led to it. Without
-  records 1, 3 and 4 the firmware builds its root anew over a volume and what was in it is no
-  longer listed.
+- **M1.** The firmware formats a volume block by block (on an erased region it erases blocks 0 to 27
+  first), then writes the records 0, 3, 1 and 4, then the root's header (id 10) and its directory
+  record (id 11), in that order: the trace of a format. Record 3 is 8 bytes, a time and a 1; records
+  1 and 4 are written as new records with no data, 160 and 100 bytes of `FF` (J1). A record 1 with
+  entries in it is a running volume's, never a format's: the firmware's first boot would replay what
+  they say. Without records 1, 3 and 4 the firmware builds its root anew over a volume and what was
+  in it is no longer listed.
 - **M2. A block is never filled to its last slot.** Every block of the stock dumps keeps at least
-  one slot between its data area and its lowest entry (0x20 bytes on the EL71, 0x10 on the S75).
-  A block the driver filled to its last slot stalls the stock firmware at boot, on both phones:
-  it clears a directory entry outside any record and then writes nothing more. *(Emulator runs of
-  the stock firmware on volumes the driver had written into.)*
+  one slot between its data area and its lowest entry (0x20 bytes on the EL71, 0x10 on the S75). A
+  block filled to its last slot stalls the stock firmware at boot, on both phones: it clears a
+  directory entry outside any record and then writes nothing more. *(Emulator runs of the stock
+  firmware on volumes the driver had written into.)*
 
 ## Not established
 
 - The order of the operations of a reclaim on the flash, operation by operation (the trace of a
-  reclaim in the emulator ends where the emulator crashed; see FW89's `doc/emu-gaps/`).
+  reclaim in the emulator ends where the emulator crashed).
 - What the stock firmware does to a directory's deleted entries at boot (the trace shows entries
   cleared at 2.18 s: their id written as 0).
-- Whether the stock firmware reclaims a block at boot or only when a write needs room; the
-  driver does only the latter. (node-sie-ffs's notes: the ELKA firmware reclaims every block with
-  deleted records before it starts; the EL71 erased 7 blocks at boot on a volume the driver had
-  written.)
-- What the firmware keeps in records 1, 3 and 4, and whether it needs them current: the driver
-  writes them once, at a format, and leaves them alone.
+- When exactly the stock firmware reclaims at boot. (node-sie-ffs's notes: the ELKA firmware
+  reclaims every block with deleted records before it starts; the EL71 erased 7 blocks at boot on a
+  volume the driver had written. The S75 leaves a deleted entry where it is.)
+- Whether the firmware ever reads record 3 after the format, or needs it current.

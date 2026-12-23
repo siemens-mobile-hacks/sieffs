@@ -1,77 +1,56 @@
 # sieffs
 
-A file system driver for Siemens FFS on SGOLD and SGOLD2 phones, written
-from what the stock firmware does, to replace littlefs where the phone's own file system is
-wanted.
+A C driver for the flash file system (FFS) of Siemens SGOLD and SGOLD2 phones. It reads what the
+stock firmware wrote and writes what the stock firmware reads, so that other firmware can share a
+volume with the phone's own.
 
-**Extended names are for private volumes only.** A volume with names longer
-than 126 UTF-16 units can stop Siemens firmware from booting. Keep such a
-volume away from stock firmware. See [build limits](doc/build-limits.md)
-for the optional Symbian profile and ABI requirements.
-
-- [SGOLD](doc/sgold.md) supports S66 and related models. Reads are the default.
-  Enable experimental writes explicitly on disposable copies or private volumes.
-  A writable mount repairs what a cut of power left there too. The details
-  below are those of ELKA (EL71) and SGOLD2 (S75).
-- One C library, no operating system dependencies: `src/`, the API in `include/sieffs.h`.
-  C17, MIT.
+- One C17 library with no operating system dependencies: `src/`, the API in
+  [`include/sieffs.h`](include/sieffs.h). MIT.
+- The caller gives the flash (read, program, erase over `nblocks` blocks) and all memory. The driver
+  allocates nothing and keeps no state outside the structures it is given.
+- Three layouts: ELKA (EL71, C81, E71, M81, S68), SGOLD2 (S75, SL75) and [SGOLD](doc/sgold.md) (S66
+  and related models). SGOLD is read-only by default; its writes are experimental, for disposable
+  copies and private volumes. What follows describes ELKA and SGOLD2.
 - With the default limits the driver uses the stock layout and write order
-  (`doc/stock-ffs.md`), so that the stock firmware and the other implementations read what it
-  wrote, and it reads what they wrote. Where it differs: `doc/differences.md`.
-- The caller gives the flash (read, program, erase over `nblocks` blocks) and all memory; the
-  driver allocates nothing and keeps no state outside the structures it is given.
-- Power loss protection applies to individual record replacements. A new record becomes
-  valid only when complete. Each piece of a file commits independently, so an interrupted
-  overwrite can leave new pieces alongside old ones. The size and chain commit separately.
-  Shrinking commits the shorter header before reclaiming the old tail. An interrupted
-  rewrite with `O_TRUNC` can leave the old file, an empty file or committed new data.
-  On mount, the driver selects the same records as the stock firmware. It uses the tree
-  to repair interrupted renames, half-cleared entries and unreachable records
-  when the evidence is consistent (`doc/differences.md`). ELKA and SGOLD2 use
-  stock journal operation 4 for file and directory moves and recover validated
-  moves before ordinary writes resume, as SGOLD does its own operation 0x0b. An unresolved stock operation
-  makes the volume read-only to preserve the state needed for stock replay.
-  Check `vol.readonly` even when mount succeeds. A clean mount or a mount with
-  `cfg.readonly` writes nothing.
+  ([facts](doc/stock-ffs.md)). [Where it differs](doc/differences.md) is listed with the reasons.
+
+**Extended names are for private volumes only.** A volume with names longer than 126 UTF-16 units
+can stop Siemens firmware from booting. Keep such a volume away from the stock firmware. The build
+option is described in [build limits](doc/build-limits.md).
+
+## Power loss
+
+- A new record becomes valid only when it is complete, and replaces the old one after that.
+- **Each piece of a file commits on its own.** An interrupted overwrite can leave new pieces beside
+  old ones; the size and the chain commit separately. An interrupted rewrite with `O_TRUNC` can
+  leave the old file, an empty file or committed new data. A caller that needs the old or the new
+  file whole writes a new file, deletes the old one and renames.
+- Shrinking commits the shorter header before it deletes the old tail.
+- A rename or move is journaled as the firmware's own (operation 4, on SGOLD 0x0b) and completed at
+  the next writable mount.
+- The mount takes the same records as the stock firmware, and repairs interrupted operations when
+  the evidence is consistent. When it is not, or when an operation of the stock firmware is pending
+  that the driver can't finish, the volume is read-only: **check `vol.readonly` even when the mount
+  succeeds.** A clean mount, or one with `cfg.readonly`, writes nothing.
 
 ## Build
 
     make                  lib/libsieffs.a
-    make test-all         all host, private-image and stock emulator suites
+    make test-host        all host tests, without private inputs
+    make test             the main part of them
     make -j test-power    a cut of power at every flash operation, and nearly full volumes
-    make test-host        all regular host suites, including limits and black-box tests
-    make test-phones      simulated NOR using 26 firmware profiles and all 78 drives
-    make test-images      real filesystem checks on private copies of those 78 drives
-    make test-stock       stock emulator checks for all four ready-screen fixtures
-    make test-limits      UTF-16, long paths, relocation and cross-build refusal
-    make test-journal     stock operation recovery checks on simulated NOR
-    make test-found       states found in backups of phones, with power cuts
-    make test             the host tests (tests/, with the NOR simulator tests/nor_sim.c), ASan/UBSan
-    make bench            readable tables of CPU time, flash traffic and erases for each layout
-    make bench-csv        raw benchmark results, with CPU ns per run and total flash counters
-    make bench-phone      the same workloads with FW89 volume sizes and index capacities
-    make bench-phone-csv  raw results for the FW89 volume sizes
-    make bench-arm        ARM926EJ-S object, RAM and stack sizes (arm-none-eabi GCC and binutils)
-    make img              build/sieffsimg, the driver on an image of a volume (tools/sieffsimg.c)
-    make build/sgold-pack build a fresh SGOLD test volume from a host directory (doc/sgold.md)
+    make bench            CPU time, flash traffic and erases for each layout
+    make bench-phone      the same with FW89's volume sizes and index capacities
+    make bench-arm        ARM926EJ-S object, RAM and stack sizes
+    make img              build/sieffsimg, the driver on an image of a volume
+    make build/sgold-pack builds a fresh SGOLD volume from a host directory (doc/sgold.md)
+    make test-all         the host tests, then those on private images and in the emulator
 
-The [phone matrix](tests/stock/README.md) lists supported firmware versions,
-private input requirements and how to resume long emulator runs. For a checkout
-without phone dumps use `make test-host`. Missing private inputs fail `test-all`.
-
-See [the FW89 speed results](tests/stock/speed.md) for timings, flash counts and RAM costs.
-
-`make bench` and `make bench-phone` also compare flash traffic with recorded EL71 and S75 firmware runs.
-With `EL71v41lg91.bin` or `S75v40lg1.bin` in `../fullflashes` (override with
-`SIEFFS_STOCK_FULLFLASHES`), it replays the operations on RAM copies using the current
-driver. For each missing dump it labels and uses the saved Sieffs results from
-[`io.csv`](tests/stock/io.csv). Negative percentages mean fewer bytes than stock.
-CPU times are host measurements. See [the benchmark procedure](tests/stock/README.md#read-and-write-benchmarks)
-to measure stock firmware again.
-
-`make bench-arm` uses ARM state and `-Os`. Override the tool prefix with `CROSS_COMPILE`.
-Stack numbers are per function and exclude callees and interrupt handlers. See the
-[embedded results](tests/stock/embedded.md) for FW89 measurements and allocation changes.
+The host tests need a C compiler with ASan and UBSan, and Python 3. The other test targets, what
+they check and what is not covered are in [testing.md](doc/testing.md). `make test-all` fails
+without the private inputs described in [tests/stock](tests/stock/README.md). `bench-csv` and
+`bench-phone-csv` print raw counters. `bench-arm` uses `arm-none-eabi-` tools; `CROSS_COMPILE`
+overrides the prefix. [Performance](tests/stock/performance.md) has the results.
 
 ## Use
 
@@ -83,9 +62,9 @@ sieffs_flash_t flash = { my_ctx, my_read, my_program, my_erase, base, block_size
                                               finds a block completely erased (no erase before
                                               its format then) */
 sieffs_config_t cfg = { 0 };
-sieffs_volume_t vol = {0};
+sieffs_volume_t vol = { 0 };
 
-cfg.layout      = SIEFFS_LAYOUT_ELKA;      /* or SIEFFS_LAYOUT_SGOLD2, SIEFFS_LAYOUT_SGOLD (read-only by default) */
+cfg.layout      = SIEFFS_LAYOUT_ELKA;      /* or SIEFFS_LAYOUT_SGOLD2, SIEFFS_LAYOUT_SGOLD */
 cfg.name        = "FFS_0";                 /* the name in the blocks' headers */
 cfg.chunk_size  = 2048;                    /* the largest piece size the piece buffers take: 2048 for
                                               FFS_0 and FFS_1, 4096 for FFS_2; a volume of larger
@@ -96,76 +75,101 @@ cfg.index.n     = n;
 cfg.blocks      = blocks;                  /* nblocks sieffs_block_t */
 cfg.scratch     = scratch;                 /* sieffs_scratch_size() bytes */
 cfg.scratch_size = sizeof(scratch);
+cfg.id_limit    = 0xC400;                  /* on a volume the stock firmware reads: the ids its
+                                              index holds (stock-ffs.md, F14) */
 
 sieffs_mount(&vol, &flash, &cfg);          /* a volume that was never formatted mounts
-                                               empty and read only: sieffs_format() it then */
+                                              empty and read only: sieffs_format() it then */
 sieffs_set_clock(&vol, sieffs_fat_time(year, month, day, hour, min, sec));
 sieffs_mkdir(&vol, "/dir");
 sieffs_file_t f;
-uint8_t piece[sieffs_piece_size(cfg.chunk_size)];  /* one piece per writer */
+uint8_t piece[2048];                       /* sieffs_piece_size(cfg.chunk_size), one per writer */
 sieffs_open(&vol, "/dir/file", SIEFFS_O_WRONLY | SIEFFS_O_CREAT, piece, &f);
 sieffs_write(&f, data, sizeof(data));
 sieffs_close(&f);
 ```
 
-Zero-initialize the volume before its first mount and preserve it across mounts. A new mount
-attempt invalidates all handles and discards buffered writes even if validation fails. Call
-`sieffs_unmount` first to flush pending writes.
+**Mounting.** Zero-initialize the volume before its first mount and keep it across mounts. A mount
+attempt invalidates all handles and discards buffered writes even if it fails; call `sieffs_unmount`
+first to flush them. `cfg.scan_first` (the block the phone's table lists first), `cfg.wear_spread`
+and `cfg.trust_blank` are described in the header.
 
-The API: `mount`, `unmount`, `format`, `formatted`; files `open`, `close`, `flush`, `read`, `write`,
-`seek`, `truncate`; names `unlink`, `mkdir`, `rmdir`, `rename`, `stat`, `set_time`, `set_attr`;
-directories `opendir`, `readdir`, `closedir`; `statvfs`, `obex_space` (stock firmware figures), `gc`.
-Paths are UTF-8 with `/` as the separator and are stored as the firmware stores them, in UTF-16. `sieffs_write(file, NULL, n)`
-writes `n` zero bytes. What is written is on the flash in whole pieces: a piece the writes
-leave short of its end, and the file's header, go to the flash when the piece is complete, the
-file is truncated, flushed or closed (`doc/differences.md`, W3). A new file is written at its first
-flush, truncate or close, data, header, entry: until then no path finds it. A file has one handle open for writing
-at a time, and 25 files at most are open for writing (`SIEFFS_ERR_BUSY`); a handle open for
-writing needs its piece buffer, and is not moved until it is closed. A write past a file's end
-fills what lies between with zeros. The driver is not reentrant: one caller at a time per volume is the
-caller's to see to.
+**The flash callbacks** get offsets within the volume, from 0; the driver never uses `base` itself,
+so the port adds it. A port programs as its chip takes it. On the EL71 that is words at even
+addresses, and 1 KiB regions, which the driver's layout keeps to (`tests/nor_sim.c` enforces the
+rules; `tools/trace-ops.py TRACE LO HI rules` replays them over an emulator's flash trace).
 
-A full volume can always delete: every write leaves room for the directory record an `unlink`
-or `rmdir` writes, outside the empty block kept for reclaims, and is refused
-(`SIEFFS_ERR_NOSPC`) a little earlier than the bytes alone would say when it cannot
-(`doc/differences.md`, "A full volume can always delete").
+**The API**, without its `sieffs_` prefix:
 
-A flash port programs as its chip takes it. On the EL71 that is words at even addresses, and the
-regions of 1 KiB of the index area are in the chip's control mode, which the driver's layout
-keeps to (`tests/nor_sim.c` enforces both rules; `tools/trace-ops.py TRACE LO HI rules` replays
-them over an emulator's flash trace).
+| For | Functions |
+| --- | --- |
+| Volumes | `mount`, `unmount`, `format`, `formatted`, `set_clock`, `fat_time` |
+| Files | `open`, `close`, `flush`, `read`, `write`, `seek`, `truncate` |
+| Names | `unlink`, `mkdir`, `rmdir`, `rename`, `stat`, `set_time`, `set_attr` |
+| Directories | `opendir`, `readdir`, `closedir` |
+| Room | `statvfs`, `obex_space` (the stock firmware's figures), `gc`, `gc_ahead` (for an idle caller) |
 
-## Checking against the other implementations
+- Paths are UTF-8 with `/` as the separator, at most 511 bytes.
+- `sieffs_write(file, NULL, n)` writes `n` zero bytes. A write past a file's end fills the gap with
+  zeros.
+- A piece that isn't full waits in the writer's buffer, and the header is written when the file is
+  truncated, flushed or closed. A new file has no path until its first flush, truncate or close.
+- A file has one writer at a time, and 25 files at most are open for writing (`SIEFFS_ERR_BUSY`). A
+  writer needs its piece buffer, and its handle is not moved until it is closed.
+- A full volume can always delete: a write that would take that room is refused
+  (`SIEFFS_ERR_NOSPC`).
+- The driver does not lock. One caller at a time per volume is the caller's to see to.
+
+## The image tool
 
     sieffsimg IMAGE OFFSET BLOCK_SIZE NBLOCKS ELKA|SGOLD2|SGOLD NAME CHUNK COMMAND
 
-mounts the volume at `OFFSET` of `IMAGE` (blocks one behind the other; a file named by
-`SIEFFSIMG_MAP` gives the image offset of each block otherwise) and runs one command: `ls`,
-`tree`, `hash` (each file's size and an FNV-1a of its bytes), `get`, `put`, `mkdir`, `rm`, `mv`,
-`stat`, `info`, `format [tree DIR]`, `gc`. `SIEFFSIMG_RO` keeps the image as it is. `CHUNK` is
-`cfg.chunk_size`: 4096 mounts any volume, and is what `format` of a never formatted one writes.
+mounts the volume at `OFFSET` of `IMAGE` and runs one command. `CHUNK` is `cfg.chunk_size`: 4096
+mounts any volume, and is what `format` writes to one that was never formatted.
 
-What was checked this way, against node-sie-ffs over flash dumps (the host tests: 4965 checks,
-255 power cuts on each layout):
+| Command | Does |
+| --- | --- |
+| `ls [PATH]`, `hash [PATH]` | lists the tree; `hash` gives each file's size and an FNV-1a of its bytes |
+| `stat PATH`, `file-id PATH` | size, attributes and time; the header's id |
+| `get PATH OUT`, `put PATH IN` | copies a file out or in |
+| `mkdir PATH`, `rm PATH`, `mv FROM TO` | edits the tree |
+| `tree DIR` | copies a host directory's tree into the volume |
+| `format [tree DIR]`, `gc` | formats the volume, and fills it; reclaims every block with dead records |
+| `info`, `obex-info` | state, repairs, capacity and free space, in the driver's or the stock's figures |
 
-- EL71, three volumes: the same number of records, the same trees (320, 94 and 278 entries),
-  and 544 of 544 files with the same bytes.
-- S75, three volumes: the same number of records, 708 of 709 files with the same bytes. The one
-  that differs is a file the stock firmware named with a NUL unit inside its name
-  (`differences.md`).
-- Both ways: a volume the driver formats and fills from a directory tree, and one it writes
-  into, renames in and deletes from, read back by node-sie-ffs with identical files.
+A command that writes, and the mount's repairs before it, change `IMAGE` in place, except on
+[SGOLD](doc/sgold.md#edit-a-disposable-volume).
 
-## The stock firmware
+| Variable | Effect |
+| --- | --- |
+| `SIEFFSIMG_RO` | mounts read-only and keeps the image as it is |
+| `SIEFFSIMG_MAP` | a file with the image offset of each block, in hexadecimal, for a volume in several runs |
+| `SIEFFSIMG_SCAN_FIRST`, `SIEFFSIMG_ID_LIMIT` | `cfg.scan_first`, `cfg.id_limit` |
+| `SIEFFSIMG_SGOLD_OUT` | the new image an SGOLD edit writes |
+| `SIEFFSIMG_CUT=N` | cuts the power after N flash operations |
+| `SIEFFSIMG_IO` | prints the bytes read and programmed and the blocks erased by `get` and `put` |
 
-[Read and write benchmarks](tests/stock/performance.md) compare flash traffic on the EL71 and S75.
+## What was checked
 
-The stock EL71 and S75 firmware, run in the emulator over volumes the driver wrote, keeps what
-the driver wrote: files added to the phone's own volumes, and a volume the driver formatted. The
-driver can be the phone's file system with the stock one beside it (`doc/differences.md`,
-"Checked against the stock firmware").
+- **Against node-sie-ffs**, an independent reader, over flash dumps: the same trees and records on
+  three EL71 and three S75 volumes, and the same bytes in 544 of 544 and 708 of 709 files. The one
+  that differs has a NUL unit inside its name
+  ([names](doc/differences.md#directories-names-and-paths)). node-sie-ffs also reads identical files
+  from volumes the driver formatted, filled and edited.
+- **Against the stock firmware** in the emulator: the EL71, S75, CX70 and SL65 firmware boots on
+  volumes the driver wrote, reads them and writes on, also after power cuts
+  ([ELKA and SGOLD2](doc/differences.md#checked-against-the-stock-firmware),
+  [SGOLD](doc/sgold.md#checked-against-the-stock-firmware)).
 
 ## Documents
 
-- `doc/stock-ffs.md`: the facts of the stock file system, with where each came from.
-- `doc/differences.md`: where the driver's behaviour is not the firmware's, and why.
+| Document | Holds |
+| --- | --- |
+| [stock-ffs.md](doc/stock-ffs.md) | the facts of the stock file system, with where each came from |
+| [stock-journal.md](doc/stock-journal.md) | the stock firmware's operation journal and its replay |
+| [differences.md](doc/differences.md) | where the driver's behaviour is not the firmware's, and why |
+| [sgold.md](doc/sgold.md) | the SGOLD layout: reading, editing, repairs, format facts |
+| [build-limits.md](doc/build-limits.md) | longer names and paths, and what they cost |
+| [testing.md](doc/testing.md) | what the host tests check, and what they don't |
+| [tests/stock/README.md](tests/stock/README.md) | tests on private images and with the stock firmware |
+| [tests/stock/performance.md](tests/stock/performance.md) | flash traffic, CPU time, memory |

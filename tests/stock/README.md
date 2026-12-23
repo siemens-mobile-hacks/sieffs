@@ -1,4 +1,8 @@
-# Testing every phone
+# Tests on real volumes and with the stock firmware
+
+These tests need private fullflashes: checks of the driver on the volumes of 26 firmware images, and
+suites that boot the stock firmware in the emulator over what the driver wrote. The tests that need
+neither are in [testing.md](../../doc/testing.md).
 
 `make test-all` runs the host tests, private-image checks and stock emulator
 suites. Each independent target runs even if another target fails. A missing
@@ -20,13 +24,8 @@ using the independent node-sie-ffs reader. No stock data is distributed.
 | SGOLD2 | S75 v40 and v52, SL75 v52 |
 | ELKA | C81 v51, E71 v45, EL71 v41 and v45, M81 v51, S68 v52 |
 
-`make test-phones` runs the host and black-box cases that accept real drive
-geometry on all 78 profiles. `make test-host` also runs the standard unit,
-journal, limits, SGOLD image and black-box suites. Tests that deliberately
-need tiny flash, a fixed fault location, or a particular journal format run
-on their own fixtures. These targets do not need private images. See the
-[host coverage by layout](../phones.md) for per-drive workloads, including
-the SGOLD move interruption and reclamation tests.
+`make test-phones` runs host and black-box cases on simulated volumes of all 78 geometries, without
+private images ([phone matrix](../../doc/testing.md#phone-matrix)).
 
 ## Stock volumes without an emulator
 
@@ -43,7 +42,7 @@ The original tree and input SHA-256 must still match.
 
 CX75 v13 Data has 71 usable blocks and fails the mount integrity check.
 The test expects a read-only volume, and no edits, for this exact input. The three
-[embedded NUL names](../../doc/differences.md) are tracked by digest and
+[embedded NUL names](../../doc/differences.md#directories-names-and-paths) are tracked by digest and
 path. Every other rejected volume and file read failure fails the suite.
 
 ## Emulator checks with real stock firmware
@@ -89,12 +88,11 @@ cannot be resumed as a full run.
 SIEFFS_STOCK_CUTS=rm:1,mv:6,mvdir:7,folder:1 make test-stock STOCK_PHONE=el71 STOCK_SUITE=driver-cuts
 ```
 
-Set `SIEFFS_STOCK_EMU_SL65` or the corresponding uppercase model suffix
-to override the executable per phone. The SGOLD tests wait for the phone
-to serve a known file over OBEX. This avoids depending on the exact
-wallpaper and [SL65 display dimensions](../../doc/sgold-stock-test.md).
-EL71 and S75 also compare their ready screens. The runner never modifies
-the emulator.
+Set `SIEFFS_STOCK_EMU_SL65` or the corresponding uppercase model suffix to override the executable
+per phone. The SGOLD tests wait for the phone to serve a known file over OBEX, not for a ready
+screen, because the screen varies with the wallpaper, the network status and the panel emulation
+(the SL65's comes out at 130x130 instead of 132x132). EL71 and S75 also compare their ready screens.
+The runner never modifies the emulator.
 
 For EL71 and S75, host load can trigger stock radio panics before the
 first OBEX request. To run those models with the same fixed guest clock
@@ -120,28 +118,32 @@ to QEMU. Ready screens and file comparisons stay enabled.
   stopped part way: QEMU on `SIGTERM` stops the CPU and completes the flash writes it was given,
   so the fullflash is what a cut of power leaves. The driver's view of it, read only, must be what
   the phone then lists and reads, and the driver's view after the phone's boot the same.
-- `roundtrip` on EL71 and S75 covers a 2 MiB file and a directory of 120 files, 40 deleted, written by the driver and
-  read by the phone; four files of 48 KiB and 40 small ones with deletes written by the phone
-  and read by the driver, before and after the phone's next boot; then the driver's changes in
-  the phone's directory read by the phone. A file over 64 KiB is checked by the size the phone
-  lists: the emulated phones' serial link drops OBEX transfers of a MiB or two, and stalls after
-  a few hundred KiB or some forty files in one session, on an untouched stock image too; the
-  phone's writes go in sessions of at most 100 KiB, each operation counted as 3 KiB.
-  On CX70 and SL65 use a two-piece file, CP1252 and UTF-8 names, a rename,
-  stock-side replacement and deletion, then another driver edit and cold
-  boot. The SGOLD transport loses large transfers. Its cut cases also use
-  shorter payloads.
+- `roundtrip` on EL71 and S75 covers a 2 MiB file and a directory of 120 files, 40 of them deleted,
+  written by the driver and read by the phone; four files of 48 KiB and 40 small ones with deletes
+  written by the phone and read by the driver, before and after the phone's next boot; then the
+  driver's changes in the phone's directory read by the phone. A file over 64 KiB is checked by the
+  size the phone lists: the emulated phones' serial link drops OBEX transfers of a MiB or two, and
+  stalls after a few hundred KiB or some forty files in one session, on an untouched stock image
+  too; the phone's writes go in sessions of at most 100 KiB, each operation counted as 3 KiB. On
+  CX70 and SL65 it uses a two-piece file, CP1252 and UTF-8 names, a rename, stock-side replacement
+  and deletion, then another driver edit and cold boot. The SGOLD transport loses large transfers.
+  Its cut cases also use shorter payloads.
 - `order` duplicates a record in another block. The mount must retain the
   record the table lists first and delete the other, even across disjoint
   runs (`first=32` on the S75).
 
+Outcome of the suites on EL71 and S75: every image booted. Three cuts (a delete after its first
+program, a rename after its sixth, a move after its eighth) made the phone, booted first, list a
+file it could not open, in a revision of the driver that did not journal its moves and cleared
+entries in place. The driver now replaces the whole directory record, and the suites fail on any
+such listing.
+
 The EL71 panics in `l1bbcsg` in about a third of its boots in the emulator, before anything is
 sent to it; such a boot is tried again on the image as it was, up to four times.
 
-Previously the phone could list an unreadable file or serve both paths
-after an interrupted move. These are regression checks. Any disagreement
-fails the suite, including when the same cut passes with the driver booted
-first. `SIEFFS_STOCK_VERBOSE=1` prints the individual file requests.
+Any disagreement fails the suite, including one that appears only with the
+phone or only with the driver booted first. `SIEFFS_STOCK_VERBOSE=1` prints
+the individual file requests.
 
 ## Read and write benchmarks
 
@@ -192,12 +194,12 @@ mkdir -p build/bench-qemu
 ```
 
 The two implementations start from copies of the same dump with one deterministic file per size
-added to FFS_0. Stock boots normally and can reclaim blocks. The host driver remounts its
-copy before each operation. Neither boot nor mount traffic enters the counters. Each side
-reads the seeded files, creates an equal number of new files and replaces them with different bytes of the
-same length. Every read and each write's separate readback must match byte for byte.
-The benchmark counts a complete file operation including open and close. The host uses
-one data call per file. Stock uses its usual OBEX request handling and buffering.
+added to FFS_0. Stock boots normally and can reclaim blocks. The host driver remounts its copy
+before each operation. Neither boot nor mount traffic enters the counters. Each side reads the
+seeded files, creates an equal number of new files and replaces them with different bytes of the
+same length. Every read and each write's separate readback must match byte for byte. The benchmark
+counts a complete file operation including open and close. The host uses one data call per file.
+Stock uses its usual OBEX request handling and buffering.
 
 - Stock reads count ARM data load widths in the FFS_0 window, including the B0000000 alias.
   The plugin excludes instruction fetches. Counts can include status reads and background

@@ -1,6 +1,6 @@
 /* SPDX-License-Identifier: MIT */
 /*
- * The reference model (test-plan §1.2): a tree of directories and files with the driver's
+ * The reference model (doc/testing.md): a tree of directories and files with the driver's
  * documented semantics. A file's committed bytes are what stat(), readdir and other handles see;
  * a write handle has its private view, committed by flush and close (sieffs.h, W3). A file
  * created by a writing open is unlisted until its first flush or close.

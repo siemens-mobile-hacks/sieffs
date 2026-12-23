@@ -1,18 +1,21 @@
 # SGOLD volumes
 
-The SGOLD layout covers the 16-bit object format on S66 and related phones.
-Select `SIEFFS_LAYOUT_SGOLD` explicitly. It has its own object, name, link
-and directory handling. Sharing a block format with SGOLD2 does not make
-the two object formats interchangeable.
+The SGOLD layout is the 16-bit object format of the S66 and related phones: how to read and edit
+such a volume, what the mount repairs, what was checked against the stock firmware, and where the
+format's facts come from. Select `SIEFFS_LAYOUT_SGOLD` explicitly. It has its own object, name,
+link and directory handling: sharing a block format with SGOLD2 does not make the two object
+formats interchangeable.
+
+**Keep mounts of a phone's own storage read-only.** Writing is experimental, for disposable copies
+and private volumes. The checks against the stock firmware below ran in the emulator only.
 
 ## Read a volume
 
 Supply one volume per mount, with blocks in the order of its firmware's
 address/length table. The read callback translates logical offsets to
-physical blocks. Program and erase callbacks may be NULL. By default the mount is
-read-only. It needs
-a readable configuration record, root header and root directory data. An
-ordinary mount refuses format, writes and metadata changes.
+physical blocks. By default the mount is read-only: it refuses format, writes and
+metadata changes, and the program and erase callbacks may be NULL. It needs a
+readable configuration record, root header and root directory data.
 Open files with `SIEFFS_O_RDONLY`. Regular stat, directory traversal, file
 reads and seek use the existing public API. The reported capacity and free
 space estimate the stock volume's contents, not permission to write. A
@@ -41,18 +44,36 @@ binary read-only mode, and the tool does not infer a platform from its name.
 
 ## Edit a disposable volume
 
-See [host image editing](sgold-edit.md) for CLI examples. In the C API,
-zero-initialize the configuration, set `cfg.sgold_write = 1`, leave
-`cfg.readonly = 0`, and supply both program and erase callbacks. Keep
-phone storage read-only. The write option is for copies and private volumes.
-Rebuild clients with the same public header as the library.
+### On the host
 
-Check `vol.readonly` on return. The driver walks the root tree, checking
-ownership, links, piece lengths, stored name hashes, duplicate names and
-missing or unreachable records. A four-byte slot in the 80-byte journal is
-treated as completed only with a cleared state byte, and what follows the
-last slot used must be erased. These checks detect structural problems.
-They cannot detect all changes to file contents.
+`sieffsimg` (`make img`) always opens an SGOLD image read-only. To edit, set `SIEFFSIMG_SGOLD_OUT`
+to an unused filename: a successful edit writes a complete new image of the same size there. The
+variable cannot be combined with `SIEFFSIMG_RO`, `SIEFFSIMG_CUT` or another layout. Inspection
+commands do not save edits. For a four-block volume made by `sgold-pack`
+([below](#create-a-fresh-test-image)):
+
+```sh
+SIEFFSIMG_SGOLD_OUT=added.bin build/sieffsimg new.bin 0 131072 4 SGOLD FFS_B 1024 put /test.txt input.txt
+build/sieffsimg added.bin 0 131072 4 SGOLD FFS_B 1024 get /test.txt extracted.txt
+cmp input.txt extracted.txt
+SIEFFSIMG_SGOLD_OUT=moved.bin build/sieffsimg added.bin 0 131072 4 SGOLD FFS_B 1024 mv /test.txt /renamed.txt
+```
+
+For a split volume use the verified block list of that exact image (`SIEFFSIMG_MAP`, above). An
+edit needs exactly one offset per block, and the blocks must be disjoint and entirely within the
+image. Compare the original and edited file trees before using an output in the emulator. Do not
+flash it to a phone. If the input was left in the middle of an edit, the output also holds the
+mount's repairs.
+
+### In the C API
+
+Zero-initialize the configuration, set `cfg.sgold_write = 1`, leave `cfg.readonly = 0`, and supply
+both program and erase callbacks. The callbacks must take writes during `sieffs_mount` already.
+Check `vol.readonly` on return. The driver walks the root tree, checking ownership, links, piece
+lengths, stored name hashes, duplicate names and missing or unreachable records. A four-byte slot
+in the 80-byte journal is treated as completed only with a cleared state byte, and what follows the
+last slot used must be erased. These checks detect structural problems. They cannot detect all
+changes to file contents.
 
 ### After a cut of power
 
@@ -86,7 +107,11 @@ missing piece in the middle of a file, two blocks without a header or a block
 of another volume, or a journal operation of the stock's other than a move
 or such a write.
 If the flash refuses a repair, the volume is read-only until the next mount.
-The callbacks must therefore take writes during `sieffs_mount` already.
+
+Two or more whole files no directory lists are kept because stock CX70 v56 does
+the same: it starts and writes on such a volume and leaves them for ever. Parts
+of a file whose header is gone are deleted: a new file could get the header's
+id, and those parts with it.
 
 The stock's write has the layout of SGOLD2's op 11 in 16-bit fields
 ([journal](stock-journal.md)). Slot `55 05 idLo idHi` names the file. Record 2,
@@ -135,21 +160,25 @@ replace the 128-byte record. Unlike ELKA, file size comes from the linked
 pieces, so completed piece writes may be visible before close. Keep a
 separate original.
 
-The simulator tests both piece sizes, multi-record directories, file
-growth and truncation, reclamation, and refusal of damaged volumes.
-`make test-power` cuts the power after every flash operation of file
-replacements, creations, appends, truncations, deletions, directory changes
-and moves, and again in the mount that repairs them. It requires a writable
-volume holding the state before or after each call.
+The tests of all this are listed in [testing.md](testing.md).
 
-## Interoperability with stock firmware
+## Checked against the stock firmware
 
-Stock CX70 v56 in pmb887x-emu booted a disposable image edited by this
-driver and served all four new files byte for byte over OBEX. These included
-a renamed 1025-byte file, `test.txt`, `файл.txt` and `Ärger.txt`. When
-`Ärger.txt` was instead encoded as prefixed UTF-8, stock reported the file
-missing on three attempts. The encoding matters because the hash is over
-the stored bytes.
+Stock CX70 v56 and SL65 v49 TIM in pmb887x-emu, on disposable copies of their
+fullflashes, passed in both directions. The driver wrote `test.txt`, `файл.txt`
+and `Ärger.txt` (64 bytes each) and a renamed two-piece file of 1025 bytes, and
+the phones served all of them byte for byte over OBEX. The phones then created,
+replaced and deleted files, the driver read the result with nothing to repair,
+and added another file. The `roundtrip` suite of
+[tests/stock](../tests/stock/README.md) repeats this.
+
+The name's encoding matters, because the hash is over the stored bytes: with
+`Ärger.txt` written as prefixed UTF-8 instead of CP1252, the CX70 reported it
+missing.
+
+This covers the main FFS partition and short OBEX transfers on two emulated
+models. It does not establish safety on physical NOR, long serial transfers or
+compatibility with every SGOLD variant.
 
 ## Format and checks
 
@@ -181,11 +210,9 @@ S66. No image bytes are needed to run the synthetic tests.
   and the CX70 space estimate. This driver retains the public 126-unit
   UTF-16 limit. Prototype ID offsets and padded header variants are untested.
 
-Run `make test-sgold` for a synthetic NOR fixture with two directory pieces,
-a multipart file, empty files, invalid links and write rejection. Separately,
-the CLI's file paths, byte counts and FNV-1a checksums matched the independent
-reader on all 4,536 files in 30 volumes across ten private copies (S66, S65,
-CX65, CX70, C75, ME75, CX75, M75, SK65 and SK65 RU). No backups are distributed.
+The CLI's file paths, byte counts and FNV-1a checksums matched the independent
+reader on all 4,536 files in 30 volumes of ten phones' images (S66, S65, CX65,
+CX70, C75, ME75, CX75, M75, SK65 and SK65 RU). No images are distributed.
 
 ## Create a fresh test image
 
@@ -199,7 +226,7 @@ make test-sgold-pack
 Use an empty source directory to simulate formatting alone. The host-only
 builder formats RAM with 128 KiB blocks and 1024-byte pieces, reserves a
 spare block, adds regular files and directories, and exclusively creates
-a new image. It accepts FFS, FFS_B or FFS_C and 2 through 1024 blocks.
+a new image. It accepts the names FFS, FFS_B or FFS_C and 2 through 1024 blocks.
 Use a static source tree with ordinary filenames. Symlinks and duplicate
 ASCII-folded names fail. Names use the same encoding as the writer. The time is
 fixed to 1980-01-01. File permissions and timestamps are not imported.
@@ -207,12 +234,12 @@ fixed to 1980-01-01. File permissions and timestamps are not imported.
 The builder produces a final logical snapshot for testing readers. It does
 not drive a device, patch a phone backup, issue NOR writes on mounted SGOLD
 volumes, replay a journal or emulate power cuts. Do not flash the result.
-The acceptance of rebuilt volumes on phones remains unverified. A separate in-memory test of an FFS_B snapshot
-matched 45 files through the independent node-sie-ffs reader.
+The acceptance of rebuilt volumes on phones remains unverified. The independent
+node-sie-ffs reader read all 45 files of an FFS_B snapshot the same.
 
 On S66, Ghidra shows the order in A1545E94–A1545F80. Record 0 (16 bytes)
 precedes the 80-byte reservation at ID 1, then the root and its directory
 record. A0AA9A70–A0AA9AA8 initializes ID 6, parent 6, data 7 and attributes
 8010 hex. The root name is a backslash. A116963C–A11696A0 hashes stored
-bytes with the existing SieFFS 64-entry table, uppercase ASCII folding
+bytes with the same 64-entry table as SGOLD2, uppercase ASCII folding
 and a modulus of 64567. A zero remainder maps to one.
