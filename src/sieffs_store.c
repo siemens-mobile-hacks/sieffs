@@ -797,6 +797,14 @@ int st_read_record(const sieffs_volume_t *vol, const rec_loc_t *loc, uint32_t of
 	return SIEFFS_OK;
 }
 
+/* Where the record's bytes from IN on lie, to the end of its data area part, or, scattered, of its
+ * inline part. */
+void st_extent(const sieffs_volume_t *vol, const rec_loc_t *loc, uint32_t in, uint32_t *off, uint32_t *len) {
+	uint32_t head = head_size(vol, loc->size);
+	*off = in < head ? block_off(vol, loc->block) + loc->data + in : SIEFFS_SCATTERED;
+	*len = (in < head ? head : loc->size) - in;
+}
+
 /* ---------------------------------------------------------------- blocks */
 
 /* Writes a block's header as the firmware does after an erase (F1): the state FC, the name, the

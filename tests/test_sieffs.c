@@ -4708,6 +4708,94 @@ static int t_delete_room(void) {
 	return 0;
 }
 
+/* The bytes sieffs_extent() gives for a file, taken from the flash itself, against its contents. */
+static int extents_ok(const nor_sim_t *sim, const char *path, const char *want, uint32_t size, uint32_t step,
+                      uint32_t *scattered) {
+	static char got[70000];
+	sieffs_file_t f;
+	uint32_t off, len, pos = 0;
+	*scattered = 0;
+	if (sieffs_open(&vol, path, SIEFFS_O_RDONLY, NULL, &f) || sieffs_seek(&f, (int32_t)(size / 3), SIEFFS_SEEK_SET) < 0)
+		return 0;
+	while (pos < size) {
+		if (sieffs_extent(&f, pos, &off, &len) || !len || len > size - pos || f.pos != size / 3)
+			return 0;
+		if (len > step)
+			len = step;
+		if (off == SIEFFS_SCATTERED) {
+			*scattered += len;
+			if (sieffs_seek(&f, (int32_t)pos, SIEFFS_SEEK_SET) < 0 || sieffs_read(&f, got + pos, len) != (int)len ||
+			    sieffs_seek(&f, (int32_t)(size / 3), SIEFFS_SEEK_SET) < 0)
+				return 0;
+		} else {
+			if (off > sim->size || len > sim->size - off)
+				return 0;
+			memcpy(got + pos, sim->data + off, len);
+		}
+		pos += len;
+	}
+	if (sieffs_extent(&f, size, &off, &len) || len || sieffs_extent(&f, 0xFFFFFFFFu, &off, &len) || len)
+		return 0;
+	return !memcmp(got, want, size) && !sieffs_close(&f);
+}
+
+/* Where files lie on the flash (sieffs_extent()). */
+static int t_extent(void) {
+	static const uint32_t sizes[] = {0, 1, 16, 511, 512, 513, 1023, 1024, 1025, 1536, 1537, 2047, 2048, 2049,
+	                                 2560, 4095, 4096, 4097, 8193, 9000, 65536, 66000};
+	static const uint32_t chunks[] = {512, 1024, 2048, 4096};
+	static char data[70000];
+	sieffs_config_t cfg;
+	nor_sim_t sim;
+	sieffs_file_t f, w;
+	uint32_t off, len, scattered, was;
+	char path[32];
+	int elka = layout_under_test == SIEFFS_LAYOUT_ELKA;
+	group = "extent";
+	for (unsigned c = 0; c < sizeof(chunks) / sizeof(*chunks); c++) {
+		uint32_t chunk = chunks[c];
+		cfg_of(&cfg, (sieffs_layout_t)layout_under_test, chunk);
+		OK(format_sim(&sim, &cfg, RULES));
+		for (unsigned i = 0; i < sizeof(sizes) / sizeof(*sizes); i++) {
+			uint32_t size = sizes[i], want = 0;
+			snprintf(path, sizeof(path), "/e%u", (unsigned)size);
+			fill(data, path, size);
+			put(path, NULL, size);
+			for (uint32_t at = 0; elka && at < size; at += chunk) {
+				uint32_t n = size - at < chunk ? size - at : chunk, tail = n % 1024;
+				want += n <= 512 ? n : tail <= 512 ? tail : 0;
+			}
+			EQ(extents_ok(&sim, path, data, size, 0xFFFFFFFFu, &scattered), 1);
+			EQ(scattered, want);
+			EQ(extents_ok(&sim, path, data, size, 333, &scattered), 1);
+		}
+		/* After writes to the volume the handle's next answer is the new place, and a file that
+		 * is gone has none. */
+		OK(sieffs_open(&vol, "/e9000", SIEFFS_O_RDONLY, NULL, &f));
+		OK(sieffs_extent(&f, 0, &was, &len));
+		put("/e9000", "changed", 7);
+		OK(sieffs_extent(&f, 0, &off, &len));
+		EQ(len, 7);
+		EQ(off != was || (elka && chunk == 512), 1);
+		OK(sieffs_open(&vol, "/e2048", SIEFFS_O_RDWR, piece, &w));
+		EQ(sieffs_extent(&w, 0, &off, &len), SIEFFS_ERR_BUSY);
+		OK(sieffs_close(&w));
+		EQ(sieffs_extent(&w, 0, &off, &len), SIEFFS_ERR_INVAL);
+		OK(sieffs_unlink(&vol, "/e9000"));
+		EQ(sieffs_extent(&f, 0, &off, &len), SIEFFS_ERR_NOENT);
+		OK(sieffs_close(&f));
+		OK(sieffs_open(&vol, "/e66000", SIEFFS_O_RDONLY, NULL, &f));
+		long ops = sim.ops;
+		for (uint32_t pos = 0; pos < 66000; pos += len)
+			if (sieffs_extent(&f, pos, &off, &len) || !len)
+				return failures++, printf("FAIL extent: at %u\n", (unsigned)pos), -1;
+		EQ(sim.ops, ops);
+		OK(sieffs_close(&f));
+		sim_free(&sim);
+	}
+	return 0;
+}
+
 typedef int (*test_fn)(void);
 static const struct { const char *name; test_fn fn; } tests[] = {
 	{"transient", t_transient}, {"detached", t_detached},
@@ -4721,7 +4809,7 @@ static const struct { const char *name; test_fn fn; } tests[] = {
 	{"wear", t_wear}, {"hint", t_hint}, {"rename_full", t_rename_full}, {"bad_block", t_bad_block},
 	{"torn_header", t_torn_header}, {"rec4", t_rec4}, {"handles2", t_handles2}, {"edges", t_edges},
 	{"review2_cost", t_review2_cost}, {"review3_mount", t_review3_mount}, {"review3_dirs", t_review3_dirs},
-	{"review3_full", t_review3_full}, {"review3_cost", t_review3_cost}, {"delete_room", t_delete_room},
+	{"review3_full", t_review3_full}, {"review3_cost", t_review3_cost}, {"delete_room", t_delete_room}, {"extent", t_extent},
 };
 
 

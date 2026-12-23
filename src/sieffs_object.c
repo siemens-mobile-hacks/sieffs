@@ -1314,9 +1314,91 @@ static uint32_t file_piece_record(sieffs_file_t *file, uint32_t piece, rec_loc_t
 	return st_locate(vol, part + 1, loc) == SIEFFS_OK ? part + 1 : ID_NONE;
 }
 
+/*
+ * A writer's chain is the handle's, which its header on the flash is behind while it is dirty.
+ * A reader's is the header's: another handle may have cut the file, and the ids it freed may
+ * be another file's by now. What a reader read stands while nothing on the volume changes.
+ */
+static int read_refresh(sieffs_file_t *file) {
+	sieffs_hdr_t hdr;
+	int r;
+	if (!file->writing && file->seen_ok && file->seen == file->vol->changes)
+		return SIEFFS_OK;
+	r = file_hdr(file, &hdr, 0);
+	if (r)
+		return r;
+	if (!file->writing) {
+		file->size = hdr.size;
+		file->next = hdr.next;
+		file->seen_ok = 1;
+		file->seen = file->vol->changes;
+	}
+	file->seen_piece = ID_NONE;
+	return SIEFFS_OK;
+}
+
+/* The data record of a file's piece for a read, ID_NONE for none, and where it is. */
+static int read_piece(sieffs_file_t *file, uint32_t piece, uint32_t *data_id, rec_loc_t *loc) {
+	uint32_t errors = file->vol->read_errors;
+	if (piece == file->seen_piece) {
+		*data_id = file->seen_data;
+		loc->block = file->seen_block;
+		loc->fit = file->seen_fit;
+		loc->size = file->seen_size;
+		loc->data = file->seen_off;
+		loc->id = *data_id;
+		return SIEFFS_OK;
+	}
+	*data_id = file_piece_record(file, piece, loc);
+	/* Not found because something could not be read is not a piece that is not there. */
+	if (*data_id == ID_NONE && file->vol->read_errors != errors)
+		return SIEFFS_ERR_IO;
+	if (!file->writing) {
+		file->seen_piece = *data_id == ID_NONE ? ID_NONE : piece;
+		file->seen_data = *data_id;
+		file->seen_block = loc->block;
+		file->seen_fit = loc->fit;
+		file->seen_size = loc->size;
+		file->seen_off = loc->data;
+	}
+	return SIEFFS_OK;
+}
+
+int sieffs_extent(sieffs_file_t *file, uint32_t pos, uint32_t *off, uint32_t *len) {
+	sieffs_volume_t *vol;
+	rec_loc_t loc = {0};
+	uint32_t data_id, in, n;
+	int r = check_file(file, 0);
+	*off = SIEFFS_SCATTERED;
+	*len = 0;
+	if (r)
+		return r;
+	vol = file->vol;
+	if (file->writing)
+		return SIEFFS_ERR_BUSY;
+	/* sg_read() walks such a volume's chains by other rules. */
+	if (vol->layout == SIEFFS_LAYOUT_SGOLD && vol->cfg.readonly)
+		return SIEFFS_ERR_INVAL;
+	r = read_refresh(file);
+	if (r || pos >= file->size)
+		return r;
+	r = read_piece(file, pos >> vol->chunk_shift, &data_id, &loc);
+	if (r)
+		return r;
+	in = pos & (vol->chunk_size - 1);
+	n = vol->chunk_size - in;
+	if (n > file->size - pos)
+		n = file->size - pos;
+	if (data_id == ID_NONE || loc.size < in + n)
+		return SIEFFS_ERR_IO;
+	st_extent(vol, &loc, in, off, len);
+	if (*len > n)
+		*len = n;
+	return SIEFFS_OK;
+}
+
 int sieffs_read(sieffs_file_t *file, void *buf, uint32_t len) {
 	sieffs_volume_t *vol;
-	sieffs_hdr_t hdr;
 	uint8_t *out = buf;
 	uint32_t left;
 	int r = check_file(file, 0);
@@ -1329,21 +1411,9 @@ int sieffs_read(sieffs_file_t *file, void *buf, uint32_t len) {
 		if (!out && len)
 			return SIEFFS_ERR_INVAL;
 	}
-	/* A writer's chain is the handle's, which its header on the flash is behind while it is dirty.
-	 * A reader's is the header's: another handle may have cut the file, and the ids it freed may
-	 * be another file's by now. What a reader read stands while nothing on the volume changes. */
-	if (file->writing || !file->seen_ok || file->seen != vol->changes) {
-		r = file_hdr(file, &hdr, 0);
-		if (r)
-			return r;
-		if (!file->writing) {
-			file->size = hdr.size;
-			file->next = hdr.next;
-			file->seen_ok = 1;
-			file->seen = vol->changes;
-		}
-		file->seen_piece = ID_NONE;
-	}
+	r = read_refresh(file);
+	if (r)
+		return r;
 	if (!len || file->pos >= file->size)
 		return 0;
 	left = file->size - file->pos < len ? file->size - file->pos : len;
@@ -1366,28 +1436,9 @@ int sieffs_read(sieffs_file_t *file, void *buf, uint32_t len) {
 		uint32_t piece = file->pos >> vol->chunk_shift, in = (file->pos & (vol->chunk_size - 1));
 		uint32_t n = vol->chunk_size - in, data_id;  /* left already stops at EOF */
 		rec_loc_t loc = {0};
-		if (piece == file->seen_piece) {
-			data_id = file->seen_data;
-			loc.block = file->seen_block;
-			loc.fit = file->seen_fit;
-			loc.size = file->seen_size;
-			loc.data = file->seen_off;
-			loc.id = data_id;
-		} else {
-			uint32_t errors = vol->read_errors;
-			data_id = file_piece_record(file, piece, &loc);
-			/* Not found because something could not be read is not a piece that is not there. */
-			if (data_id == ID_NONE && vol->read_errors != errors)
-				return SIEFFS_ERR_IO;
-			if (!file->writing) {
-				file->seen_piece = data_id == ID_NONE ? ID_NONE : piece;
-				file->seen_data = data_id;
-				file->seen_block = loc.block;
-				file->seen_fit = loc.fit;
-				file->seen_size = loc.size;
-				file->seen_off = loc.data;
-			}
-		}
+		r = read_piece(file, piece, &data_id, &loc);
+		if (r)
+			return r;
 		if (n > left)
 			n = left;
 		/* The size covers bytes no record holds: lost, and never to be taken for zeros. */

@@ -41,6 +41,14 @@ static void check(const char *path, const void *buf, unsigned n) {
 	uint8_t got[8192];
 	assert(!sieffs_open(&v, path, 0, NULL, &f));
 	assert(sieffs_read(&f, got, sizeof(got)) == (int)n && !memcmp(buf, got, n));
+	for (uint32_t pos = 0, off, len; pos < n; pos += len) {
+		if (v.cfg.readonly) {
+			assert(sieffs_extent(&f, pos, &off, &len) == SIEFFS_ERR_INVAL);
+			break;
+		}
+		assert(!sieffs_extent(&f, pos, &off, &len) && len && len <= n - pos);
+		assert(off < sim.size && !memcmp((const uint8_t *)buf + pos, sim.data + off, len));
+	}
 	assert(!sieffs_close(&f));
 }
 

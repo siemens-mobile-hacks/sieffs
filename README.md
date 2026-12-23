@@ -104,7 +104,7 @@ rules; `tools/trace-ops.py TRACE LO HI rules` replays them over an emulator's fl
 | For | Functions |
 | --- | --- |
 | Volumes | `mount`, `unmount`, `format`, `formatted`, `set_clock`, `fat_time` |
-| Files | `open`, `close`, `flush`, `read`, `write`, `seek`, `truncate` |
+| Files | `open`, `close`, `flush`, `read`, `write`, `seek`, `truncate`, `extent` (where a file lies on the flash, for a reader without this driver) |
 | Names | `unlink`, `mkdir`, `rmdir`, `rename`, `stat`, `set_time`, `set_attr` |
 | Directories | `opendir`, `readdir`, `closedir` |
 | Room | `statvfs`, `obex_space` (the stock firmware's figures), `gc`, `gc_ahead` (for an idle caller) |

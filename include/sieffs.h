@@ -409,6 +409,15 @@ int sieffs_close(sieffs_file_t *file);
 /* Writes what waits in an open file, its truncation, its pieces and its header (W3). */
 int sieffs_flush(sieffs_file_t *file);
 int sieffs_read(sieffs_file_t *file, void *buf, uint32_t len);
+/* Where a file open for reading lies, for a caller that reads the flash without this driver: its
+ * *len bytes from pos on are at *off of the volume, or, *off SIEFFS_SCATTERED, not in one run (the
+ * inline bytes of an ELKA record): sieffs_read() gets those. *len is 0 from the file's end on; one
+ * call goes no further than a piece's end, and the next piece may follow it on the flash. The
+ * file's position stays. The answer holds until anything writes to the volume.
+ * SIEFFS_ERR_BUSY for a handle open for writing, SIEFFS_ERR_INVAL on an SGOLD volume mounted read
+ * only. */
+int sieffs_extent(sieffs_file_t *file, uint32_t pos, uint32_t *off, uint32_t *len);
+#define SIEFFS_SCATTERED 0xFFFFFFFFu
 /* Writes at the file's position; every changed piece becomes a new record (W1), a piece
  * that is not complete yet once it is (W3). Returns len, or an error: then the whole pieces
  * written before it stay, the file may be longer, the position is where it was, and the same
