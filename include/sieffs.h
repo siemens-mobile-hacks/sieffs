@@ -452,6 +452,15 @@ void sieffs_obex_space(const sieffs_volume_t *vol, uint32_t *total, uint32_t *fr
  * Returns the number of blocks reclaimed, or an error.
  */
 int sieffs_gc(sieffs_volume_t *vol, uint32_t keep);
+/*
+ * Reclaims one block if the volume has less than room bytes for records before a write has to
+ * reclaim one itself, and a block has enough deleted records to be worth its erase. For an idle
+ * caller: on a full volume every few saves otherwise wait for an erase. A larger room can cost
+ * more erases: a block is reclaimed while it still has some room left, up to twice as many at
+ * half an erase block. Returns 1 when it reclaimed a block (call again for more), 0 when there
+ * is nothing to do, or an error.
+ */
+int sieffs_gc_ahead(sieffs_volume_t *vol, uint32_t room);
 
 #ifdef __cplusplus
 }

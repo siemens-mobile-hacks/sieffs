@@ -10,6 +10,9 @@
 unsigned long sieffs_work;
 #endif
 
+/* sieffs_gc_ahead() erases a block only for this part of it, at least. */
+#define AHEAD_GAIN 8u
+
 typedef struct entry {
 	uint32_t flags;
 	uint32_t id;
@@ -1357,6 +1360,29 @@ static int place(sieffs_volume_t *vol, uint32_t size, uint32_t *block, int recla
 			return r;
 	}
 	return SIEFFS_ERR_NOSPC;
+}
+
+/* sieffs_gc_ahead(). Room is what place() gives out before it reclaims: the gaps that take a whole
+ * piece, and the empty blocks but the one kept for reclaims. */
+int st_gc_ahead(sieffs_volume_t *vol, uint32_t room) {
+	uint32_t n = vol->flash->nblocks, need = room_needed(vol, 1u << vol->chunk_shift);
+	uint32_t have = 0, empty = 0, src = gc_pick(vol);
+	if (vol->resume == 0xFFFF) {
+		if (src == n || vol->blocks[src].dead_bytes < vol->flash->block_size / AHEAD_GAIN)
+			return 0;
+		WORK(n);
+		for (uint32_t bi = 0; bi < n; bi++) {
+			const sieffs_block_t *b = &vol->blocks[bi];
+			if (!(b->flags & SIEFFS_BF_FORMATTED) || (b->flags & SIEFFS_BF_GC) || !fits(b, need))
+				continue;
+			if (b->nentries || empty++)
+				have += b->fit_next - b->data_end;
+		}
+		if (have >= room || !reclaim_helps(vol, need))
+			return 0;
+	}
+	int r = st_gc(vol);
+	return r == SIEFFS_ERR_NOSPC ? 0 : r ? r : 1;
 }
 
 /* ---------------------------------------------------------------- write */

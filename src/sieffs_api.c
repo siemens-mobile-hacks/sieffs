@@ -1180,3 +1180,8 @@ int sieffs_gc(sieffs_volume_t *vol, uint32_t keep) {
 	}
 	return r && r != SIEFFS_ERR_NOSPC ? r : reclaimed;
 }
+
+int sieffs_gc_ahead(sieffs_volume_t *vol, uint32_t room) {
+	int r = st_writable(vol);
+	return r ? r : st_gc_ahead(vol, room);
+}

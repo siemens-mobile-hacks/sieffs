@@ -188,6 +188,7 @@ int st_patch_record(sieffs_volume_t *vol, const rec_loc_t *loc, uint32_t off, co
 int st_format_block(sieffs_volume_t *vol, uint32_t block, int count_up);
 int st_format_all(sieffs_volume_t *vol);
 int st_gc(sieffs_volume_t *vol);
+int st_gc_ahead(sieffs_volume_t *vol, uint32_t room);
 int st_writable(const sieffs_volume_t *vol);
 int st_mark(sieffs_volume_t *vol, uint32_t id);
 int st_marked(const sieffs_volume_t *vol, uint32_t id);

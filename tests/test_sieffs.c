@@ -4239,6 +4239,60 @@ static int t_review4_files(void) {
 	return 0;
 }
 
+/* Saves on a full volume: with sieffs_gc_ahead() between them no save waits for an erase, the
+ * volume takes at most twice the erases, and what it holds stays. */
+static int t_gc_ahead(void) {
+	enum { SAVES = 400, IDLE = 10 };
+	long erases[2];
+	for (int ahead = 0; ahead <= 1; ahead++) {
+		nor_sim_t sim;
+		sieffs_config_t cfg;
+		uint32_t total, avail;
+		int waited = 0, r = 0;
+		cfg_of(&cfg, layout_under_test, 2048);
+		OK(format_sim(&sim, &cfg, sim_flags));
+		EQ(sieffs_gc_ahead(&vol, BS / 2), 0);
+		sieffs_statvfs(&vol, &total, &avail);
+		uint32_t n = 0;
+		char path[16];
+		for (; avail > BS; n++, sieffs_statvfs(&vol, &total, &avail)) {
+			snprintf(path, sizeof(path), "/keep%u", (unsigned)n);
+			put(path, NULL, 20000);
+		}
+		long start = sim.erases;
+		for (int i = 0; i < SAVES; i++) {
+			long before = sim.erases;
+			char data[600];
+			memset(data, i, sizeof(data));
+			quiet = 1;
+			put("/save.tmp", data, sizeof(data));
+			quiet = 0;
+			r = sieffs_unlink(&vol, "/save");
+			EQ(r == SIEFFS_OK || (!i && r == SIEFFS_ERR_NOENT), 1);
+			OK(sieffs_rename(&vol, "/save.tmp", "/save"));
+			waited += sim.erases > before && i > IDLE;
+			if (ahead && i % IDLE == 0) {
+				while ((r = sieffs_gc_ahead(&vol, BS / 2)) == 1)
+					;
+				EQ(r, 0);
+			}
+		}
+		erases[ahead] = sim.erases - start;
+		EQ(ahead ? !waited : waited > 0, 1);
+		OK(sieffs_mount(&vol, &sim.flash, &cfg));
+		for (uint32_t i = 0; i < n; i++) {
+			snprintf(path, sizeof(path), "/keep%u", (unsigned)i);
+			EQ(verify(path, 20000), 1);
+		}
+		cfg.readonly = 1;
+		OK(sieffs_mount(&vol, &sim.flash, &cfg));
+		EQ(sieffs_gc_ahead(&vol, BS) < 0, 1);
+		sim_free(&sim);
+	}
+	EQ(erases[1] <= 2 * erases[0] + 2, 1);
+	return 0;
+}
+
 /* Successful read, wrong bytes. A missing part or a false final link must not
  * turn the rest of an intact file into orphan records at a writable mount. */
 static uint32_t bad_off;
@@ -4659,7 +4713,7 @@ static const struct { const char *name; test_fn fn; } tests[] = {
 	{"transient", t_transient}, {"detached", t_detached},
 	{"review4_mount", t_review4_mount}, {"review4_files", t_review4_files}, {"review4_repair", t_review4_repair},
 	{"scratch", t_scratch}, {"rewrite", t_rewrite}, {"io_cost", t_io_cost}, {"empty", t_empty}, {"files", t_files}, {"dirs", t_dirs}, {"many", t_many},
-	{"writable_space", t_writable_space},
+	{"writable_space", t_writable_space}, {"gc_ahead", t_gc_ahead},
 	{"full", t_full}, {"used", t_used}, {"tiny", t_tiny}, {"small", t_small}, {"space", t_space}, {"cost", t_cost}, {"walk", t_walk}, {"perf", t_perf}, {"power", t_power},
 	{"mount", t_mount}, {"order", t_order}, {"fill", t_fill}, {"index", t_index}, {"ids", t_ids}, {"shrink", t_shrink}, {"check", t_check},
 	{"trunc", t_trunc}, {"ixfull", t_ixfull}, {"checkio", t_checkio}, {"fold", t_fold}, {"odd", t_odd}, {"pfail", t_pfail},
