@@ -173,6 +173,7 @@ void st_index_remove(sieffs_volume_t *vol, uint32_t id);
 int st_repair_blocks(sieffs_volume_t *vol);
 void st_finish_move(sieffs_volume_t *vol);
 int st_read_record(const sieffs_volume_t *vol, const rec_loc_t *loc, uint32_t off, void *buf, uint32_t len);
+void st_extent(const sieffs_volume_t *vol, const rec_loc_t *loc, uint32_t in, uint32_t *off, uint32_t *len);
 int st_write_record(sieffs_volume_t *vol, uint32_t id, const void *data, uint32_t len);
 /* A record a caller is about to write, in place of the one of its id. Records whose ids are not
  * given out yet take the numbers above ID_MAX, odd for those of data. */
