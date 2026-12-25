@@ -203,6 +203,15 @@ static int move_open(void) {
 
 enum { STEPS = 25 };
 
+/* Mounts what an erase of the stock's left. Its header's region on ELKA may have object data for the
+ * chip, which then refuses to clear the state; the driver erases the block all the same. */
+static int mount_torn(int tear) {
+	int r = mount(0);
+	if (tear > SIM_TEARS && cfg.layout == SIEFFS_LAYOUT_ELKA)
+		sim.failed = 0;
+	return r;
+}
+
 static int step(int i) {
 	unsigned c = cfg.chunk_size;
 	switch (i) {
@@ -280,39 +289,53 @@ static void sweep(int s, const image_t *start, int reclaims) {
 	CHECK(!mount(0));
 	long ops = sim.ops;
 	CHECK(!step(s));
-	long count = sim.ops - ops, again = 0, mended = 0;
-	for (long cut = 0; cut <= count; cut++) {
-		snprintf(context, sizeof(context), "%s piece %u step %d%s cut %ld of %ld", layouts[cfg.layout],
-		         (unsigned)cfg.chunk_size, s, reclaims ? " reclaiming" : "", cut, count);
-		load(start);
-		CHECK(!mount(0) && !v.readonly);
-		sim_cut(&sim, sim.ops + cut);
-		(void)step(s);
-		sim_cut(&sim, -1);
-		image_t left = save();
-		ops = sim.ops;
-		CHECK(!mount(1) && v.readonly);
-		(void)tree("");
-		CHECK(sim.ops == ops);
-		CHECK(!mount(0));
-		long repair = sim.ops - ops;
-		recovered(before);
-		CHECK(!put("after", 9, 700));
-		CHECK(!sieffs_unlink(&v, "after"));
-		mended += repair != 0;
-		/* The mount that repairs is cut in turn. */
-		for (long k = 0; k < repair; k += 1 + (reclaims ? repair / 6 : 0), again++) {
-			load(&left);
-			sim_cut(&sim, sim.ops + k);
-			(void)mount(0);
+	long count = sim.ops - ops, again = 0, mended = 0, torn = 0;
+	for (long cut = 0; cut <= count; cut++)
+		for (int tear = 0; tear <= 2 * SIM_TEARS; tear++) {
+			snprintf(context, sizeof(context), "%s piece %u step %d%s cut %ld of %ld tear %d", layouts[cfg.layout],
+			         (unsigned)cfg.chunk_size, s, reclaims ? " reclaiming" : "", cut, count, tear);
+			load(start);
+			CHECK(!mount(0) && !v.readonly);
+			sim_cut(&sim, sim.ops + cut);
+			sim.tear = tear > SIM_TEARS ? tear - SIM_TEARS : tear;
+			(void)step(s);
+			uint32_t in_erase = sim.torn;
 			sim_cut(&sim, -1);
-			CHECK(!mount(0));
+			if (tear && !in_erase)
+				break;
+			torn += in_erase != 0;
+			/* The stock firmware leaves the state C0 before the erase, where the driver clears it. */
+			if (tear > SIM_TEARS) {
+				uint8_t *h = sim.data + in_erase * sim.block_size - (cfg.layout == SIEFFS_LAYOUT_ELKA ? 32 : sim.block_size);
+				if (!memcmp(h, "FFS\0\0\0\0", 8))
+					memcpy(h + 12, "\xC0\xFF\xFF\xFF", 4);
+			}
+			image_t left = save();
+			ops = sim.ops;
+			CHECK(!mount(1) && v.readonly);
+			(void)tree("");
+			CHECK(sim.ops == ops);
+			CHECK(!mount_torn(tear));
+			long repair = sim.ops - ops;
 			recovered(before);
+			CHECK(!put("after", 9, 700));
+			CHECK(!sieffs_unlink(&v, "after"));
+			mended += repair != 0;
+			/* The mount that repairs is cut in turn. */
+			for (long k = 0; k < repair; k += 1 + (reclaims ? repair / 6 : 0), again++) {
+				load(&left);
+				sim_cut(&sim, sim.ops + k);
+				sim.tear = (int)(k + cut) % (SIM_TEARS + 1);
+				(void)mount(0);
+				sim_cut(&sim, -1);
+				CHECK(!mount_torn(tear));
+				recovered(before);
+			}
+			drop(&left);
 		}
-		drop(&left);
-	}
-	printf("%s piece %u step %2d%s: %ld cuts, %ld repaired, %ld repairs cut\n", layouts[cfg.layout],
-	       (unsigned)cfg.chunk_size, s, reclaims ? " reclaiming" : "", count + 1, mended, again);
+	sim.tear = 0;
+	printf("%s piece %u step %2d%s: %ld cuts, %ld of an erase, %ld repaired, %ld repairs cut\n", layouts[cfg.layout],
+	       (unsigned)cfg.chunk_size, s, reclaims ? " reclaiming" : "", count + 1, torn, mended, again);
 }
 
 static void cuts(unsigned shard, unsigned shards) {

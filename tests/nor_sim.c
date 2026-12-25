@@ -90,11 +90,25 @@ static int check(nor_sim_t *s, uint32_t off, const uint8_t *buf, uint32_t len) {
 	return 0;
 }
 
+void sim_tear_erase(uint8_t *b, uint32_t size, int tear) {
+	uint32_t from = tear == 1 ? size / 2 : tear == 5 ? size - 24 : 0, to = tear == 2 ? size / 2 : tear == 6 ? size - 96 : size;
+	uint32_t x = 2463534242u;
+	memset(b + from, 0, to - from);
+	for (uint32_t i = 0; tear == 4 && i < size; i++) {
+		x ^= x << 13, x ^= x >> 17, x ^= x << 5;
+		b[i] = (uint8_t)(x >> 11);
+	}
+}
+
+static void modes(nor_sim_t *s, uint32_t from, uint32_t to);
+
 static int sim_program(sieffs_flash_t *f, uint32_t off, const void *buf, uint32_t len) {
 	nor_sim_t *s = self(f);
 	const uint8_t *b = buf;
-	if (s->cut_after >= 0 && s->ops >= s->cut_after)
+	if (s->cut_after >= 0 && s->ops >= s->cut_after) {
+		s->refused++;
 		return -1;
+	}
 	s->ops++;
 	s->programs++;
 	/* Bytes a NOR cell is programmed with again: nothing changes, and it is a waste. */
@@ -114,8 +128,14 @@ static int sim_program(sieffs_flash_t *f, uint32_t off, const void *buf, uint32_
 
 static int sim_erase(sieffs_flash_t *f, uint32_t block) {
 	nor_sim_t *s = self(f);
-	if (s->cut_after >= 0 && s->ops >= s->cut_after)
+	if (s->cut_after >= 0 && s->ops >= s->cut_after) {
+		if (!s->refused++ && s->tear && block < s->nblocks) {
+			sim_tear_erase(s->data + block * s->block_size, s->block_size, s->tear);
+			modes(s, block * s->block_size, (block + 1) * s->block_size);
+			s->torn = block + 1;
+		}
 		return -1;
+	}
 	s->ops++;
 	if (block >= s->nblocks)
 		return -1;
@@ -161,21 +181,25 @@ int sim_load(nor_sim_t *sim, const char *path) {
 	fclose(f);
 	if (n != sim->size)
 		return -1;
-	if (sim->flags & SIM_REGION_RULES) {
-		/* A loaded image's regions are in whatever mode their bytes say. */
-		for (uint32_t r = 0; r < sim->size / SIM_REGION_SIZE; r++) {
-			int any = 0, any_b = 0;
-			for (uint32_t a = r * SIM_REGION_SIZE; a < (r + 1) * SIM_REGION_SIZE; a++) {
-				if (sim->data[a] != 0xFF) {
-					any = 1;
-					if (a % 32 >= 16)
-						any_b = 1;
-				}
-			}
-			sim->mode[r] = any ? (any_b ? 2 : 1) : 0;
-		}
-	}
+	modes(sim, 0, sim->size);
 	return 0;
+}
+
+/* The regions of a loaded image or a torn erase are in whatever mode their bytes say. */
+static void modes(nor_sim_t *s, uint32_t from, uint32_t to) {
+	if (!(s->flags & SIM_REGION_RULES))
+		return;
+	for (uint32_t r = from / SIM_REGION_SIZE; r < to / SIM_REGION_SIZE; r++) {
+		int any = 0, any_b = 0;
+		for (uint32_t a = r * SIM_REGION_SIZE; a < (r + 1) * SIM_REGION_SIZE; a++) {
+			if (s->data[a] != 0xFF) {
+				any = 1;
+				if (a % 32 >= 16)
+					any_b = 1;
+			}
+		}
+		s->mode[r] = any ? (any_b ? 2 : 1) : 0;
+	}
 }
 
 int sim_save(const nor_sim_t *sim, const char *path) {
@@ -188,4 +212,5 @@ int sim_save(const nor_sim_t *sim, const char *path) {
 
 void sim_cut(nor_sim_t *sim, long after) {
 	sim->cut_after = after;
+	sim->refused = sim->torn = 0;
 }

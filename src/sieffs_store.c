@@ -464,6 +464,21 @@ static int state_program(sieffs_volume_t *vol, uint32_t off, uint32_t state) {
 }
 
 /*
+ * Whether an entry shows that a cut of power stopped the erase of its block: a NOR chip clears the
+ * cells of a block before it sets them, in an order of its own, and no write clears a state word
+ * whole. Only a block being reclaimed is erased, once all its records are elsewhere: with a valid
+ * one above the entry, it is damage.
+ */
+static int erase_begun(const sieffs_volume_t *vol, uint32_t bi, const uint8_t raw[16]) {
+	if (!(vol->blocks[bi].flags & SIEFFS_BF_GC) || vol->blocks[bi].valid)
+		return 0;
+	for (uint32_t i = 0; i < 16; i++)
+		if (raw[i])
+			return 0;
+	return 1;
+}
+
+/*
  * Reads the FIT of a formatted block and sums up what it holds, as the firmware's mount reads it
  * (W2, W4): an entry a cut of power left at FC or F0 is deleted, and of two valid records of one
  * id the one found first is kept and the other deleted. With fix, what the firmware's mount
@@ -493,6 +508,8 @@ static int scan_block(sieffs_volume_t *vol, uint32_t bi, int fix) {
 			break;
 		if (st_read(vol, base + off, raw, 16))
 			return SIEFFS_ERR_IO;
+		if (erase_begun(vol, bi, raw))
+			break;
 		e.flags = get32(raw);
 		e.id = get32(raw + 4);
 		e.size = get32(raw + 8);
@@ -664,14 +681,18 @@ int st_scan(sieffs_volume_t *vol, int fix) {
 		if (st != F_MID && st != F_VALID) {
 			/* Erased, or a format or an erase a cut of power stopped: the firmware formats it.
 			 * The name may be part way to the volume's, or part way erased from it: every bit
-			 * the volume's name has is set. A block of another name is left alone: the
-			 * firmware's table says which blocks are the volume's, the run given to the driver
-			 * may be wrong. */
-			int on_the_way = 1;
-			for (uint32_t i = 0; i < 8; i++)
+			 * the volume's name has is set. Or the erase had only cleared cells so far: the
+			 * state is 0 and the name has no bit but the volume's. A block of another name is
+			 * left alone: the firmware's table says which blocks are the volume's, the run
+			 * given to the driver may be wrong. */
+			int set = 1, cleared = !state;
+			for (uint32_t i = 0; i < 8; i++) {
 				if ((name[i] & want[i]) != want[i])
-					on_the_way = 0;
-			if (on_the_way)
+					set = 0;
+				if (name[i] & ~want[i])
+					cleared = 0;
+			}
+			if (set || cleared)
 				b->flags = SIEFFS_BF_FORMAT;
 			continue;
 		}
@@ -1062,7 +1083,7 @@ static int reclaim(sieffs_volume_t *vol, uint32_t src, uint32_t mode) {
 			state = state_round(get32(e));
 			id = get32(e + 4);
 			size = get32(e + 8);
-			if (state == F_FREE)
+			if (state == F_FREE || erase_begun(vol, src, e))
 				break;
 			if (state == F_WRITING || (!size && state == F_DELETED)) {
 				/* An entry whose write stopped before its data, as a refused program leaves it:
@@ -1094,6 +1115,10 @@ static int reclaim(sieffs_volume_t *vol, uint32_t src, uint32_t mode) {
 	}
 	vol->spare = 0xFFFF;
 	vol->in_gc = 0;
+	/* An erase cut half way can leave the header as it was over records that are not: the state 0
+	 * has any next mount, the firmware's too, format the block. The erase does not depend on it. */
+	if (!r)
+		(void)state_program(vol, hdr, 0);
 	if (!r)
 		r = st_format_block(vol, src, 1);
 	if (r && (b->flags & SIEFFS_BF_FORMATTED)) {

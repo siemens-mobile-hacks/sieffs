@@ -105,6 +105,12 @@ static void partial_erase(ff_t *ff, uint32_t block) {
 	rng_t r;
 	uint8_t *d = ff->sim.data + (size_t)block * ff->block_size;
 	rng_seed(&r, ff->fault_seed);
+	/* Half the time the cut comes while the chip still clears the cells, or has just done it. */
+	if (rng_below(&r, 2)) {
+		sim_tear_erase(d, ff->block_size, (int)rng_range(&r, 1, SIM_TEARS));
+		ff_recompute_modes(ff, block * ff->block_size, ff->block_size);
+		return;
+	}
 	uint32_t pct = rng_range(&r, 5, 95);
 	for (uint32_t i = 0; i < ff->block_size; i++)
 		if (rng_below(&r, 100) < pct)

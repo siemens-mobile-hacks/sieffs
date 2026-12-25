@@ -54,7 +54,10 @@ where it came from.
 - `cuts` takes 25 steps: file replacements, creations, appends, truncations, deletions, directory
   changes, renames and moves, a move of a file open for writing, and 21 moves in a row, which wraps
   the journal. Each runs on a fresh volume and on one so worn that the step must reclaim a block.
-  The power is cut after every flash operation, and again in the mount that repairs. A read-only
+  The power is cut after every flash operation, and again in the mount that repairs. A cut that falls
+  on an erase also leaves the block half erased in six ways (`sim_tear_erase`: cleared in part from
+  either end, cleared whole, half set again), with the header as this driver and as the firmware
+  leave it. A read-only
   mount must write nothing; a writable one must give a writable volume that holds the state before
   or after one of the step's calls, with nothing left to repair, and still work. The replacement
   step checks the safe way to replace a file: write a new one, delete the old, rename. One of the

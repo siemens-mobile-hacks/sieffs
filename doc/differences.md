@@ -47,6 +47,14 @@ node-sie-ffs read a volume the driver wrote. SGOLD's own differences are in [sgo
   and the data can still become those of the first record left in the block. Otherwise the cut entry
   is deleted (W2) and the record moved again. Completing the copy matters on a full volume, where
   the space a deleted copy took could be what the reclaim lacks.
+- **An erase cut while the chip still clears cells is finished.** A NOR chip clears a block before it
+  sets it, and a cut there can leave the block's header at `C0` over an entry of zeros. The firmware
+  stops at it (W5, `0x87`): a phone that does not boot. The driver takes 16 zero bytes in the FIT of
+  the block being reclaimed, with no valid record above them, for an erase that had begun, and erases
+  the block again. The same zeros in any other block are damage.
+- **The header's state is cleared to 0 right before a reclaim's erase**, one program more than the
+  firmware's order. A cut in the erase then leaves a header in no known state, which the firmware's
+  mount formats too, and never what stops its boot.
 - **The order of the scan is the phone's block table's** (W4): `cfg.scan_first` is the block it
   lists first (32 for the S75's `FFS_0` mapped from `0xA1C00000`). The driver takes one run of
   blocks: a volume that lies in two runs, as the S75's `FFS_0`, is given as a run that covers both.
@@ -55,7 +63,7 @@ node-sie-ffs read a volume the driver wrote. SGOLD's own differences are in [sgo
   volume's name mounts as not formatted, and `sieffs_format()` does not format over the other
   volume's blocks (`SIEFFS_ERR_EXIST` when fewer than two are left). A block whose header is not at
   `F0` or `C0` and whose name is part way to the volume's, as a cut in the header's program or in
-  an erase leaves it, is the volume's own format in progress and is formatted.
+  an erase leaves it, or partly or wholly cleared with the state 0, is the volume's own format in progress and is formatted.
 - **A damaged volume is not taken for an unformatted one.** A volume whose root cannot be read
   mounts as unformatted only when every block read cleanly and no file or directory was found.
   Otherwise it mounts read only and formatted, so that a port that formats an unformatted volume
